@@ -231,6 +231,160 @@ test('S.1: the projected row title is the display name, not the derived handle',
   assert.equal(result.rows[0].displayName, 'dev-1 · demo')
 })
 
+// S.4: the native sidebar rename is the user-facing rename now. The 8 s
+// reconciliation must treat a registry title that differs from the last title
+// this process wrote as a user edit and copy it back into the store display
+// fields; otherwise every pass would silently revert it.
+test('S.4: a native rename is adopted into the store, display-only', async () => {
+  const rows = [workspace({
+    id: 'ws-sync',
+    name: 'dev-1 · demo',
+    displayName: 'dev-1 · demo',
+    deviceName: 'dev-1',
+    nativeWorkspaceId: '',
+    nativePath: ''
+  })]
+  const store = {
+    root: join(tmpdir(), 'dsh-ssh-title-sync'),
+    get workspaces() {
+      return rows
+    },
+    get hosts() {
+      return [HOST]
+    },
+    host: (id) => (id === 'host-1' ? HOST : null),
+    workspace: (id) => rows.find((row) => row.id === id) || null,
+    async patchWorkspace(id, patch) {
+      const row = rows.find((item) => item.id === id)
+      if (row) Object.assign(row, patch)
+      return row || null
+    }
+  }
+  const created = []
+  const titleCalls = []
+  const registry = {
+    get: (id) => created.find((entity) => entity.id === id),
+    list: () => created,
+    async create(path, title) {
+      const existing = created.find((entity) => entity.path === path)
+      if (existing) return existing
+      const entity = {
+        id: `native-${created.length + 1}`,
+        path,
+        title,
+        sessionIds: [],
+        async setTitle(next) {
+          titleCalls.push(String(next))
+          this.title = String(next)
+        }
+      }
+      created.push(entity)
+      return entity
+    },
+    async delete() {
+      return false
+    },
+    async resolveByPath() {
+      return null
+    },
+    async listStoredHeaders() {
+      return []
+    },
+    async indexHeaders() {}
+  }
+  const ctx = { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }
+
+  const first = await reconcileNativeWorkspaces({ ctx, store, log: () => {} })
+  assert.equal(first.available, true)
+  assert.equal(created[0].title, 'dev-1 · demo')
+  const anchor = { id: rows[0].nativeWorkspaceId, path: rows[0].nativePath }
+
+  // The user renames the row through the native sidebar menu.
+  created[0].title = '我的应用'
+  await reconcileNativeWorkspaces({ ctx, store, log: () => {} })
+  assert.equal(rows[0].name, '我的应用', 'native rename must become the stored title')
+  assert.equal(rows[0].displayName, '我的应用')
+  assert.equal(rows[0].nativeTitle, '我的应用')
+
+  // Next pass: the desired title now equals the registry title, so no revert.
+  await reconcileNativeWorkspaces({ ctx, store, log: () => {} })
+  assert.equal(rows[0].name, '我的应用')
+  assert.equal(created[0].title, '我的应用')
+  assert.deepEqual(titleCalls, [], 'a settled native rename must not trigger setTitle')
+  assert.deepEqual(
+    { id: rows[0].nativeWorkspaceId, path: rows[0].nativePath },
+    anchor,
+    'renaming is display-only: the anchor identity never moves'
+  )
+  assert.deepEqual(created[0].sessionIds, [], 'renaming must not rebuild sessions')
+})
+
+test('S.4: a stale legacy auto title is still migrated, not adopted', async () => {
+  const rows = [workspace({
+    id: 'ws-stale',
+    name: 'dev-1 · demo',
+    displayName: 'dev-1 · demo',
+    deviceName: 'dev-1',
+    nativeWorkspaceId: '',
+    nativePath: ''
+  })]
+  const store = {
+    root: join(tmpdir(), 'dsh-ssh-title-stale'),
+    get workspaces() {
+      return rows
+    },
+    get hosts() {
+      return [HOST]
+    },
+    host: (id) => (id === 'host-1' ? HOST : null),
+    workspace: (id) => rows.find((row) => row.id === id) || null,
+    async patchWorkspace(id, patch) {
+      const row = rows.find((item) => item.id === id)
+      if (row) Object.assign(row, patch)
+      return row || null
+    }
+  }
+  const created = []
+  const registry = {
+    get: (id) => created.find((entity) => entity.id === id),
+    list: () => created,
+    async create(path, title) {
+      const existing = created.find((entity) => entity.path === path)
+      if (existing) return existing
+      const entity = {
+        id: `native-${created.length + 1}`,
+        path,
+        title,
+        sessionIds: [],
+        async setTitle(next) {
+          this.title = String(next)
+        }
+      }
+      created.push(entity)
+      return entity
+    },
+    async delete() {
+      return false
+    },
+    async resolveByPath() {
+      return null
+    },
+    async listStoredHeaders() {
+      return []
+    },
+    async indexHeaders() {}
+  }
+  const ctx = { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }
+
+  await reconcileNativeWorkspaces({ ctx, store, log: () => {} })
+  // Simulate a row created by the previous plugin release: it still carries the
+  // derived handle although the store migration has already renamed it.
+  created[0].title = LEGACY_NAME
+  await reconcileNativeWorkspaces({ ctx, store, log: () => {} })
+  assert.equal(rows[0].name, 'dev-1 · demo', 'the legacy handle must not overwrite the migrated title')
+  assert.equal(created[0].title, 'dev-1 · demo')
+})
+
 test('S.2: /overview carries displayPath/displayCwd/deviceLabel, never the anchor', async () => {
   const rows = [workspace({ name: '我的应用', remotePath: '/srv/app' })]
   const store = {

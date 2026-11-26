@@ -270,12 +270,12 @@ test('P.2-4: progress lives only in the attention area - no pill, badge or foote
   assert.doesNotMatch(LIST, /BackgroundPill/u)
   assert.doesNotMatch(DETAIL, /BackgroundPill/u)
   const overlays = [...APPLY.matchAll(/slots\.inject\('shell\.overlay',[\s\S]*?id: '([^']+)'/gu)].map((match) => match[1])
-  assert.deepEqual(overlays, ['ssh-remote-dialogs', 'ssh-remote-quick', 'ssh-remote-reconnect', 'ssh-remote-row-menu'])
+  assert.deepEqual(overlays, ['ssh-remote-dialogs', 'ssh-remote-quick', 'ssh-remote-reconnect', 'ssh-remote-row-dialogs'])
   // No shell.status / shell.header / bottom-bar registration survives.
   assert.doesNotMatch(APPLY, /slots\.inject\('(?:shell\.status|shell\.header|shell\.footer|shell\.bottombar)'/u)
   // Progress is polled through /ssh-remote/jobs only while a job is active.
   assert.match(read('36-job-polling.js'), /\/ssh-remote\/jobs\?id=/u)
   assert.match(read('36-job-polling.js'), /data\.job\.state === 'succeeded' \|\| data\.job\.state === 'failed' \|\| data\.job\.state === 'cancelled'/u)
-  // A device row cannot show a numeric badge count; the only row menu is the "..." button.
+  // A device row cannot show a numeric badge count; the row menu is native (S.4).
   assert.doesNotMatch(LIST, /badge/iu)
 })
