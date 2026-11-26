@@ -44,3 +44,31 @@ test('an explicit code is never overwritten and unknown failures stay bare', () 
   assert.equal(unknown.code, undefined)
   assert.equal(unknown.hint, undefined)
 })
+
+test('a vanished known-hosts record carries its own actionable code', () => {
+  const entry = ERROR_CATALOG['known-host-not-found']
+  assert.ok(entry, 'known-host-not-found is in the catalog')
+  assert.equal(entry.retryable, false)
+  assert.match(entry.hint, /刷新/u)
+  assert.match(entry.hintEn, /Refresh/u)
+  // The route answers 404 with this explicit code; the hint must follow it.
+  const payload = enrichFailure({
+    ok: false,
+    error: '没有找到这条已知主机记录（git.example.com:22）',
+    code: 'known-host-not-found'
+  })
+  assert.equal(payload.code, 'known-host-not-found')
+  assert.equal(payload.hint, entry.hint)
+  assert.equal(payload.retryable, false)
+})
+
+test('known-hosts "no record" text is classified without stealing host-key mismatches', () => {
+  assert.equal(classifyMessage('没有找到这条已知主机记录（git.example.com:22）'), 'known-host-not-found')
+  assert.equal(classifyMessage('no known host entry for git.example.com:22'), 'known-host-not-found')
+  assert.equal(classifyMessage('known_hosts: key not found'), 'known-host-not-found')
+  assert.equal(classifyMessage('unknown host key for git.example.com:22'), 'known-host-not-found')
+  // A changed/mismatched key keeps its own code from normalizeSshError; the
+  // new fallback must not claim those messages.
+  assert.equal(classifyMessage('host key changed for git.example.com:22: expected sha256:a, got sha256:b'), '')
+  assert.equal(classifyMessage('SSH 主机密钥校验失败（git.example.com:22）：Host key verification failed'), '')
+})

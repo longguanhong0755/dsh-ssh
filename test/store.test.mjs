@@ -19,7 +19,7 @@ test('a missing state file starts a fresh install and writes defaults', async (t
   assert.equal(store.loadError, null)
   const raw = await readFile(join(home, 'ssh-remote', 'state.json'), 'utf8')
   const saved = JSON.parse(raw)
-  assert.equal(saved.version, 2)
+  assert.equal(saved.version, 3)
   // '' follows the dsh build the desktop runs; the Host resolves it.
   assert.equal(saved.settings.dshVersion, '')
   assert.equal(saved.settings.nodeVersion, '')
@@ -48,7 +48,7 @@ test('a corrupt state file is backed up instead of overwritten', async (t) => {
 
   // A fresh, valid state replaced the unreadable one.
   const saved = JSON.parse(await readFile(statePath, 'utf8'))
-  assert.equal(saved.version, 2)
+  assert.equal(saved.version, 3)
   assert.ok(Array.isArray(saved.hosts))
 })
 
@@ -79,11 +79,10 @@ test('the legacy runtime default migrates to "follow this computer"', async (t) 
   await store.load()
   assert.equal(store.settings.dshVersion, '')
   assert.equal(store.settings.nodeVersion, '')
-  // The project survives the migration with a not-yet-allocated view port.
+  // The project survives the migration.
   assert.equal(store.workspaces.length, 1)
-  assert.equal(store.workspaces[0].viewPort, 0)
   const saved = JSON.parse(await readFile(statePath, 'utf8'))
-  assert.equal(saved.version, 2)
+  assert.equal(saved.version, 3)
   assert.equal(saved.settings.dshVersion, '')
 })
 

@@ -5,6 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { runnerFailureMessage } from '../lib/bridge.js'
+import { reasonOf } from '../lib/bridge/shared.js'
 
 const FALLBACK = 'the remote dsh runner exited before finishing this turn'
 
@@ -53,4 +54,43 @@ test('a watchdog stop is reported as the cause', () => {
 
 test('an empty log still explains what happened', () => {
   assert.equal(runnerFailureMessage('', FALLBACK), `${FALLBACK}; the remote log has no error line (retry, and inspect the remote service log if it repeats)`)
+})
+
+// The remote SDK's native `turn/end` reason nests the provider failure under
+// `reason.error`; the bridge used to read only `reason.message` and mirror the
+// bare kind ("error") into the anchor, losing the actionable text and code.
+test('a native turn error keeps its message and code', () => {
+  const message = '403: {"message":"Insufficient user balance. Please top up your user balance.","type":"billing_error"}'
+  assert.deepEqual(
+    reasonOf({ reason: { kind: 'error', error: { message, code: 'AUTH' } } }),
+    { kind: 'error', error: { message, code: 'AUTH' } }
+  )
+  // No code on the failure: the local reason must not invent one.
+  assert.deepEqual(
+    reasonOf({ reason: { kind: 'error', error: { message: 'provider unavailable' } } }),
+    { kind: 'error', error: { message: 'provider unavailable' } }
+  )
+})
+
+test('a legacy turn error keeps a top-level message and code', () => {
+  assert.deepEqual(
+    reasonOf({ reason: { kind: 'error', message: 'remote runner exited', code: 'RUNNER_EXIT' } }),
+    { kind: 'error', error: { message: 'remote runner exited', code: 'RUNNER_EXIT' } }
+  )
+})
+
+test('a turn error with only a kind falls back to the kind text', () => {
+  assert.deepEqual(reasonOf({ reason: { kind: 'error' } }), { kind: 'error', error: { message: 'error' } })
+})
+
+test('a completed turn is unchanged', () => {
+  assert.deepEqual(reasonOf({ reason: { kind: 'completed' } }), { kind: 'completed' })
+  assert.deepEqual(reasonOf({}), { kind: 'completed' })
+})
+
+test('an older runner failure object keeps its message and code', () => {
+  assert.deepEqual(
+    reasonOf({ reason: { kind: 'error', failure: { message: 'quota exhausted', code: 'AUTH' } } }),
+    { kind: 'error', error: { message: 'quota exhausted', code: 'AUTH' } }
+  )
 })

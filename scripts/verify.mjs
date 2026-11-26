@@ -8,7 +8,8 @@
 //   5. `lib/client.js` is exactly what `scripts/build-client.mjs` produces —
 //      a stale bundle is restored and the run fails, so a part edit can never
 //      ship without its generated entry;
-//   6. the npm tarball contains no local state, analysis notes or client parts.
+//   6. the npm tarball contains no local state, analysis notes or client parts;
+//   7. `lib/client.js` stays under the hard size cap (spec appendix A#16).
 //
 // Kept dependency-free and cross-platform: Windows cannot `execFile` npm.cmd
 // without a shell, so npm is invoked through a shell only there.
@@ -44,6 +45,17 @@ if (before !== after) {
   process.exit(1)
 }
 console.log('client bundle: up to date')
+
+// Hard size gate (spec appendix A#16). The bundle ships in the tarball and is
+// loaded by every DSH window, so growth needs a deliberate budget change; the
+// cap must not be raised just to make this gate pass.
+const BUNDLE_LIMIT = 1_258_291 // 1.2 MiB
+const bundleBytes = Buffer.byteLength(after, 'utf8')
+if (bundleBytes > BUNDLE_LIMIT) {
+  console.error(`verify: lib/client.js is ${bundleBytes} B, over the ${BUNDLE_LIMIT} B cap by ${bundleBytes - BUNDLE_LIMIT} B`)
+  process.exit(1)
+}
+console.log(`client bundle: ${bundleBytes} B (cap ${BUNDLE_LIMIT} B, headroom ${BUNDLE_LIMIT - bundleBytes} B)`)
 
 // A tarball must never carry machine state or the reverse-engineering notes
 // that `.gitignore` keeps out of the repository.

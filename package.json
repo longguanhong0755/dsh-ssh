@@ -1,7 +1,7 @@
 {
   "name": "@looooong/dsh-ssh",
-  "version": "0.4.1",
-  "description": "Remote workspaces for DeepSeek Harness: deploy and supervise a persistent dsh runtime on an SSH host, WSL distribution or Docker container, project it into the native workspace list, chat from the local app, and open the remote DSH in your own browser.",
+  "version": "0.5.0-beta.1",
+  "description": "Remote workspaces for DeepSeek Harness: deploy and supervise a persistent dsh runtime on an SSH host, WSL distribution or Docker container, project it into the native workspace list, and use it from the local app: chat, terminal, files and port forwarding.",
   "license": "MIT",
   "author": "longguanhong0755",
   "repository": {
@@ -51,6 +51,7 @@
     "!lib/client",
     "bin",
     "scripts",
+    "THIRD_PARTY_NOTICES.md",
     "docs/*.png",
     "docs/errors.md",
     "cordis.patch.yml",
@@ -78,7 +79,8 @@
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-ui-renderer",
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-primitives"
       ],
       "platform": "web"
     }
@@ -92,6 +94,12 @@
     }
   },
   "dependencies": {
+    "@xterm/addon-serialize": "0.13.0",
+    "@xterm/headless": "5.5.0",
     "ssh2": "^1.16.0"
+  },
+  "devDependencies": {
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0"
   }
 }

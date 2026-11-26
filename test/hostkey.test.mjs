@@ -48,7 +48,4 @@ test('the target facade reports keys for SSH and nothing for local backends', as
   assert.equal(targets.hostKeyFor({ host: 'a.example', port: 22 }).fingerprint, 'SHA256:a')
   assert.equal(targets.hostKeyFor({ host: 'wsl', kind: 'wsl', distro: 'Ubuntu' }), null)
   assert.equal(await targets.forgetHostKey({ host: 'wsl', kind: 'wsl', distro: 'Ubuntu' }), false)
-  // A local target never opens an SSH channel.
-  await assert.rejects(targets.forwardOut({ host: 'wsl', kind: 'wsl', distro: 'Ubuntu' }, 39080),
-    (error) => error.code === 'view-unsupported')
 })

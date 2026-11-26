@@ -10,6 +10,15 @@ always comes with the next action.
 
 | 代码 | 处理方式 | 可重试 |
 | --- | --- | --- |
+| `config-parse-failed` | 配置文件解析失败。确认它是有效的 JSON/配置格式，或先从备份恢复。 | 否 |
+| `config-write-failed` | 配置写不进去。检查配置文件和所在目录的写权限、磁盘空间，再重试。 | 是 |
+| `editor-unavailable` | 找不到设置里的本机编辑器。到设置里重新选一个可执行文件，或清空这一项改用系统默认程序。 | 是 |
+| `file-binary` | 这是二进制文件（含 NUL 字节），不能当文本编辑。需要改就先下载，改完再上传。 | 否 |
+| `file-remote-changed` | 保存前发现远端文件已被改过。重新打开或对比差异，确认要覆盖再保存。 | 是 |
+| `file-too-large` | 文件超过编辑上限。改用下载，或在远端终端里处理这个文件。 | 否 |
+| `forward-bind-failed` | 本机监听端口被占用。关掉占用它的程序，或让插件换一个空闲的本地端口。 | 是 |
+| `forward-remote-denied` | 远端 sshd 不允许端口转发（AllowTcpForwarding 关闭），或该端口在这个用户下不可绑定。在服务器上放开转发，或换一个端口。 | 否 |
+| `known-host-not-found` | 这条主机密钥记录已经不存在（可能刚被删除或已过期），刷新列表即可。 | 否 |
 | `preflight-failed` | 按上面的检查项处理后再试：换 Linux 目标、清理磁盘、确认主目录可写，或改用「本机下载后上传」。 | 是 |
 | `remote-authentication-failed` | 检查用户名、密码或私钥；确认服务器允许这种登录方式（PasswordAuthentication / PubkeyAuthentication）。 | 是 |
 | `remote-authentication-key-missing` | 这台设备的凭据没有读到（系统凭据库可能已锁定），重新输入一次密码或私钥口令。 | 是 |
@@ -19,6 +28,8 @@ always comes with the next action.
 | `remote-host-key-changed` | 主机密钥与上次记录不一致。确认这台机器确实重装过，再在设备详情里更新指纹。 | 否 |
 | `remote-host-not-found` | 主机名解析失败，检查拼写，或直接填 IP 地址。 | 是 |
 | `remote-host-unreachable` | 网络不通或端口未开放：先在终端试一次 ssh，再检查防火墙和 SSH 服务。 | 是 |
+| `route-all-failed` | 所有线路都连不上。按错误里每条线路给出的原因逐条排查，或先只测一条线路，再决定换主线路。 | 是 |
+| `route-none` | 这台设备还没有可用线路。到设备设置里加一条（主机、端口、用户名），再试一次。 | 是 |
 | `runtime-disk-low` | 远端主目录剩余空间不足（需要约 300 MB）。清理后重试。 | 是 |
 | `runtime-install-failed` | 安装 npm 包失败，展开日志看最后几行；常见原因是镜像不可达或磁盘满。 | 是 |
 | `runtime-no-service-manager` | 这台机器没有 systemd，服务会用 setsid + crontab 常驻；如果也没装 crontab，重启后需要手动重连。 | 是 |
@@ -29,16 +40,23 @@ always comes with the next action.
 | `runtime-sudo-required` | 安装系统服务需要 root 或 sudo。换用 root 账号，或让插件退回 setsid 方式运行。 | 是 |
 | `runtime-unsupported-platform` | 远端服务依赖 Linux 的 systemd/setsid；请使用 Linux 主机、WSL 或 Docker。 | 否 |
 | `source-server-update-in-progress` | 另一台桌面正在更新这台设备的远端服务，等它完成后再重试。 | 是 |
-| `view-docker-port-unpublished` | 这个容器没有发布 Web 端口，无法在本地打开远程界面。重建容器时加 `-p 127.0.0.1:<端口>:<端口>`。 | 否 |
-| `view-port-conflict` | 本机转发端口被占用。换一个项目端口或关闭占用该端口的程序后重试。 | 是 |
-| `view-target-offline` | 远端服务没有运行。先启动项目，或点「重启服务」。 | 是 |
-| `view-token-missing` | 没有在服务日志里找到启动令牌。点「重启服务」会生成新的令牌。 | 是 |
-| `view-unsupported` | 这个目标类型暂不支持在本地打开远程界面。 | 否 |
+| `terminal-closed` | 终端已经关闭（连接断开或会话结束）。需要继续操作就重新打开一个终端；远端正在运行的任务不受影响。 | 否 |
+| `terminal-limit` | 同时打开的终端数量已达上限。先关掉不用的终端，等它断开后再开新的。 | 是 |
+| `terminal-offline` | 终端没能打开远端通道。确认设备在线后点「重新连接」；仍失败就看设备详情里的连接错误。 | 是 |
 
 ## English
 
 | Code | What to do | Retryable |
 | --- | --- | --- |
+| `config-parse-failed` | The config file could not be parsed. Make sure it is valid JSON/config, or restore it from a backup. | No |
+| `config-write-failed` | Writing the config failed. Check the config file and directory permissions and free space, then retry. | Yes |
+| `editor-unavailable` | The configured local editor cannot be found. Pick a valid executable in settings, or clear it to use the system default. | Yes |
+| `file-binary` | This is a binary file (contains NUL bytes) and cannot be edited as text. Download it, edit locally, then upload it back. | No |
+| `file-remote-changed` | The remote file changed since it was opened. Reopen it or review the diff before overwriting it. | Yes |
+| `file-too-large` | The file is larger than the editor limit. Download it, or work on it from a remote shell. | No |
+| `forward-bind-failed` | The local listen port is taken. Free it, or let the plugin pick another free local port. | Yes |
+| `forward-remote-denied` | The remote sshd refused the forward (AllowTcpForwarding is off, or the port is not bindable for this user). Enable forwarding on the server, or pick another port. | No |
+| `known-host-not-found` | This host-key record no longer exists (it may have just been deleted or expired). Refresh the list. | No |
 | `preflight-failed` | Fix the failing checks first: a Linux target, free disk, a writable home, or download-locally mode. | Yes |
 | `remote-authentication-failed` | Check the user, password or key, and that the server allows this login method. | Yes |
 | `remote-authentication-key-missing` | The stored credential could not be read; enter the password or passphrase again. | Yes |
@@ -48,6 +66,8 @@ always comes with the next action.
 | `remote-host-key-changed` | The host key changed. Confirm the machine was reinstalled, then update the fingerprint in the device details. | No |
 | `remote-host-not-found` | The host name did not resolve; check the spelling or use an IP address. | Yes |
 | `remote-host-unreachable` | The host is unreachable: try ssh in a terminal, then check the firewall and SSH service. | Yes |
+| `route-all-failed` | Every route failed. Work through the reason listed for each route, or test one route at a time before switching the active one. | Yes |
+| `route-none` | This device has no usable route. Add one (host, port, user) in the device settings, then retry. | Yes |
 | `runtime-disk-low` | The remote home is low on space (about 300 MB needed). Free space and retry. | Yes |
 | `runtime-install-failed` | Installing the npm package failed; expand the log for the last lines (registry or disk). | Yes |
 | `runtime-no-service-manager` | No systemd here; the service runs under setsid + crontab. Without crontab it must be reconnected after a reboot. | Yes |
@@ -58,8 +78,6 @@ always comes with the next action.
 | `runtime-sudo-required` | Installing the system service needs root or sudo. Use root, or let the plugin fall back to setsid. | Yes |
 | `runtime-unsupported-platform` | The remote service needs Linux systemd/setsid; use a Linux host, WSL or Docker. | No |
 | `source-server-update-in-progress` | Another desktop is updating this device; retry when it finishes. | Yes |
-| `view-docker-port-unpublished` | This container publishes no web port. Recreate it with `-p 127.0.0.1:<port>:<port>`. | No |
-| `view-port-conflict` | The local forwarding port is busy. Free it or use another project port. | Yes |
-| `view-target-offline` | The remote service is not running. Start the project or restart the service. | Yes |
-| `view-token-missing` | No launch token in the service log. Restarting the service mints a new one. | Yes |
-| `view-unsupported` | Opening the remote UI locally is not supported for this target type yet. | No |
+| `terminal-closed` | This terminal is already closed (connection dropped or session ended). Open a new terminal to continue; remote tasks are unaffected. | No |
+| `terminal-limit` | The open-terminal limit is reached. Close a terminal you no longer use, then open a new one. | Yes |
+| `terminal-offline` | The terminal could not open a channel to the host. Confirm the device is online and reconnect; if it still fails, read the connection error in the device details. | Yes |
