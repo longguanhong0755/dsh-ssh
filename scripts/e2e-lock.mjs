@@ -9,8 +9,14 @@
 //
 //   acquire -> contend -> release -> stale takeover -> concurrent race
 //
+// Safety: the throwaway root is `/tmp/dsh-ssh-lock-<stamp>/runtime` (override
+// with `--runtime-root`); every remote path is checked up front and every pool
+// command is guarded (`scripts/e2e-safe-root.mjs`). `--dry-run` prints the plan
+// and exits 0; `--allow-remote-write` is the warned escape hatch.
+//
 //   node scripts/e2e-lock.mjs --hosts home130
 //   node scripts/e2e-lock.mjs --hosts home130,home132 --verbose
+//   node scripts/e2e-lock.mjs --hosts home130 --dry-run
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -21,15 +27,20 @@ import { SSHPool } from '../lib/ssh.js'
 import { TargetPool } from '../lib/targets.js'
 import { RemoteManager } from '../lib/remote.js'
 import { q } from '../lib/util.js'
+import {
+  assertSafeRemotePaths,
+  defaultRemoteRoot,
+  guardRemotePool,
+  joinRemotePath,
+  parseArgs,
+  printDryRun,
+  stringArg
+} from './e2e-safe-root.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const args = new Map()
-for (let i = 2; i < process.argv.length; i += 1) {
-  const arg = process.argv[i]
-  if (!arg.startsWith('--')) continue
-  const next = process.argv[i + 1]
-  args.set(arg.slice(2), next && !next.startsWith('--') ? next : true)
-}
+const args = parseArgs(process.argv.slice(2))
+const dryRun = args.has('dry-run')
+const allowRemoteWrite = args.has('allow-remote-write')
 
 const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').slice(0, 19)
 const outRoot = resolve(String(args.get('out') || join(repo, '..', 'analysis', 'e2e-lock', stamp)))
@@ -38,6 +49,43 @@ const tempHome = join(outRoot, 'home')
 const wantedHosts = String(args.get('hosts') || 'home130').split(',').map((name) => name.trim()).filter(Boolean)
 const verbose = args.has('verbose')
 const version = 'lock-e2e'
+
+const remoteRoot = stringArg(args, 'remote-root', defaultRemoteRoot(stamp, 'dsh-ssh-lock'))
+const runtimeRoot = stringArg(args, 'runtime-root', joinRemotePath(remoteRoot, 'runtime'))
+const lockDir = joinRemotePath(runtimeRoot, 'install.lock')
+
+const remotePlan = [
+  { label: 'remote root', path: remoteRoot },
+  { label: 'runtime root', path: runtimeRoot },
+  { label: 'install lock', path: lockDir },
+  { label: 'lock holder', path: joinRemotePath(lockDir, 'holder') }
+]
+
+try {
+  assertSafeRemotePaths(remotePlan, { allowRemoteWrite })
+} catch (error) {
+  console.error(`[e2e:safety] ${error.message}`)
+  process.exit(1)
+}
+
+if (dryRun) {
+  printDryRun({
+    script: 'e2e-lock',
+    root: remoteRoot,
+    paths: remotePlan,
+    commands: [
+      `rm -rf ${runtimeRoot}`,
+      `rm -rf ${lockDir}`,
+      `mkdir -p ${lockDir}`,
+      `printf 'started=%s\\nversion=%s\\n' <epoch> lock-e2e > ${joinRemotePath(lockDir, 'holder')}`,
+      `cat ${joinRemotePath(lockDir, 'holder')}`,
+      `test -d ${lockDir} && echo dir-present || echo dir-gone`,
+      `rm -rf ${runtimeRoot}`
+    ],
+    note: 'Only the install-lock protocol under the /tmp runtime root is exercised; the deployed ~/.dsh-remote runtime is never touched.'
+  })
+  process.exit(0)
+}
 
 const results = []
 const failures = []
@@ -122,17 +170,16 @@ async function makeManager() {
     }
   })
   const pool = new TargetPool({ sshPool })
+  const guard = guardRemotePool(pool, { allowRemoteWrite, label: 'e2e-lock' })
   const manager = new RemoteManager({ dshHome: tempHome, pool, store, log: (level, message) => {
     if (verbose || level === 'error') console.log(`[manager:${level}] ${message}`)
   } })
-  return { store, pool, manager }
+  return { store, pool, manager, guard }
 }
 
 async function runHost(host, pool, manager) {
-  // Throwaway runtime root per run: the deployed `~/.dsh-remote/runtime` is
-  // never part of this test.
-  const runtimeRoot = `/root/dsh-lock-e2e-${stamp}`
-  const lockDir = `${runtimeRoot}/install.lock`
+  // Throwaway runtime root per run (under /tmp): the deployed
+  // `~/.dsh-remote/runtime` is never part of this test.
   let firstLock = null
   const readHolder = async () => (await pool.exec(host, `cat ${q(`${lockDir}/holder`)} 2>/dev/null || true`, { timeoutMs: 20000 })).stdout.trim()
 
@@ -215,7 +262,7 @@ async function runHost(host, pool, manager) {
 async function main() {
   await mkdir(outRoot, { recursive: true })
   const hosts = await cloneHosts()
-  const { pool, manager } = await makeManager()
+  const { pool, manager, guard } = await makeManager()
   try {
     for (const host of hosts) {
       await step(host, 'connect', async () => {
@@ -234,7 +281,9 @@ async function main() {
         // Already gone.
       }
     }
-    await writeFile(join(outRoot, 'summary.json'), `${JSON.stringify({ stamp, results, failures }, null, 2)}\n`, 'utf8')
+    await writeFile(join(outRoot, 'summary.json'), `${JSON.stringify({
+      stamp, remoteRoot, runtimeRoot, lockDir, results, failures, guardViolations: guard.violations
+    }, null, 2)}\n`, 'utf8')
     console.log(`\n${failures.length ? 'FAILED' : 'OK'}: ${results.length} steps, ${failures.length} failure(s); logs in ${outRoot}`)
     if (failures.length) process.exitCode = 1
   }

@@ -49,4 +49,8 @@ jobs:
             }
             console.log(`publishing ${pkg.name}@${pkg.version}`);
           '
+      # Package contents and the byte cap are release gates: `verify` already
+      # checks the bundle size, and pack:check rejects docs/analysis/test files
+      # and the local state files from the published tarball.
+      - run: npm run pack:check
       - run: npm publish --access public

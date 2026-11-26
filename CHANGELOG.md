@@ -1,6 +1,33 @@
 # Changelog
 
-## 0.5.0-beta.1 — 0.5.0 首个测试版（骨架，发布前由文档任务 M7d 收尾）
+## 0.5.0-beta.2 — 2026-11-26
+
+0.5.0 候选版本：功能已封版，本版只修稳定性、可访问性与术语。
+
+### 修复
+
+- 桥接 v2：远端回合日志是唯一权威，每行一个带 `generation`/`seq`/`eventId` 的信封；按水位去重、缺口回补，断线从 `lastSeq + 1` 续读。同一会话任一时刻只有一个读者：v2 follow 是默认，v1 tail/poll 只作回退且互斥。旧 runtime 仍写 v1 日志时，由本地适配层按物理行号补信封，不要求远端升级。
+- 强杀恢复：本地存在未闭合 turn/step 而通道已消失时，先按 `turnId` 向远端收养；收养不了就在 1 秒内写 `step/end` 与 `turn/end(interrupted)`，不再等下一条用户消息。心跳 15 秒未到只标记断开并重连，不判回合失败；未完成的工具调用写明结果未知，不伪造失败。
+- 生命周期：传输断开与 runner 退出分开判断，传输抖动不 failTurn；轮询只在面板挂载且页面可见时运行，隐藏时退避，恢复后先刷一次；新增的 timer/observer/listener 都带清理函数，重载不留残留。
+- 终端：每个会话一条常驻 PTY 通道，输出写入 256 KiB 环形缓冲，客户端按 cursor 读取；SSH 抖动时保留会话、屏幕与待发按键，按 500ms 到 4s 退避重连，按键在重连后按序补发，连接启用 `setNoDelay`。
+- 文件保存：结果区分「未执行」（远端字节未变）与「未知」（可能已写入但无法确认）。未知结果不自动重试，界面提示先核对远端再决定是否覆盖；冲突仍以 409 拦截，写入走临时文件加原子 rename，权限保持不变。
+- 端口转发：`lastActive` 只在真正开始/停止时写，自动启动只恢复上次真在跑的规则；SSH 传输升级后重新确认 `-R` 监听；远端端口被占用时保留原错误，不报告 listening。
+- 原生工作区：悬浮、复制与 aria 的首帧就是远端路径，映射未就绪时宁可不显示也不露出锚点；工作区动作由原生菜单贡献，保留原生重命名与删除；原生菜单改过的标题同步回 store，不被旧显示名覆盖。
+- 设置与对话框：补齐焦点陷阱、Esc 关闭、关闭后焦点归还、`aria-modal` 与标题/描述关联，焦点环可见；系统启用「减少动态效果」时不再循环动画。
+- 错误呈现：连接类错误补 `stage` 与 `action`，凭据与主机密钥失败不再给无效重试；成功响应形状不变。
+
+### 变更
+
+- 界面与文档术语统一为「设备 / 工作区」，对照表见 `docs/terminology.md`。
+- 客户端 bundle 仍在体积上限内；`npm run verify` 全绿。
+
+### 发布
+
+- 版本 0.5.0-beta.2，作为 0.5.0 候选；0.5.0 等真机验收通过后发布。
+
+## 0.5.0-beta.1 — 2026-11-26
+
+0.5.0 首个测试版（内部骨架，未发布）。
 
 ### 新增
 
@@ -76,10 +103,10 @@
 
 #### 工具
 
-- 状态轮询改为按主机批量：`statusMany` 用一台设备一次 exec 跑完该设备所有工作区（`@@WSS:<n>@@`/`@@SVC:<n>@@` 分段），不再按项目数开 SSH 通道；主机级失败只把该设备的工作区标成 `unreachable`，不影响其它设备。成功后 `markHostConnected`，失败 `markHostUnreachable`，只在状态变化时落盘。设备页与侧栏行装饰改用单请求 `GET /ssh-remote/overview`（hosts + workspaces + settings），设备行悬停预热 `POST /ssh-remote/hosts/warm`（按主机 60 秒节流）。`scripts/e2e-live.mjs` 增加 `health` 与 `status batch` 两步，home130/home132 实测 22/22 通过。
+- 状态轮询改为按主机批量：`statusMany` 用一台设备一次 exec 跑完该设备所有工作区（`@@WSS:<n>@@`/`@@SVC:<n>@@` 分段），不再按项目数开 SSH 通道；主机级失败只把该设备的工作区标成 `unreachable`，不影响其它设备。成功后 `markHostConnected`，失败 `markHostUnreachable`，只在状态变化时落盘。设备页与侧栏行装饰改用单请求 `GET /ssh-remote/overview`（hosts + workspaces + settings），设备行悬停预热 `POST /ssh-remote/hosts/warm`（按主机 60 秒节流）。`scripts/e2e-live.mjs` 增加 `health` 与 `status batch` 两步，真机实测 22/22 通过。
 - `/ssh-remote/health` 从「只报版本号」改成真正的本地自检：store、anchor/registry、bridge 会话与 journal、SSH 连接、凭据存储；`?deep=1` 时按工作区探测远端运行态（带超时），不写任何状态。9 个单测覆盖健康/缺失/残留/SDK 失败/深探测/超时/跳过主机/连接计数。
 
-- 新增真机稳定性矩阵：`scripts/e2e-live.mjs` 用临时 DSH home（克隆主机记录、不碰用户工作区）在专用远端目录走完 `连接 → 创建 → 连续探测 ×5 → SSH 掉线 → 停止 → 启动 → 重启 → 日志 → 删除`，可用 `--parallel` 并发创建两个工作区，产物写到 `analysis/e2e/<stamp>/`；`scripts/e2e-bridge.mjs` 用真实远端 dsh + 假本地 Agent 跑首轮、追问、排队、取消与「回合中 SSH 掉线」，失败时保留远端 `out.jsonl`/`err.log`/pid 与本地回合状态。两者都在 finally 里清理远端目录，并 `pool.dispose()` 让 Node 退出；`npm run e2e:live` / `npm run e2e:bridge` 直接复现（130/132 实测全绿）。另加 `scripts/reload.mjs`（`npm run reload`）：通过 pluginManager RPC 热重载插件并等到 `fiberPhase=active`，用于不重启应用地验证新代码。
+- 新增真机稳定性矩阵：`scripts/e2e-live.mjs` 用临时 DSH home（克隆主机记录、不碰用户工作区）在专用远端目录走完 `连接 → 创建 → 连续探测 ×5 → SSH 掉线 → 停止 → 启动 → 重启 → 日志 → 删除`，可用 `--parallel` 并发创建两个工作区，产物写到 `analysis/e2e/<stamp>/`；`scripts/e2e-bridge.mjs` 用真实远端 dsh + 假本地 Agent 跑首轮、追问、排队、取消与「回合中 SSH 掉线」，失败时保留远端 `out.jsonl`/`err.log`/pid 与本地回合状态。两者都在 finally 里清理远端目录，并 `pool.dispose()` 让 Node 退出；`npm run e2e:live` / `npm run e2e:bridge` 直接复现（真机实测全绿）。另加 `scripts/reload.mjs`（`npm run reload`）：通过 pluginManager RPC 热重载插件并等到 `fiberPhase=active`，用于不重启应用地验证新代码。
 - 新增 `npm run verify` 与 GitHub Actions：一条命令依次跑模块语法校验、185 个测试、`lib/client.js` 重新构建后逐字节比对（发现过期会还原并失败）、`npm pack --dry-run` 内容审计（拒绝 `analysis/`、`state.json`、`known_hosts.json`、`lib/client/` 等本机文件进入包）。CI 在 Ubuntu（Node 22/24）与 Windows（Node 22）各跑一遍。
 - 新增 `npm run scan`（`scripts/session-scan.mjs`）：只读扫描 `DSH_HOME/sessions` 下的 `session.v4.jsonl.zstd`，逐份报告帧布局、解压、JSON 行完整性与最后一个事件类型；有问题的会话以退出码 1 结束，便于在「会话从侧栏消失」时先定位日志，而不是靠猜。
 
@@ -115,7 +142,7 @@
 - 修复远程会话 `/compact` 在旧运行时工作区上直接失败：会话附载、每轮开始和压缩前都会把工作区切到设置中的目标运行时（目标版本已安装时），并停掉用旧 dsh 启动的 SDK/warm runner 后重新启动；不再因为 journal 里记录的旧 dsh 路径而一直提示 `still runs dsh 0.2.1-rc.5`。目标版本尚未安装时，错误信息会明确要求先在设备页重新安装远端服务。
 - 修复远端 runner 异常退出时把普通 info 日志（如 `[llm-deepseek-api-key] model listing ...`）当作失败原因显示：现在只保留真正的错误行，没有错误行时明确说明 runner 已退出并提示重试/查看远端日志。
 - 修复启动远程会话偶发「SFTP 写入超时（30s）」后每次都失败：这台设备的 SFTP 往返实测 1–6 秒，单个小文件写入就要 7–14 秒，原来 30 秒的总预算过紧；现在 SFTP 子系统打开（30s）与写入（60s）分开计时，超时会销毁已经失效的连接；写入是幂等操作，连接级失败会换一条新连接重试一次。上传超时也改为丢弃坏连接，不再让死 socket 留在池里毒化后续调用。
-- 界面文案中的 ZCode 改为 dsh：文件夹信任提示、文件夹浏览提示、远端下载方式说明；远端下载说明同时改为「配置的 npm 源」，不再提 ZCode CDN。
+- 界面文案中的旧品牌名改为 dsh：文件夹信任提示、文件夹浏览提示、远端下载方式说明；远端下载说明同时改为「配置的 npm 源」，不再提旧 CDN。
 - 修复创建项目偶尔永久卡在「执行中… / 正在读取 …」：SSH 握手在服务器 banner 之后被断开时，ssh2 只发 `close` 不发 `error` 并清掉自己的 `readyTimeout`，连接池的 `ready` promise 永不 settle；现在握手结束/关闭/超时都会结算，失效的池化连接不再复用，连接获取、通道打开与 SFTP 上传/写入全部有独立超时。
 - 长任务增加看门狗：创建/准备/启动/重启/移除任务在整任务超时或长时间没有新日志时明确失败（并中止信号），客户端遇到已被插件重载丢弃的 job 会提示重新执行，不再无限轮询。
 - 桥接步骤结束前补齐未收到结果的 tool/call：写入与原生一致的 `ToolOutcomeUnknownError` 结果（`TOOL_OUTCOME_UNKNOWN`），并丢弃没有对应调用记录的迟到 `tool/result`，避免 anchor 在 `step/end` 处留下无法解析的工具调用。
@@ -137,7 +164,7 @@
 ### 稳定性
 
 - `state.json` 损坏时先备份为 `state.json.corrupt-<timestamp>`，不再用空状态覆盖；读取失败（权限/IO）时拒绝所有写入。
-- 旧版 ZCode 设备导入只执行一次，删除设备后重启不会再次导入。
+- 旧版客户端设备导入只执行一次，删除设备后重启不会再次导入。
 - `bridge.json` 改为同步加载，插件重载/移除设备时不会再写入空 journal。
 - SSH 命令超时后关闭远端 channel；UTF-8 输出不再因分块解码而错位；测试连接结束后释放连接。
 - 冷启动期间取消会话会终止已启动的远端进程，不再留下孤儿任务。

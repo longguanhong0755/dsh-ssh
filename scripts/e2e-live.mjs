@@ -28,15 +28,20 @@ import { TargetPool } from '../lib/targets.js'
 import { RemoteManager } from '../lib/remote.js'
 import { buildHealth } from '../lib/health.js'
 import { q } from '../lib/util.js'
+import {
+  assertSafeRemotePaths,
+  defaultRemoteRoot,
+  guardRemotePool,
+  joinRemotePath,
+  parseArgs,
+  printDryRun,
+  stringArg
+} from './e2e-safe-root.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const args = new Map()
-for (let i = 2; i < process.argv.length; i += 1) {
-  const arg = process.argv[i]
-  if (!arg.startsWith('--')) continue
-  const next = process.argv[i + 1]
-  args.set(arg.slice(2), next && !next.startsWith('--') ? next : true)
-}
+const args = parseArgs(process.argv.slice(2))
+const dryRun = args.has('dry-run')
+const allowRemoteWrite = args.has('allow-remote-write')
 
 const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').slice(0, 19)
 const outRoot = resolve(String(args.get('out') || join(repo, '..', 'analysis', 'e2e', stamp)))
@@ -46,10 +51,54 @@ const wantedHosts = String(args.get('hosts') || 'home130,home132').split(',').ma
 const keep = args.has('keep')
 const parallel = args.has('parallel')
 const verbose = args.has('verbose')
-const remoteBase = String(args.get('remote-base') || `/root/dsh-ssh-e2e-${stamp}`)
+// `--remote-root` covers project + runtime; the older `--remote-base` only
+// renames the project directory and is kept for existing run books.
+const remoteRoot = stringArg(args, 'remote-root', defaultRemoteRoot(stamp, 'dsh-ssh-e2e'))
+const runtimeHome = stringArg(args, 'remote-runtime-root', remoteRoot)
+const remoteBase = stringArg(args, 'remote-base', joinRemotePath(remoteRoot, 'projects'))
 
 const startedAt = Date.now()
 const results = []
+
+const remotePlan = [
+  { label: 'remote root', path: remoteRoot },
+  { label: 'remote runtime home', path: runtimeHome },
+  { label: 'runtime root', path: joinRemotePath(runtimeHome, '.dsh-remote', 'runtime') },
+  { label: 'workspace root', path: joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces') },
+  { label: 'project base', path: remoteBase },
+  ...wantedHosts.map((name) => ({ label: `project ${name}`, path: `${remoteBase}-${name}` }))
+]
+if (parallel) {
+  for (const index of [1, 2]) remotePlan.push({ label: `parallel project ${index}`, path: `${remoteBase}-par-${index}` })
+}
+
+try {
+  assertSafeRemotePaths(remotePlan, { allowRemoteWrite })
+} catch (error) {
+  console.error(`[e2e:safety] ${error.message}`)
+  process.exit(1)
+}
+
+if (dryRun) {
+  printDryRun({
+    script: 'e2e-live',
+    root: remoteRoot,
+    runtimeRoot: runtimeHome,
+    paths: remotePlan,
+    commands: [
+      `mkdir -p ${remoteBase}`,
+      `mkdir -p ${joinRemotePath(runtimeHome, '.dsh-remote', 'runtime')}`,
+      `mkdir -p ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces')}`,
+      `# RemoteManager.create(): project dir under ${remoteBase}-<host>; runtime install under ${joinRemotePath(runtimeHome, '.dsh-remote', 'runtime')}`,
+      `# start (setsid forced by the harness): setsid nohup <wsRoot>/run/start.sh >> <wsRoot>/dsh.log 2>&1 </dev/null &`,
+      `# stop: sh <wsRoot>/run/stop.sh`,
+      `rm -rf ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>')}`,
+      `rm -rf ${remoteBase}-<host>`
+    ],
+    note: 'RemoteManager.hostHome is overridden to the runtime home and installService is forced to setsid, so no home deploy root, systemd unit or crontab write can happen.'
+  })
+  process.exit(0)
+}
 
 function sleep(ms) {
   return new Promise((done) => setTimeout(done, ms))
@@ -166,10 +215,20 @@ async function makeManager(hostList) {
   const pool = new TargetPool({ sshPool, log: (level, message) => {
     if (verbose) console.log(`[pool:${level}] ${message}`)
   } })
+  const guard = guardRemotePool(pool, { allowRemoteWrite, label: 'e2e-live' })
   const manager = new RemoteManager({ dshHome: tempHome, pool, store, log: (level, message) => {
     if (verbose || level === 'error') console.log(`[manager:${level}] ${message}`)
   } })
-  return { store, pool, manager }
+  // Safety seams, all inside the harness (no lib/ change):
+  // - hostHome puts ~/.dsh-remote under /tmp, so runtime + workspaces follow;
+  // - installService is forced to setsid: no /etc/systemd/system unit and no
+  //   crontab @reboot line is written on a host that must stay read-only;
+  // - credentials are never synced (the caller already passes false).
+  manager.hostHome = async () => runtimeHome
+  manager.installService = async () => ({ kind: 'setsid' })
+  manager.addRebootCron = async () => {}
+  manager.syncCredentials = async () => ({ synced: false, reason: 'e2e harness: credential sync disabled' })
+  return { store, pool, manager, guard }
 }
 
 async function saveStep(host, stepName, value) {
@@ -189,11 +248,9 @@ async function runHost(host, manager, pool) {
   const remotePath = `${remoteBase}-${host.name}`
   let workspace = null
   const keepRemote = () => {
+    // setsid only: nothing outside the /tmp root needs cleanup.
     const cleanup = [
-      workspace ? `systemctl stop ${workspace.unit} 2>/dev/null || true` : '',
-      workspace ? `systemctl disable ${workspace.unit} 2>/dev/null || true` : '',
-      workspace ? `rm -f /etc/systemd/system/${workspace.unit}.service` : '',
-      'systemctl daemon-reload 2>/dev/null || true',
+      workspace ? `sh ${workspace.stopPath} 2>/dev/null || true` : '',
       workspace ? `rm -rf ${workspace.wsRoot}` : '',
       `rm -rf ${remotePath}`
     ].filter(Boolean).join('\n')
@@ -355,12 +412,14 @@ async function runHost(host, manager, pool) {
     //    directory itself is intentionally preserved by the plugin.
     await step(host, 'remove', async () => {
       await manager.removeWorkspace(host, workspace, { onLog })
-      const unit = workspace.unitPath || `/etc/systemd/system/${workspace.unit}.service`
+      // The harness forces setsid (no unit file); only probe a unit when the
+      // product actually reported one.
+      const unit = workspace.unitPath || ''
       const probe = await pool.exec(host, [
-        `test -e ${q(unit)} && echo unit-present || echo unit-gone`,
+        unit ? `test -e ${q(unit)} && echo unit-present || echo unit-gone` : 'echo unit-none',
         `test -d ${q(workspace.wsRoot)} && echo root-present || echo root-gone`
       ].join('\n'), { timeoutMs: 20000 })
-      if (probe.stdout.includes('unit-present')) throw new Error(`unit file still present: ${unit}`)
+      if (unit && probe.stdout.includes('unit-present')) throw new Error(`unit file still present: ${unit}`)
       if (probe.stdout.includes('root-present')) throw new Error(`workspace root still present: ${workspace.wsRoot}`)
       const listed = await manager.status(host, workspace, { fresh: true, skipLog: true }).catch(() => null)
       await saveStep(host, 'remove', { probe: probe.stdout, statusAfterRemove: listed })
@@ -428,7 +487,7 @@ async function main() {
   console.log(`e2e: temp dsh home ${tempHome}`)
   const hosts = await cloneHosts()
   console.log(`e2e: hosts ${hosts.map((host) => host.name).join(', ')}`)
-  const { manager, pool } = await makeManager(hosts)
+  const { manager, pool, guard } = await makeManager(hosts)
   try {
     if (parallel) await runParallel(hosts, manager, pool)
     for (const host of hosts) {
@@ -447,7 +506,11 @@ async function main() {
       elapsedMs: Date.now() - startedAt,
       sourceHome,
       tempHome,
+      remoteRoot,
+      runtimeHome,
       remoteBase,
+      allowRemoteWrite,
+      guardViolations: guard.violations,
       keep,
       results,
       pass: results.filter((item) => item.outcome === 'PASS').length,

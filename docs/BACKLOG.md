@@ -23,13 +23,14 @@
 | B-28 | 目录选择器路径输入语义统一 | 输入绝对路径、`~`、相对路径或搜索词时行为可预期，不再「有时跳转、有时搜索」 | 四分支：绝对/`~`/相对=导航，纯词=搜索；`lib/client/62-remote-browser.js`、`80-local-folder-browser.js` 共用规则；测试覆盖 `~` 展开、`..` 消解、Windows 反斜杠 | 两个选择器历史行为不同，统一后老习惯会变；盘符、UNC 等边界要补测试 | P2 | Qoder 逆向 §9 |
 | B-29 | 锚点目录自愈（手机桥接） | 锚点目录被外部删除后，手机侧不再只收到 `INVALID_PARAMS`，能自动恢复或给出可操作提示 | 评估「锚点自愈」：挂接/启动时发现锚点缺失就重建目录并重新投影；先做最小方案，不自动删用户数据。落点 `lib/native.js`、`lib/bridge/sessions.js` | 自动重建可能掩盖真实删除意图；要防重复投影；需要真机确认 agents-anywhere 侧表现 | P2 | M7c R3 |
 | B-30 | 手机端项目名显示不一致 | 记录已知限制，避免把上游 agents-anywhere 的显示问题误判成插件 bug | AA 项目列表用可读 `title`，会话分组/通知却按 CWD 末段（锚点目录 `ws-<id>`）命名；插件侧改不了，只能提上游 AA 加项目名/分组字段，或等其修复 | 依赖上游排期；AA 改之前手机两处可能一直一处显示项目名、一处显示 `ws-...` | P3（上游依赖） | M7c R1 |
+| B-33 | SSH agent 登录入口 | 用 ssh-agent 的用户不必把私钥口令交给插件保存 | 新建/编辑连接增加「使用 ssh-agent」认证类型；`lib/ssh.js` 已能把 `SSH_AUTH_SOCK` 传给 ssh2，补 store 字段、表单与错误码即可 | 需要确认 Windows/macOS 的 agent socket 差异；agent 不可用时要有明确提示，不能退化成密码重试 | P2 | 0.5.0 README 限制 |
 
 ## 二、工程与发布治理
 
 | 编号 | 项目 | 现状 | 要做什么 | 风险 | 优先级 |
 | --- | --- | --- | --- | --- | --- |
 | B-11 | `0.0.0-stage` 占位版本下线 | npm 上仍有历史占位版本，容易误装/误比对 | 在 npm 上 deprecate 这些版本并写清替代版本；发布脚本拒绝 `0.0.0-*` | 需要 npm 权限与用户确认；deprecate 不可撤销（可改文案） | P1 |
-| B-12 | GitHub PAT 轮换 | `C:\Users\Administrator\.git-credentials` 里有明文 PAT | 换成 fine-grained PAT（最小权限）、设置到期日；本机改用 Git Credential Manager；轮换后清掉旧文件 | 轮换窗口内 CI/推送会失败；需要用户在自己的账号操作 | P1（安全） |
+| B-12 | GitHub PAT 轮换 | 本机通用 Git 凭据文件里有明文 PAT | 换成 fine-grained PAT（最小权限）、设置到期日；本机改用 Git Credential Manager；轮换后清掉旧文件 | 轮换窗口内 CI/推送会失败；需要用户在自己的账号操作 | P1（安全） |
 | B-13 | `machines.json` 明文密码治理 | 历史机器清单里可能有明文密码/口令 | 迁移到系统凭据库（Windows Credential Manager / macOS Keychain / libsecret）；迁移脚本只跑一次并备份 | 跨平台凭据库差异；迁移失败要能回退；老版本 DSH 兼容 | P1（安全） |
 | B-14 | `/ssh-remote/health` 泄漏锚点路径 | health 报告会带 workspace 路径（含 `anchors/<id>`） | 对外响应里把锚点路径替换成 cwd 或直接移除；`deep=1` 保留本地调试用 | 可能影响现有诊断脚本/截图；需要同步改测试 | P2（安全） |
 | B-15 | 上游 DSH 提供 `Workspace.displayPath/displayCwd` | 现在靠客户端 DOM 补丁改悬浮路径（J 章），DSH 升级就可能失效 | 向 DSH 提需求：workspace 增加展示路径字段；插件改用字段，删掉补丁 | 依赖上游排期；字段命名/语义要对齐 | P2（上游依赖） |
@@ -40,6 +41,16 @@
 | B-25 | 日志脱敏工具 | 错误文案和日志可能带用户路径、Token（Qoder 逆向 §9） | `lib/util.js` 统一脱敏：落日志前把绝对路径换 `<remote-path>`、`Bearer`/`token` 的值抹成 `<redacted>`；错误文案落盘也走同一函数 | 正则可能误伤正常文本；Windows 盘符、UNC、URL 等路径形态要补测试 | P1（安全） |
 | B-31 | 远端组件升级协议（manifest + 原子激活 + 回滚） | `lib/remote/deploy.js`、`lib/remote/status.js` 已有部署与状态上报，缺版本清单校验、原子切换和回滚（Qoder 逆向 §9） | 最小 manifest：version/commit/target/components{url,sha256,size}；URL 强制 https + 同源 + size 上限；激活原子化，保留 `previous` 回滚，安装加 `install.lock`；status 上报版本与组件 sha | 字段发布后要长期兼容；锁与回滚的异常分支多，测试成本高 | P2 |
 | B-32 | 远端 node 依赖策略 | Qoder 只接受 22.12.x 且 ABI 相等，窗口太窄；远端有 node 24 也会被判不兼容（Qoder 逆向 §9） | `lib/remote/runtime.js`、`lib/remote/deploy.js` 的 preflight 不绑定单一 ABI：优先随包自带 node 或纯 shell 路径；版本不满足时给明确提示和可选动作 | 自带 node 会增加包体与安装步骤；不同远端发行版的 glibc/权限差异要覆盖 | P3 |
+| B-34 | DSH 没有「打开设置」公开 API | 设置是 `dsh-client-ui-settings-general` 内部 modal：`createSettingsShellStore` 与 `settings.open` 快捷键都注册在 `sidebar.settings` 槽位的闭包里，没有 `ctx.reflect.provide`，插件侧只能靠槽位入口或未公开的 `ctx.shortcuts.invoke`（0.5.0 死按钮根因，见 0.5.0-spec §B.4 第 8 条） | 向上游提需求：①`ctx.layout.selectPanel('settings')` 这类「打开设置」公开动作（`selectPanel` 目前只切 `main` 槽位，传 `settings` 必抛）；②或提供一个跨插件的 `settingsNavigation` 服务。上游落地后 90-apply 改用该 API，删掉 DOM 兜底 | 依赖上游排期；上游若只在某版本提供，需要按版本探测降级 | P2（上游依赖） |
+
+## 二·补 一、遗留清理（0.5.x 收尾）
+
+| 编号 | 项目 | 现状 | 要做什么 | 风险 | 优先级 |
+| --- | --- | --- | --- | --- | --- |
+| B-35 | `docs/terminology.md` 消失 | spec M 章与若干任务把 `docs/terminology.md` 列为交付物，仓库里没有该文件，也没有任何测试或脚本引用它 | 二选一：补一份术语表（设备/工作区/线路/端口规则，中英对照），或从 spec 里删掉该交付物 | 补文档要确认当前用词已统一，否则会写出一份与代码不符的表 | P3 |
+| B-36 | acceptance 脚本把「已跳过」写成「通过」 | `analysis/0.5.0-acceptance/run-acceptance.mjs` 里拿不到产物的检查项（需要真实 DSH 窗口/真机 e2e 的结果）返回 `pass` 而不是 `skip` | 结果增加 `status: 'skip'` 与 `reason`，`README` 写清哪些项必须人工/真机补；总览分开统计 pass/skip/fail | acceptance 报告是发布证据，写成 pass 会误导验收 | P1（证据可信度） |
+| B-37 | 部分产品文件没有 `// part:` 头 | spec/AGENTS 要求客户端每个 part 首行是 `// part: <name> -- <concern>`；实测 `lib/client/04-spritesheet.js`、`08-panel-icons.js`、`26-codex-detect.js`、`28-cred.js` 没有 | 补合规头注释，或把这条规则降级为「文件位于 `lib/client/` 且被 `scripts/build-client.mjs` 拼接」。同时让 `npm run verify` 有一条断言，避免规则只写在文档里 | 改头注释会改 `lib/client.js` 文本与体积（很小但会动到 bundle 哈希） | P3 |
+| B-38 | `docs/0.5.0-spec.md` 用词过时 | spec §B.1 仍写 io 列只用「已存凭据」，但 `lib/client/26-codex-detect.js` 会调用 `ssh -o BatchMode=yes` 探测可用性（会写 known_hosts、可能触发 agent 签名） | spec §B.1 数据来源表补一行说明探测行为，并在隐私章节写明"排障时会发起一次无交互 ssh 探测" | 无功能风险，只是文档与实现不一致 | P3（文档） |
 
 ## 三、已否决（记录原因，不再重复评估）
 

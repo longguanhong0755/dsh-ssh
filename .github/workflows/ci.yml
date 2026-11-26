@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # macOS is slow and not a release gate per push; one Node 22 run a day keeps
+  # the path Apple-only SSH quirks (pty geometry, SFTP local editor) covered.
+  schedule:
+    - cron: '17 3 * * *'
 
 jobs:
   verify:
@@ -24,8 +28,27 @@ jobs:
       - run: npm run verify
 
   windows:
-    name: node 22 on windows-latest
-    runs-on: windows-latest
+    name: node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+
+  macos-nightly:
+    name: node 22 on macos-latest (nightly)
+    # Only the cron trigger runs macOS; pull requests stay fast.
+    if: github.event_name == 'schedule'
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

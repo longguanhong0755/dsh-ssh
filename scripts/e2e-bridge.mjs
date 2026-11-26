@@ -1,17 +1,30 @@
 // Live bridge harness: real SSH host, real remote dsh, fake local agent.
 //
-// Creates a throwaway workspace on a dedicated host, syncs the local
-// credentials so the remote can answer, then drives the SessionBridge the way a
-// native chat does: first turn, follow-up, and a cancelled turn. The local DSH
-// store is never written (a temp home with cloned host records is used) and the
-// remote workspace is removed afterwards unless `--keep` is passed.
+// Creates a throwaway workspace on a dedicated host, then drives the
+// SessionBridge the way a native chat does: first turn, follow-up, and a
+// cancelled turn. The local DSH store is never written (a temp home with cloned
+// host records is used) and the remote workspace is removed afterwards unless
+// `--keep` is passed.
 //
-//   node scripts/e2e-bridge.mjs --host home130
-//   node scripts/e2e-bridge.mjs --host home132 --cancel --out analysis/bridge
+// Safety (0.5.0 stabilization hosts are read-only outside `/tmp`):
+// - the deploy root is `/tmp/dsh-ssh-bridge-<stamp>`; `RemoteManager.hostHome`
+//   is overridden to it, so runtime/workspaces stay under `/tmp`, and
+//   `installService` is forced to `setsid` (no systemd unit, no crontab);
+// - credentials are NOT synced by default. `--credentials-file <path>` (with
+//   `--llm`) is the only way a real provider file is uploaded, and the harness
+//   prints a warning before doing it. Without `--llm` the harness creates and
+//   attaches the workspace, records the turn cases as skipped, and exits 0;
+// - every remote path is checked up front and every pool write/command is
+//   guarded (`scripts/e2e-safe-root.mjs`). `--dry-run` prints the plan and
+//   exits 0; `--allow-remote-write` is the warned escape hatch.
+//
+//   node scripts/e2e-bridge.mjs --host home130 --dry-run
+//   node scripts/e2e-bridge.mjs --host home130              # no LLM turn
+//   node scripts/e2e-bridge.mjs --host home130 --llm --credentials-file /tmp/creds.yaml --cancel
 //
 // It fails on an unanswered turn, a missing stream, a cancel that never closes
 // the turn, or a second turn that cannot start.
-import { mkdir, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -21,15 +34,25 @@ import { SSHPool } from '../lib/ssh.js'
 import { TargetPool } from '../lib/targets.js'
 import { RemoteManager } from '../lib/remote.js'
 import { SessionBridge } from '../lib/bridge.js'
+import {
+  assertSafeRemotePaths,
+  defaultRemoteRoot,
+  guardRemotePool,
+  joinRemotePath,
+  parseArgs,
+  printDryRun,
+  stringArg
+} from './e2e-safe-root.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const args = new Map()
-for (let i = 2; i < process.argv.length; i += 1) {
-  const arg = process.argv[i]
-  if (!arg.startsWith('--')) continue
-  const next = process.argv[i + 1]
-  args.set(arg.slice(2), next && !next.startsWith('--') ? next : true)
-}
+const args = parseArgs(process.argv.slice(2))
+const dryRun = args.has('dry-run')
+const allowRemoteWrite = args.has('allow-remote-write')
+const wantLlm = args.has('llm')
+const credentialsFile = stringArg(args, 'credentials-file', '')
+// `--no-sync-credentials` is the default; there is deliberately no implicit
+// credential upload. Only an explicit `--llm --credentials-file` enables it.
+const syncCredentials = wantLlm
 
 const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').slice(0, 19)
 const outRoot = resolve(String(args.get('out') || join(repo, '..', 'analysis', 'e2e', `${stamp}-bridge`)))
@@ -41,6 +64,59 @@ const wantCancel = args.has('cancel')
 const prompt = String(args.get('prompt') || '请只回复两个字：你好')
 const followUp = String(args.get('followup') || '再用一句话说明你收到了。')
 const turnTimeoutMs = Number(args.get('turn-timeout') || 180000)
+
+const remoteRoot = stringArg(args, 'remote-root', defaultRemoteRoot(stamp, 'dsh-ssh-bridge'))
+const runtimeHome = stringArg(args, 'remote-runtime-root', remoteRoot)
+const remoteBase = stringArg(args, 'remote-base', joinRemotePath(remoteRoot, 'projects'))
+const remoteProject = joinRemotePath(remoteBase, `project-${hostName}`)
+
+const remotePlan = [
+  { label: 'remote root', path: remoteRoot },
+  { label: 'remote runtime home', path: runtimeHome },
+  { label: 'runtime root', path: joinRemotePath(runtimeHome, '.dsh-remote', 'runtime') },
+  { label: 'workspace root', path: joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces') },
+  { label: 'project base', path: remoteBase },
+  { label: 'bridge project', path: remoteProject }
+]
+
+if (wantLlm && !credentialsFile) {
+  console.error('[bridge e2e] --llm requires --credentials-file <path>: the harness never uploads the user\'s real ~/.dsh/.credentials.yaml implicitly.')
+  process.exit(1)
+}
+if (credentialsFile && !wantLlm) {
+  console.error('[bridge e2e] --credentials-file is only used with --llm; refusing to upload credentials for a skipped turn run.')
+  process.exit(1)
+}
+
+try {
+  assertSafeRemotePaths(remotePlan, { allowRemoteWrite })
+} catch (error) {
+  console.error(`[e2e:safety] ${error.message}`)
+  process.exit(1)
+}
+
+if (dryRun) {
+  printDryRun({
+    script: 'e2e-bridge',
+    root: remoteRoot,
+    runtimeRoot: runtimeHome,
+    paths: remotePlan,
+    commands: [
+      `mkdir -p ${remoteBase}`,
+      `mkdir -p ${joinRemotePath(runtimeHome, '.dsh-remote', 'runtime')}`,
+      `mkdir -p ${remoteProject}`,
+      `# RemoteManager.create(): start/stop scripts under ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>', 'run')}`,
+      `# start (setsid forced by the harness): setsid nohup <wsRoot>/run/start.sh >> <wsRoot>/dsh.log 2>&1 </dev/null &`,
+      wantLlm
+        ? `# credentials: upload ${credentialsFile} to ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>', 'home', '.credentials.yaml')}`
+        : '# credentials: not synced (no --llm/--credentials-file)',
+      `rm -rf ${remoteProject}`,
+      `rm -rf ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>')}`
+    ],
+    note: 'Turns are skipped unless --llm --credentials-file is passed; the default run only creates and attaches the workspace.'
+  })
+  process.exit(0)
+}
 
 function sleep(ms) {
   return new Promise((done) => setTimeout(done, ms))
@@ -86,19 +162,40 @@ async function prepareHome() {
     }
   })
   const pool = new TargetPool({ sshPool, log: () => {} })
+  const guard = guardRemotePool(pool, { allowRemoteWrite, label: 'e2e-bridge' })
   const manager = new RemoteManager({ dshHome: tempHome, pool, store, log: () => {} })
-  return { host: store.host(host.id), store, pool, manager }
+  // Same safety seams as e2e-live.mjs: deploy root under /tmp, setsid only, and
+  // no implicit credential sync. main() opts into a fake/local credential file.
+  manager.hostHome = async () => runtimeHome
+  manager.installService = async () => ({ kind: 'setsid' })
+  manager.addRebootCron = async () => {}
+  manager.syncCredentials = async (host, dshHome) => {
+    if (!syncCredentials) return { synced: false }
+    const local = join(tempHome, '.credentials.yaml')
+    await stat(local)
+    await manager.ensureRemoteDir(host, dshHome, 0o700)
+    const remotePath = joinRemotePath(dshHome, '.credentials.yaml')
+    await pool.upload(host, local, remotePath, {})
+    return { synced: true }
+  }
+  return { host: store.host(host.id), store, pool, manager, guard }
 }
 
 async function main() {
   console.log(`bridge e2e: ${stamp}`)
   console.log(`bridge e2e: artifacts ${outRoot}`)
-  const { host, store, pool, manager } = await prepareHome()
+  const { host, store, pool, manager, guard } = await prepareHome()
+  if (wantLlm) {
+    // Explicit opt-in only: the operator named this file on the command line.
+    await stat(credentialsFile)
+    await copyFile(credentialsFile, join(tempHome, '.credentials.yaml'))
+    console.log(`[bridge e2e] WARNING: uploading ${credentialsFile} to the remote workspace home under ${runtimeHome}`)
+  }
   const workspace = await manager.create(host, {
     name: `e2e-bridge-${stamp}`,
-    remotePath: `/root/dsh-ssh-e2e-${stamp}-bridge`,
+    remotePath: remoteProject,
     createIfMissing: true,
-    syncCredentials: true
+    syncCredentials
   }, (line) => { if (args.has('verbose')) console.log(`  ${line}`) })
   console.log(`bridge e2e: workspace ${workspace.id} pid=${workspace.lastStatus?.pid} port=${workspace.port}`)
   await writeFile(join(outRoot, 'workspace.json'), `${JSON.stringify(workspace, null, 2)}\n`, 'utf8')
@@ -186,6 +283,8 @@ async function main() {
     await bridge.attach(agent, workspace)
     console.log(`bridge e2e: attached after ${Date.now() - startedAt}ms`)
 
+    if (!wantLlm) console.log('[SKIP] chat turns: pass --llm --credentials-file <path> to opt into real LLM calls')
+    if (wantLlm) {
     const before = events.length
     agent.followup({ content: [{ type: 'text', text: prompt }] })
     const first = await waitTurn('first turn', before)
@@ -268,11 +367,16 @@ async function main() {
       }
       record('cancel closes the turn', true, `${Date.now() - cancelledAt}ms reason=${JSON.stringify(end.data?.reason || '')}`)
     }
+    } else {
+      record('turns skipped', true, 'no --llm/--credentials-file; workspace create+attach only')
+    }
 
-    await writeFile(join(outRoot, 'events.json'), `${JSON.stringify({ events, frames }, null, 2)}\n`, 'utf8')
-    const turns = events.filter((event) => event.type === 'turn/end').length
-    const expectedTurns = 2 + (args.has('queue') ? 2 : 0) + (args.has('drop') ? 1 : 0) + (wantCancel ? 1 : 0)
-    if (turns < expectedTurns) throw new Error(`expected ${expectedTurns} finished turns, saw ${turns}`)
+    await writeFile(join(outRoot, 'events.json'), `${JSON.stringify({ events, frames, skipped: wantLlm ? '' : 'no --llm' }, null, 2)}\n`, 'utf8')
+    if (wantLlm) {
+      const turns = events.filter((event) => event.type === 'turn/end').length
+      const expectedTurns = 2 + (args.has('queue') ? 2 : 0) + (args.has('drop') ? 1 : 0) + (wantCancel ? 1 : 0)
+      if (turns < expectedTurns) throw new Error(`expected ${expectedTurns} finished turns, saw ${turns}`)
+    }
   } catch (error) {
     const sessionState = bridge.sessions.get(String(agent.session.id))
     const snapshot = sessionState ? {
@@ -320,6 +424,8 @@ async function main() {
     }
     await writeFile(join(outRoot, 'report.json'), `${JSON.stringify({
       stamp, host: hostName, workspaceId: workspace.id, results,
+      remoteRoot, runtimeHome, remoteProject, syncCredentials, wantLlm,
+      guardViolations: guard.violations,
       failed: results.filter((item) => !item.ok).length,
       elapsedMs: Date.now() - startedAt
     }, null, 2)}\n`, 'utf8')
