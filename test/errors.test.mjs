@@ -14,7 +14,7 @@ test('a thrown code keeps its message and gains the hint', () => {
   const error = Object.assign(new Error('认证失败'), { code: 'remote-authentication-failed' })
   const described = describeError(error)
   assert.equal(described.message, '认证失败')
-  assert.equal(described.retryable, true)
+  assert.equal(described.retryable, false)
   assert.match(described.hint, /私钥|密码/u)
 })
 

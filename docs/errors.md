@@ -20,8 +20,8 @@ always comes with the next action.
 | `forward-remote-denied` | 远端 sshd 不允许端口转发（AllowTcpForwarding 关闭），或该端口在这个用户下不可绑定。在服务器上放开转发，或换一个端口。 | 否 |
 | `known-host-not-found` | 这条主机密钥记录已经不存在（可能刚被删除或已过期），刷新列表即可。 | 否 |
 | `preflight-failed` | 按上面的检查项处理后再试：换 Linux 目标、清理磁盘、确认主目录可写，或改用「本机下载后上传」。 | 是 |
-| `remote-authentication-failed` | 检查用户名、密码或私钥；确认服务器允许这种登录方式（PasswordAuthentication / PubkeyAuthentication）。 | 是 |
-| `remote-authentication-key-missing` | 这台设备的凭据没有读到（系统凭据库可能已锁定），重新输入一次密码或私钥口令。 | 是 |
+| `remote-authentication-failed` | 检查用户名、密码或私钥；确认服务器允许这种登录方式（PasswordAuthentication / PubkeyAuthentication）。 | 否 |
+| `remote-authentication-key-missing` | 这台设备的凭据没有读到（系统凭据库可能已锁定），重新输入一次密码或私钥口令。 | 否 |
 | `remote-authentication-unsupported` | 服务器只接受交互式二次验证，改用私钥登录，或在服务器上关闭该验证方式。 | 否 |
 | `remote-connection-closed` | 连接在握手完成前被关闭：多半是端口写错、被防火墙重置，或服务器拒绝了该客户端。 | 是 |
 | `remote-connection-timeout` | 确认地址和端口正确、sshd 正在监听，并检查本机或云安全组的防火墙。 | 是 |
@@ -58,8 +58,8 @@ always comes with the next action.
 | `forward-remote-denied` | The remote sshd refused the forward (AllowTcpForwarding is off, or the port is not bindable for this user). Enable forwarding on the server, or pick another port. | No |
 | `known-host-not-found` | This host-key record no longer exists (it may have just been deleted or expired). Refresh the list. | No |
 | `preflight-failed` | Fix the failing checks first: a Linux target, free disk, a writable home, or download-locally mode. | Yes |
-| `remote-authentication-failed` | Check the user, password or key, and that the server allows this login method. | Yes |
-| `remote-authentication-key-missing` | The stored credential could not be read; enter the password or passphrase again. | Yes |
+| `remote-authentication-failed` | Check the user, password or key, and that the server allows this login method. | No |
+| `remote-authentication-key-missing` | The stored credential could not be read; enter the password or passphrase again. | No |
 | `remote-authentication-unsupported` | The server only offers interactive verification; use a private key or disable it on the server. | No |
 | `remote-connection-closed` | The connection closed before the handshake finished; usually a wrong port, a firewall reset, or a refused client. | Yes |
 | `remote-connection-timeout` | Check the address and port, that sshd is listening, and any firewall or security group. | Yes |
