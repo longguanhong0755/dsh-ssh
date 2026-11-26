@@ -18,6 +18,7 @@ import {
   isLegacyAutoWorkspaceName,
   reconcileNativeWorkspaces,
   remoteDirectoryName,
+  renameNativeWorkspace,
   workspaceDeviceName,
   workspaceDisplayFields,
   workspaceDisplayTitle
@@ -441,4 +442,90 @@ test('S.2: /overview carries displayPath/displayCwd/deviceLabel, never the ancho
     assert.ok(!String(value).includes('anchors'))
   }
   assert.equal(Object.hasOwn(row, 'nativePath'), false, 'a local path must not reach the client')
+})
+
+test('S.4: a plugin rename marks nativeTitle so the next reconcile keeps it', async () => {
+  const rows = [workspace({
+    id: 'ws-rename',
+    name: 'dev-1 · demo',
+    displayName: 'dev-1 · demo',
+    deviceName: 'dev-1',
+    nativeWorkspaceId: '',
+    nativePath: ''
+  })]
+  const store = {
+    root: join(tmpdir(), 'dsh-ssh-title-rename'),
+    get workspaces() {
+      return rows
+    },
+    get hosts() {
+      return [HOST]
+    },
+    host: (id) => (id === 'host-1' ? HOST : null),
+    workspace: (id) => rows.find((item) => item.id === id) || null,
+    async patchWorkspace(id, patch) {
+      const row = rows.find((item) => item.id === id)
+      if (row) Object.assign(row, patch)
+      return row || null
+    }
+  }
+  const created = []
+  const titleCalls = []
+  const registry = {
+    get: (id) => created.find((entity) => entity.id === id),
+    list: () => created,
+    async create(path, title) {
+      const existing = created.find((entity) => entity.path === path)
+      if (existing) return existing
+      const entity = {
+        id: `native-${created.length + 1}`,
+        path,
+        title,
+        sessionIds: [],
+        async setTitle(next) {
+          titleCalls.push(String(next))
+          this.title = String(next)
+        }
+      }
+      created.push(entity)
+      return entity
+    },
+    async delete() {
+      return false
+    },
+    async resolveByPath() {
+      return null
+    },
+    async listStoredHeaders() {
+      return []
+    },
+    async indexHeaders() {}
+  }
+  const ctx = { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }
+
+  await reconcileNativeWorkspaces({ ctx, store, log: () => {} })
+  const anchor = { id: rows[0].nativeWorkspaceId, path: rows[0].nativePath }
+  assert.equal(created[0].title, 'dev-1 · demo')
+
+  // The plugin's own rename route stores the new title and retitles the row.
+  rows[0].name = '我的应用'
+  const renamed = await renameNativeWorkspace({ ctx, store, workspace: rows[0], log: () => {} })
+  assert.equal(renamed, true)
+  assert.equal(created[0].title, '我的应用')
+  assert.deepEqual(titleCalls, ['我的应用'])
+  assert.equal(rows[0].nativeTitle, '我的应用', 'the marker records the title this process pushed')
+
+  // The next reconciliation sees the registry title it wrote itself and must
+  // neither revert the name nor call setTitle again.
+  await reconcileNativeWorkspaces({ ctx, store, log: () => {} })
+  assert.equal(rows[0].name, '我的应用')
+  assert.equal(workspaceDisplayTitle(rows[0], HOST), '我的应用')
+  assert.equal(created[0].title, '我的应用')
+  assert.deepEqual(titleCalls, ['我的应用'], 'a settled plugin rename must not push twice')
+  assert.deepEqual(
+    { id: rows[0].nativeWorkspaceId, path: rows[0].nativePath },
+    anchor,
+    'rename must not move the native row'
+  )
+  assert.deepEqual(created[0].sessionIds, [], 'rename must not rebuild sessions')
 })

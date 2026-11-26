@@ -212,13 +212,101 @@ test('S.4: rename and delete open the plugin dialogs, not a self-drawn menu', ()
   assert.deepEqual(calls.dialog, [['ws-demo', 'rename'], ['ws-demo', 'remove']])
 })
 
-test('S.4: the row no longer intercepts contextmenu or draws a popover', () => {
-  assert.ok(!SOURCE.includes('addEventListener(\'contextmenu\''), 'no row contextmenu listener')
+test('S.4: a stale or hidden rowMeta entry degrades without inventing a row', async () => {
+  const hidden = { ...RUNNING, nativeHidden: true }
+  const { api } = createHarness([hidden])
+  assert.equal(api.nativeWorkspaceMenuActions({ workspaceId: 'native-42', path: '' }).length, 0)
+  assert.equal(api.nativeWorkspaceMenuActions({
+    workspaceId: 'native-gone',
+    path: RUNNING.anchorPath
+  }).length, 0, 'a hidden row must not come back through the path fallback')
+
+  const stale = {
+    ...RUNNING,
+    nativeWorkspaceId: 'native-old',
+    remotePath: '/srv/old'
+  }
+  const harness = createHarness([stale])
+  const actions = harness.api.nativeWorkspaceMenuActions({
+    workspaceId: 'native-gone',
+    path: RUNNING.anchorPath
+  })
+  assert.ok(actions.length > 0, 'the anchor fallback still resolves the cached record')
+  const copy = actions.find((action) => action.id === 'sshRemote.copyPath')
+  await copy.run()
+  assert.deepEqual(harness.calls.copy, ['/srv/old'], 'the cache entry is used as-is, no host call')
+  assert.equal(harness.calls.api.length, 0)
+})
+
+test('S.4: the contribution retries a late contextMenus service and disposes its timer', () => {
+  const { api, sandbox } = createHarness()
+  const timers = []
+  sandbox.setTimeout = (fn, ms) => {
+    timers.push({ fn, ms })
+    return timers.length
+  }
+  sandbox.clearTimeout = (id) => {
+    const timer = timers[id - 1]
+    if (timer) timer.cleared = true
+  }
+  const registered = []
+  const ctx = {
+    contextMenus: null,
+    get: () => null
+  }
+  const dispose = api.installNativeWorkspaceMenu(ctx)
+  assert.equal(timers.length, 1, 'a missing service starts one bounded retry timer')
+  assert.equal(timers[0].ms, 250)
+  ctx.contextMenus = {
+    register(contribution) {
+      registered.push(contribution)
+      return () => {}
+    }
+  }
+  timers[0].fn()
+  assert.equal(registered.length, 1, 'the contribution registers once the service arrives')
+  assert.equal(registered[0].order, 150)
+  assert.equal(timers.length, 1, 'registration stops the retry chain')
+  dispose()
+})
+
+test('S.4: disposal before the retry timer fires leaves no callback behind', () => {
+  const { api, sandbox } = createHarness()
+  const timers = []
+  sandbox.setTimeout = (fn, ms) => {
+    timers.push({ fn, ms })
+    return timers.length
+  }
+  const cleared = []
+  sandbox.clearTimeout = (id) => { cleared.push(id) }
+  const dispose = api.installNativeWorkspaceMenu({ get: () => null })
+  assert.equal(timers.length, 1)
+  dispose()
+  assert.deepEqual(cleared, [1], 'the disposer must clear the pending retry timer')
+})
+
+test('S.4: the native menu owns keyboard/Escape/aria; the plugin only contributes actions', () => {
+  const contribution = [
+    extractFunction(SOURCE, 'nativeWorkspaceMenuActions'),
+    extractFunction(SOURCE, 'installNativeWorkspaceMenu')
+  ].join('\n')
+  assert.ok(!contribution.includes('preventDefault'), 'the plugin must not intercept the native menu')
+  assert.ok(!contribution.includes('keydown'), 'keyboard navigation belongs to the native menu')
+  assert.ok(!contribution.includes('Escape'), 'Escape closing belongs to the native menu')
+  assert.ok(!contribution.includes('role="menu"'), 'the plugin must not draw a menu surface')
+  assert.ok(!contribution.includes('aria-haspopup'), 'the plugin must not draw a menu surface')
+  assert.match(contribution, /target: 'workspace'/u)
+  assert.match(contribution, /resolve: \(target\) => nativeWorkspaceMenuActions\(target\)/u)
+})
+
+test('S.4: no dead cloud glyph, row contextmenu hook or self-drawn menu remains', () => {
+  assert.ok(!SOURCE.includes('dsh-ssh-cloud'), 'the folder-icon replacement and its cleanup are gone')
+  assert.ok(!SOURCE.includes('RemoteRowMenu'), 'the old popover component is gone')
   assert.ok(!SOURCE.includes('rowMenuFlow'), 'the old row menu flow is gone')
   assert.ok(!SOURCE.includes('dsh-ssh-row-menu'), 'the old popover markup is gone')
   assert.ok(!SOURCE.includes('cloudIcon'), 'the cloud icon is gone')
-  assert.ok(!SOURCE.includes("classList.add('dsh-ssh-cloud-slot')"), 'the folder-icon hide hook is gone')
-  assert.ok(SOURCE.includes("svg[data-dsh-ssh-cloud]')?.remove()"), 'a live update removes the old cloud node')
+  assert.ok(!SOURCE.includes("addEventListener('contextmenu'"), 'the row contextmenu listener is gone')
+  assert.ok(!SOURCE.includes('onContextMenu'), 'no React contextmenu hook was added')
   assert.ok(!APPLY.includes('RemoteRowMenu'), 'apply no longer mounts the old row menu')
   assert.ok(APPLY.includes('ctx.effect(() => installNativeWorkspaceMenu(ctx)'), 'apply must register the native menu in an effect')
 })

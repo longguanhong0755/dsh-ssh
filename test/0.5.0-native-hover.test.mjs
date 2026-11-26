@@ -169,7 +169,7 @@ test('S.3: copy and aria are correct on the first frame, and blocked while maske
   assert.match(SOURCE, /hoverPatchElement\(record\.target, maps\)/u)
   assert.match(SOURCE, /attributeFilter: \['aria-label', 'title'\]/u)
   // A copy root whose aria had to be masked must not copy the anchor.
-  assert.match(SOURCE, /function hoverBlockCopyRoot\(node\)/u)
+  assert.match(SOURCE, /function hoverBlockCopyRoot\(node, rawValue\)/u)
   assert.match(SOURCE, /node\.__dshSshCopyPending = true/u)
   assert.match(SOURCE, /'row\.copyPathPending'/u)
   assert.match(SOURCE, /if \(hoverPatchState\.active && root\.__dshSshCopyPending === true\)/u)
@@ -187,6 +187,7 @@ const PATCH_NAMES = [
   'hoverAnchorRegex',
   'hoverAnchorRegexes',
   'hoverDisplayRemotePath',
+  'hoverRemoteCopyPath',
   'hoverResolvePickerSuffix',
   'hoverResolveValue',
   'hoverLooksLikeAnchor',
@@ -199,7 +200,10 @@ const PATCH_NAMES = [
   'hoverNodeAttrs',
   'hoverPatchTextNode',
   'hoverPatchAttrNode',
-  'hoverTextMutationTarget'
+  'hoverTextMutationTarget',
+  'hoverLooksLikeCopyRoot',
+  'hoverRememberCopyRoot',
+  'hoverBlockCopyRoot'
 ]
 
 /** The patch functions with their DOM/UI collaborators stubbed, so a fake node can drive them. */
@@ -211,6 +215,7 @@ const patchApi = vm.runInNewContext([
   "const HOVER_MAX_TEXT = 4096;",
   "const HOVER_MASK = '…';",
   "const HOVER_MASK_ATTR = 'data-dsh-ssh-hover-masked';",
+  "const HOVER_COPY_LABEL = /^[^:：\\r\\n]{1,40}[:：][ \\t]+/u;",
   "const hoverPatchState = { masked: new Set() };",
   'function hoverScheduleRetry() { testState.retries += 1 }',
   'function hoverRefreshMetaSoon() { testState.refreshes += 1 }',
@@ -220,22 +225,42 @@ const patchApi = vm.runInNewContext([
   'function hoverDropTextPatch(node) { delete node.__dshSshHoverText }',
   'function hoverNodeText(node) { return node.children && node.children.length ? "" : String(node.textContent || "") }',
   'function hoverDetachCopyRoot(node) { delete node.__dshSshCopyPath; delete node.__dshSshCopyPending }',
-  'function hoverRememberCopyRoot(node) { node.__dshSshCopyPath = "remembered" }',
-  'function hoverBlockCopyRoot(node) { node.__dshSshCopyPath = ""; node.__dshSshCopyPending = true }',
+  'function hoverRemoteCopyPath(workspace, display) { return String(workspace?.remotePath || display || workspace?.name || "") }',
+  'function hoverAttachCopyRoot(node) { node.__dshSshCopyAttached = true }',
   ...PATCH_NAMES.map((name) => extractFunction(SOURCE, name)),
   `return { ${PATCH_NAMES.join(', ')}, hoverPatchState, testState };`,
   '})()'
 ].join('\n\n'), { testState: { retries: 0, refreshes: 0 } })
 
-function fakeNode(text) {
+function fakeNode(text, attributes = {}, children = []) {
   const node = {
     nodeType: 1,
-    tagName: 'SPAN',
-    children: [],
+    tagName: 'DIV',
+    children,
     textContent: text,
-    attributes: {},
-    matches() {
-      return false
+    attributes: { ...attributes },
+    listeners: [],
+    matches(selector) {
+      return matchesSelector(this, selector)
+    },
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (matchesSelector(child, selector)) return child
+        const nested = child.querySelector?.(selector)
+        if (nested) return nested
+      }
+      return null
+    },
+    querySelectorAll(selector) {
+      const found = []
+      for (const child of this.children) {
+        if (matchesSelector(child, selector)) found.push(child)
+        if (child.querySelectorAll) found.push(...child.querySelectorAll(selector))
+      }
+      return found
+    },
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, name)
     },
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null
@@ -245,9 +270,34 @@ function fakeNode(text) {
     },
     removeAttribute(name) {
       delete this.attributes[name]
+    },
+    addEventListener(type, listener, capture) {
+      this.listeners.push({ type, listener, capture: capture === true })
+    },
+    removeEventListener(type, listener, capture) {
+      const index = this.listeners.findIndex((entry) => entry.type === type
+        && entry.listener === listener && entry.capture === (capture === true))
+      if (index >= 0) this.listeners.splice(index, 1)
     }
   }
   return node
+}
+
+// Just enough of the browser selector surface for 87's class hooks: every
+// selector this file builds is a comma-separated list of `[class*="..."]`
+// tests (the production bundle keeps CSS-module local names after a hash).
+function matchesSelector(node, selector) {
+  const classValue = String(node.attributes?.class || '')
+  for (const part of String(selector).split(',')) {
+    const text = part.trim()
+    const classMatch = /^\[class\*="([^"]+)"\]$/u.exec(text)
+    if (classMatch) {
+      if (classValue.toLowerCase().includes(classMatch[1].toLowerCase())) return true
+      continue
+    }
+    if (/^[a-z]+$/u.test(text) && node.tagName?.toLowerCase() === text) return true
+  }
+  return false
 }
 
 function mapsForHover(...workspaces) {
@@ -352,4 +402,102 @@ test('S.3 regression: characterData is observed and filtered to path slots', () 
   assert.equal(patchApi.hoverTextMutationTarget({ nodeType: 1, matches: () => false }), false)
   assert.equal(patchApi.hoverTextMutationTarget({ nodeType: 3 }), false)
   assert.equal(patchApi.hoverTextMutationTarget(null), false)
+})
+
+test('S.3 regression: a known workspace with an empty display masks its picker suffix on screen', () => {
+  const empty = {
+    id: 'ws-empty',
+    name: '',
+    remotePath: '',
+    displayPath: '',
+    anchorPath: '/home/u/.dsh/ssh-remote/anchors/ws-empty'
+  }
+  // `hoverResolveValue` already reports `unresolved`; the mask step must have a
+  // value for that state too. An anchor suffix has no `/ssh-remote/anchors/`
+  // marker, so the plain `hoverMaskValue` would return '' and the local path
+  // segments would stay visible forever.
+  const suffix = fakeNode('anchors/ws-empty')
+  assert.equal(patchApi.hoverPatchTextNode(suffix, mapsForHover(empty), true), -1)
+  assert.equal(suffix.textContent, '…')
+  assert.equal(suffix.__dshSshHoverPending.text.raw, 'anchors/ws-empty')
+
+  // A longer suffix must be masked as a whole, not partially.
+  const deep = fakeNode('u/.dsh/ssh-remote/anchors/ws-empty')
+  assert.equal(patchApi.hoverPatchTextNode(deep, mapsForHover(empty), true), -1)
+  assert.equal(deep.textContent, '…')
+})
+
+test('S.3 regression: the production CSS-module copy root is detected and gets the remote path', () => {
+  const workspace = {
+    id: 'ws-live',
+    name: 'demo',
+    remotePath: '/srv/live',
+    displayPath: '/srv/live',
+    anchorPath: 'C:\\Users\\Administrator\\.dsh\\ssh-remote\\anchors\\ws-live'
+  }
+  const pathSlot = fakeNode('', { class: 'GZLnfW_hoverPath' })
+  // DSH's built CSS module keeps the local class name after a hash; the card
+  // root is `_card_<hash> _copyable_<hash>`, not `HoverCard_card`, so detection
+  // cannot rely on the word "hover" in the root class.
+  const root = fakeNode('', {
+    class: '_card_l6gf9_9 _copyable_l6gf9_20',
+    role: 'button',
+    tabindex: '0',
+    'aria-label': `复制: ${workspace.anchorPath}`
+  }, [pathSlot])
+  assert.equal(patchApi.hoverLooksLikeCopyRoot(root), true)
+  // Detection must not depend on the hover content having been mounted before
+  // the aria-label mutation is delivered; the card root owns `copyable`.
+  assert.equal(patchApi.hoverLooksLikeCopyRoot(fakeNode('', {
+    class: '_card_l6gf9_9 _copyable_l6gf9_20',
+    role: 'button',
+    tabindex: '0',
+    'aria-label': `复制: ${workspace.anchorPath}`
+  })), true)
+
+  assert.equal(patchApi.hoverPatchAttrNode(root, 'aria-label', mapsForHover(workspace)), 1)
+  assert.equal(root.getAttribute('aria-label'), '复制: /srv/live')
+  assert.equal(root.__dshSshCopyPath, '/srv/live')
+  assert.equal(root.__dshSshCopyPending, undefined)
+  assert.equal(root.__dshSshCopyAttached, true)
+})
+
+test('S.3 regression: an unresolved copy root refuses to copy the anchor', () => {
+  const empty = {
+    id: 'ws-empty',
+    name: '',
+    remotePath: '',
+    displayPath: '',
+    anchorPath: '/home/u/.dsh/ssh-remote/anchors/ws-empty'
+  }
+  const root = fakeNode('', {
+    class: '_card_l6gf9_9 _copyable_l6gf9_20',
+    role: 'button',
+    tabindex: '0',
+    'aria-label': `复制: ${empty.anchorPath}`
+  })
+  assert.equal(patchApi.hoverPatchAttrNode(root, 'aria-label', mapsForHover(empty)), -1)
+  assert.equal(root.getAttribute('aria-label'), '复制: …')
+  assert.equal(root.__dshSshCopyPath, '')
+  assert.equal(root.__dshSshCopyPending, true)
+  assert.equal(root.__dshSshCopyAttached, true)
+})
+
+test('S.3 regression: re-patching an already correct node performs no DOM write', () => {
+  const workspace = {
+    id: 'ws-idempotent',
+    name: 'demo',
+    remotePath: '/srv/idem',
+    displayPath: '/srv/idem',
+    anchorPath: '/home/u/.dsh/ssh-remote/anchors/ws-idempotent'
+  }
+  const pathSlot = fakeNode(workspace.anchorPath)
+  assert.equal(patchApi.hoverPatchTextNode(pathSlot, mapsForHover(workspace), false), 1)
+  assert.equal(pathSlot.textContent, '/srv/idem')
+  assert.equal(patchApi.hoverPatchTextNode(pathSlot, mapsForHover(workspace), false), 0)
+
+  const attrSlot = fakeNode('', { title: workspace.anchorPath })
+  assert.equal(patchApi.hoverPatchAttrNode(attrSlot, 'title', mapsForHover(workspace)), 1)
+  assert.equal(attrSlot.getAttribute('title'), '/srv/idem')
+  assert.equal(patchApi.hoverPatchAttrNode(attrSlot, 'title', mapsForHover(workspace)), 0)
 })
