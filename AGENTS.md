@@ -121,8 +121,9 @@ dsh-ssh-remote/
 - 0.5.0 的功能、字段、路由、文件编号、owner、验收，全部以 `docs/0.5.0-spec.md` 为准。
 - 不做清单与已否决项在 `docs/BACKLOG.md`；不要把 BACKLOG 里的东西偷偷塞进 0.5.0。
 - 规格与代码冲突时：规格优先；但若规格本身矛盾/不可实现，停下来问 root，由 root 改规格并通知所有受影响 agent。
-- 已完成、不要再做的基线：store v3（`STORE_VERSION=3`）、14 个新错误码（含 `known-host-not-found`）、`05-vendor-xterm.js`、`31-styles-vendor.js`、`classes.mjs` 多样式支持、`test/i18n-parity.test.mjs`、`test/no-hardcoded-colors.test.mjs`、`test/store-v3.test.mjs`。
-- 已完成、不要再改的基线（0.5.0 进行中已交付物）：设计系统 `30-styles.js`/`31-styles-base.js`/`35-ui-primitives.js`（导出名与 props 冻结，控件库缺失时走 token 降级）、`lib/terminal.js` + `lib/routes/terminal.js`（PTY/快照/长轮询）、`lib/sshd-config.js` + `lib/routes/ssh-config-routes.js` + `lib/routes/known-hosts.js`、`lib/ssh.js` 的多线路切换/PTY/`forwardIn`、`lib/host-metrics.js` + `lib/routes/metrics.js` + `lib/routes/route-routes.js`、`lib/forwards.js` + `lib/routes/forwards.js`、`lib/editor.js` + `lib/routes/files-extra.js`、`87-hover-patch.js`（86 安装）。拿不准先问 root，不要重写已交付文件。
+- 0.5.x 稳定化（2026-11-26 批准）以 `docs/0.5.0-spec.md` §R–W 与 `analysis/0.5.0-baseline/baseline.md` 为准；任务板 M1–M6 优先于本节的旧“不要改”清单。
+- 已完成、不要再改的基线（保持）：`store v3` 的版本号与迁移骨架、14 个新错误码（含 `known-host-not-found`）、`05-vendor-xterm.js`、`31-styles-vendor.js`、`classes.mjs` 多样式支持、`test/i18n-parity.test.mjs`、`test/no-hardcoded-colors.test.mjs`、`test/store-v3.test.mjs`。改这些必须有对应 M 任务，否则不许动。
+- **0.5.x 重新打开的文件（只在 M1–M5 任务授权内改，禁止“顺手重写”）**：`lib/client/86-row-decoration.js`、`lib/client/87-hover-patch.js`、`lib/terminal.js` + `lib/routes/terminal.js`、`lib/ssh.js`、`lib/forwards.js` + `lib/routes/forwards.js`、`lib/host-metrics.js` + `lib/routes/metrics.js`、`lib/editor.js` + `lib/routes/files-extra.js`、`lib/native.js` 的显示字段、`lib/store.js` 的显示字段迁移。设计系统 `30-styles.js`/`31-styles-base.js`/`35-ui-primitives.js` 只允许新增 token/控件或 bugfix，导出名与既有 props 仍冻结。
 - **0.5.0 已删除、不许加回来**：远程 DSH 浏览器镜像（`lib/view.js`、`lib/ssh-forward.js`、`/ssh-remote/workspaces/view*`、`lib/client/88-view.js`、`view-*` 错误码、overview 的 `view` 字段、工作区 `viewPort`）。用户明确否定该交互；如需远程界面，先在规格附录 B 立新设计。
 
 ## 10. 汇报格式（子 agent → root）
@@ -132,3 +133,15 @@ dsh-ssh-remote/
 3. 跑了哪些命令、结果（通过/失败 + 关键输出）。
 4. 与规格的偏差/新增决定（没有就写“无”）。
 5. 遗留问题、风险、需要 root 决策的点。
+
+## 11. 0.5.x 稳定化门禁（2026-11-26 起）
+
+- 当前工作分支 `stabilize/0.5.0`，基线提交 `22bc143`（`analysis/0.5.0-baseline/baseline.md`）。`main` 保持 0.4.1 可回退。
+- M0–M3 期间**停止一切新功能**；新想法只写 `docs/BACKLOG.md`，不进本轮。
+- P0 一票否决：任一 8h soak 出现 `non-appended Match`、重复 step、未关闭 turn/step、全量重放，立即停线回 M1。
+- 任何桥接/状态机改动必须先有失败测试或复现脚本；禁止改测试通过。
+- 用户可见表面（DOM/截图/复制/aria/`/health`/诊断）不得出现 `anchors/`、`ws-`、`nativePath` 或本机绝对路径。
+- 客户端新增 timer/observer/listener/retry 必须有 disposer；禁止裸 `setInterval` 无清理。
+- 每个任务完成时附：命令与结果、bundle 变化、影响面、未覆盖风险。
+- 最终统一验收按 `docs/0.5.0-spec.md` §W 执行；中途不要求用户分段验收。
+- 不执行 `npm publish`、`git push`、`npm install`；`e2e:*`/`pack:check` 只在集成/发布阶段由 root 派发。
