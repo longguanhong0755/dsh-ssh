@@ -378,12 +378,13 @@ test('protocol: heartbeat and terminal frame classification', () => {
   assert.deepEqual(validateEnvelope(heartbeat), [])
 })
 
-test('protocol: stability.bridgeProtocol defaults to shadow and validates values', () => {
-  assert.equal(resolveProtocolMode({}), 'shadow')
-  assert.equal(resolveProtocolMode(undefined), 'shadow')
+test('protocol: stability.bridgeProtocol defaults to v2 and validates values', () => {
+  assert.equal(resolveProtocolMode({}), 'v2')
+  assert.equal(resolveProtocolMode(undefined), 'v2')
   assert.equal(resolveProtocolMode({ stability: { bridgeProtocol: 'v2' } }), 'v2')
   assert.equal(resolveProtocolMode({ stability: { bridgeProtocol: ' V1 ' } }), 'v1')
-  assert.equal(resolveProtocolMode({ stability: { bridgeProtocol: 'yes' } }), 'shadow')
+  assert.equal(resolveProtocolMode({ stability: { bridgeProtocol: 'shadow' } }), 'shadow')
+  assert.equal(resolveProtocolMode({ stability: { bridgeProtocol: 'yes' } }), 'v2')
 })
 
 /* ----------------------------------------------------------- DSH invariants */
