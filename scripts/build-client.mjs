@@ -16,7 +16,15 @@
 //   * whole-line comments are dropped from non-vendor parts (bundle budget; see
 //     stripWholeLineComments) -- code bytes are untouched and template payloads
 //     are kept byte-for-byte;
+//   * leading indentation is dropped from code lines of non-vendor, non-styles
+//     parts (bundle budget; see stripCodeIndent) -- a part whose scanner finds a
+//     literal spanning several lines is left untouched byte-for-byte, so
+//     template payloads (CSS/HTML/text) keep their whitespace;
 //   * the run is deterministic and idempotent (same input -> same bytes).
+//
+// The pure helpers (stripWholeLineComments, stripCodeIndent) are exported for
+// test/build-client-indent.test.mjs and do nothing on import; `build()` only runs
+// when this file is executed directly.
 //
 // Vendored dependencies are inlined from node_modules at build time (the browser
 // bundle cannot resolve packages at runtime). Only marker lines are replaced:
@@ -48,13 +56,6 @@ const VENDOR_CSS = /^(\s*)\/\/ @vendor-css: (\S+) (\S+)\s*$/u
 const CSS_PLACEHOLDER = '__XTERM_CSS_BODY__'
 
 const manifest = JSON.parse(readFileSync(packageFile, 'utf8'))
-
-const parts = readdirSync(partsDir, { withFileTypes: true })
-  .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
-  .map((entry) => entry.name)
-  .sort()
-
-if (parts.length === 0) throw new Error(`no parts found in ${partsDir}`)
 
 /** The exact version package.json pins for a dependency/devDependency, if any. */
 function pinnedSpec(pkg) {
@@ -146,7 +147,7 @@ function rawTemplateBody(text) {
  * bytes are generated below and their license notices must survive. The scan
  * must end in code, which also catches a truncated part.
  */
-function stripWholeLineComments(source, name) {
+export function stripWholeLineComments(source, name) {
   const exprStack = []
   let mode = 'code' // code | single | double | template | block | line
   const kept = []
@@ -201,6 +202,285 @@ function stripWholeLineComments(source, name) {
   return kept.join('\n')
 }
 
+// ---------------------------------------------------------------------------
+// Bundle budget: leading indentation of code lines.
+//
+// The parts are written indented (a function body sits four spaces in), and that
+// indentation is ~19% of the hand-written bytes. None of it is semantic: JS only
+// cares about line breaks (preserved) and bytes inside literals (never touched,
+// see below). Removing it at build time keeps the checked-in parts readable.
+//
+// The one real hazard is a literal whose *payload* starts a line: a multi-line
+// template containing CSS/HTML/text, or a line-continued string. Those bytes are
+// data, so a part containing any such literal is skipped whole rather than
+// risking an edit. scanMultilineLiteral answers exactly that question; anything
+// it cannot classify stops the scan and yields "unsafe" (skip), never "safe".
+
+const LEADING_INDENT = /^[ \t]+/u
+
+/**
+ * Tokens after which a `/` starts a regular expression literal rather than a
+ * division. Closing parens/brackets are operands (division); a `}` is treated as
+ * the end of a block, the more common case in this codebase.
+ */
+const REGEX_AFTER = new Set([
+  '(', '[', '{', '}', ';', ',', ':', '?', '!', '&', '|',
+  '=', '+', '-', '*', '/', '%', '^', '~', '<', '>', '=>'
+])
+
+/** Keywords after which a `/` starts a regular expression literal. */
+const REGEX_AFTER_WORD = new Set([
+  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
+  'throw', 'case', 'do', 'else', 'yield', 'await'
+])
+
+/** Whether a `/` seen right after `token` can begin a regex literal. */
+function regexCanStart(token) {
+  return token === '' || REGEX_AFTER.has(token) || REGEX_AFTER_WORD.has(token)
+}
+
+/**
+ * Finds the first literal that spans more than one line, if any.
+ *
+ * The scanner walks the part byte by byte, tracking single/double-quoted
+ * strings, template literals (with nested `${ ... }` substitutions, whose
+ * expressions are ordinary code again), regex literals (with `[...]` classes,
+ * so a `/` inside a class does not end it), line comments and block comments.
+ * It returns `null` only when the whole part was classified and every literal
+ * opened and closed on one line.
+ *
+ * Anything ambiguous is a give-up, never a guess: a literal still open at a
+ * newline, an escaped newline inside a literal, a literal or a `${` still open
+ * at the end of the part. A wrong regex-vs-division guess over-consumes input
+ * and normally strands the scan inside a literal at a newline, which also lands
+ * here -- so a misparse degrades to "keep the part intact", not to "edit a
+ * literal".
+ *
+ * Returns `null` when safe, else `{ line, why }` for the first offender.
+ */
+function scanMultilineLiteral(source) {
+  const exprStack = []
+  let mode = 'code' // code | single | double | template | regex | block | line
+  let regexClass = false
+  let lastToken = ''
+  let line = 1
+  let at = 0
+  /** @returns {{ line: number, why: string }} */
+  const giveUp = (why) => ({ line, why })
+  /** True when the backslash at `index` escapes a line terminator. */
+  const escapedNewline = (index) =>
+    source[index + 1] === '\n' || (source[index + 1] === '\r' && source[index + 2] === '\n')
+
+  while (at < source.length) {
+    const char = source[at]
+    if (char === '\n') {
+      if (mode === 'template') return giveUp('multi-line template literal')
+      if (mode === 'single') return giveUp('multi-line single-quoted string')
+      if (mode === 'double') return giveUp('multi-line double-quoted string')
+      if (mode === 'regex') return giveUp('multi-line regular expression literal')
+      if (mode === 'line') mode = 'code'
+      line += 1
+      at += 1
+      continue
+    }
+    if (mode === 'line') {
+      at += 1
+      continue
+    }
+    if (mode === 'block') {
+      if (char === '*' && source[at + 1] === '/') {
+        mode = 'code'
+        at += 2
+        continue
+      }
+      at += 1
+      continue
+    }
+    if (mode === 'single' || mode === 'double') {
+      if (char === '\\') {
+        if (escapedNewline(at)) return giveUp('line-continued string literal')
+        at += 2
+        continue
+      }
+      if (char === (mode === 'single' ? "'" : '"')) {
+        mode = 'code'
+        lastToken = '<value>'
+      }
+      at += 1
+      continue
+    }
+    if (mode === 'template') {
+      if (char === '\\') {
+        if (escapedNewline(at)) return giveUp('line-continued template literal')
+        at += 2
+        continue
+      }
+      if (char === '`') {
+        mode = 'code'
+        lastToken = '<value>'
+        at += 1
+        continue
+      }
+      if (char === '$' && source[at + 1] === '{') {
+        exprStack.push(1)
+        mode = 'code'
+        at += 2
+        continue
+      }
+      at += 1
+      continue
+    }
+    if (mode === 'regex') {
+      if (char === '\\') {
+        at += 2
+        continue
+      }
+      if (char === '[') {
+        regexClass = true
+        at += 1
+        continue
+      }
+      if (char === ']') {
+        regexClass = false
+        at += 1
+        continue
+      }
+      if (char === '/' && !regexClass) {
+        mode = 'code'
+        lastToken = '<value>'
+        at += 1
+        continue
+      }
+      at += 1
+      continue
+    }
+
+    // Ordinary code.
+    if (char === ' ' || char === '\t' || char === '\r') {
+      at += 1
+      continue
+    }
+    if (char === "'") {
+      mode = 'single'
+      at += 1
+      continue
+    }
+    if (char === '"') {
+      mode = 'double'
+      at += 1
+      continue
+    }
+    if (char === '`') {
+      mode = 'template'
+      at += 1
+      continue
+    }
+    if (char === '/') {
+      if (source[at + 1] === '/') {
+        mode = 'line'
+        at += 2
+        continue
+      }
+      if (source[at + 1] === '*') {
+        mode = 'block'
+        at += 2
+        continue
+      }
+      if (regexCanStart(lastToken)) {
+        mode = 'regex'
+        regexClass = false
+        at += 1
+        continue
+      }
+      lastToken = '/'
+      at += 1
+      continue
+    }
+    if (char === '=' && source[at + 1] === '>') {
+      lastToken = '=>'
+      at += 2
+      continue
+    }
+    if (/[A-Za-z_$]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[A-Za-z0-9_$]/u.test(source[end])) end += 1
+      lastToken = source.slice(at, end)
+      at = end
+      continue
+    }
+    if (/[0-9]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[0-9A-Za-z_.]/u.test(source[end])) end += 1
+      lastToken = '<value>'
+      at = end
+      continue
+    }
+    if (exprStack.length > 0) {
+      if (char === '{') exprStack[exprStack.length - 1] += 1
+      else if (char === '}') {
+        if (exprStack[exprStack.length - 1] === 1) {
+          exprStack.pop()
+          mode = 'template'
+        } else exprStack[exprStack.length - 1] -= 1
+      }
+    }
+    lastToken = char
+    at += 1
+  }
+
+  if (mode !== 'code' && mode !== 'line') return giveUp(`literal still open at the end of the part (${mode})`)
+  if (exprStack.length > 0) return giveUp('template substitution still open at the end of the part')
+  return null
+}
+
+/**
+ * Drops the leading spaces/tabs of every line of one non-vendor part.
+ *
+ * Newlines and every non-leading byte are preserved, so statements, ASI and
+ * comments are untouched. Only called for parts `scanMultilineLiteral` proved
+ * free of multi-line literals: with no literal open at a line start, the leading
+ * run of spaces/tabs can only be code indentation (or the interior of a block
+ * comment, which is not payload).
+ *
+ * `skipped` is a reason string when the part is returned byte-for-byte unchanged.
+ * Every stripped line is checked against `line.replace(/^[ \t]+/, '')`, and the
+ * byte accounting is asserted, so a scanner bug aborts the build instead of
+ * shipping altered bytes.
+ *
+ * @returns {{ text: string, strippedBytes: number, strippedLines: number, skipped: string | null }}
+ */
+export function stripCodeIndent(source, name) {
+  const unsafe = scanMultilineLiteral(source)
+  if (unsafe) {
+    return {
+      text: source,
+      strippedBytes: 0,
+      strippedLines: 0,
+      skipped: `line ${unsafe.line}: ${unsafe.why}`
+    }
+  }
+
+  let strippedBytes = 0
+  let strippedLines = 0
+  const lines = source.split('\n').map((line) => {
+    const indent = LEADING_INDENT.exec(line)
+    if (!indent) return line
+    const stripped = line.slice(indent[0].length)
+    // Self-check: the only change may be the leading run, byte for byte.
+    if (stripped !== line.replace(LEADING_INDENT, '')) {
+      throw new Error(`lib/client/${name}: indentation strip would change more than the leading whitespace`)
+    }
+    strippedBytes += indent[0].length
+    strippedLines += 1
+    return stripped
+  })
+  const text = lines.join('\n')
+  if (source.length !== text.length + strippedBytes) {
+    throw new Error(`lib/client/${name}: indentation strip byte accounting drifted`)
+  }
+  return { text, strippedBytes, strippedLines, skipped: null }
+}
+
 function vendorJs(partName, marker) {
   const [, indent, pkg, subpath, explicit] = marker
   const binding = explicit || derivedBinding(pkg, subpath)
@@ -222,102 +502,146 @@ function vendorJs(partName, marker) {
   return { binding, pkg, version, code: wrapped.join('\n') }
 }
 
-const vendored = []
-const bindings = new Map()
-const chunks = []
+function build() {
+  const parts = readdirSync(partsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
+    .map((entry) => entry.name)
+    .sort()
 
-/**
- * Several hand-written parts end without a trailing newline. The concatenation
- * used to rely on the next part's leading comment line to terminate the last
- * statement; comment stripping removes those lines, so a chunk may only be
- * appended when the boundary is a real newline. This adds whitespace, never a
- * token: every part ends at a statement boundary.
- */
-function joinChunk(code) {
-  if (chunks.length === 0) return code
-  const previous = chunks[chunks.length - 1]
-  return previous.endsWith('\n') || code.startsWith('\n') ? code : `\n${code}`
-}
+  if (parts.length === 0) throw new Error(`no parts found in ${partsDir}`)
 
-for (const name of parts) {
-  const text = readFileSync(path.join(partsDir, name), 'utf8')
-  const eol = text.indexOf('\n')
-  const firstLine = eol === -1 ? text : text.slice(0, eol)
-  if (!HEADER.test(firstLine)) {
-    throw new Error(`lib/client/${name}: first line must be "// part: <name> -- <concern>"`)
+  const vendored = []
+  const bindings = new Map()
+  const chunks = []
+  const budget = { bytes: 0, lines: 0, parts: [] }
+
+  /**
+   * Several hand-written parts end without a trailing newline. The concatenation
+   * used to rely on the next part's leading comment line to terminate the last
+   * statement; comment stripping removes those lines, so a chunk may only be
+   * appended when the boundary is a real newline. This adds whitespace, never a
+   * token: every part ends at a statement boundary.
+   */
+  function joinChunk(code) {
+    if (chunks.length === 0) return code
+    const previous = chunks[chunks.length - 1]
+    return previous.endsWith('\n') || code.startsWith('\n') ? code : `\n${code}`
   }
-  let source = eol === -1 ? '' : text.slice(eol + 1)
-  let vendoredPart = false
 
-  // 1. Inline every `// @vendor:` marker with the package's UMD body. Markers
-  //    are whole lines, so split/join keeps every other byte untouched.
-  let cssMarker = null
-  source = source
-    .split('\n')
-    .map((line) => {
-      const marker = VENDOR_JS.exec(line)
-      if (marker) {
-        const replaced = vendorJs(name, marker)
-        if (bindings.has(replaced.binding)) {
-          throw new Error(
-            `lib/client/${name}: vendored binding ${replaced.binding} is declared twice ` +
-              `(${bindings.get(replaced.binding)} and ${replaced.pkg})`
-          )
+  for (const name of parts) {
+    const text = readFileSync(path.join(partsDir, name), 'utf8')
+    const eol = text.indexOf('\n')
+    const firstLine = eol === -1 ? text : text.slice(0, eol)
+    if (!HEADER.test(firstLine)) {
+      throw new Error(`lib/client/${name}: first line must be "// part: <name> -- <concern>"`)
+    }
+    let source = eol === -1 ? '' : text.slice(eol + 1)
+    let vendoredPart = false
+
+    // 1. Inline every `// @vendor:` marker with the package's UMD body. Markers
+    //    are whole lines, so split/join keeps every other byte untouched.
+    let cssMarker = null
+    source = source
+      .split('\n')
+      .map((line) => {
+        const marker = VENDOR_JS.exec(line)
+        if (marker) {
+          const replaced = vendorJs(name, marker)
+          if (bindings.has(replaced.binding)) {
+            throw new Error(
+              `lib/client/${name}: vendored binding ${replaced.binding} is declared twice ` +
+                `(${bindings.get(replaced.binding)} and ${replaced.pkg})`
+            )
+          }
+          bindings.set(replaced.binding, replaced.pkg)
+          vendored.push(replaced)
+          vendoredPart = true
+          return replaced.code
         }
-        bindings.set(replaced.binding, replaced.pkg)
-        vendored.push(replaced)
-        vendoredPart = true
-        return replaced.code
-      }
-      if (VENDOR_CSS.test(line)) {
-        if (cssMarker) throw new Error(`lib/client/${name}: more than one "// @vendor-css:" marker`)
-        cssMarker = { match: VENDOR_CSS.exec(line), line }
-        vendoredPart = true
-      }
-      return line
-    })
-    .join('\n')
+        if (VENDOR_CSS.test(line)) {
+          if (cssMarker) throw new Error(`lib/client/${name}: more than one "// @vendor-css:" marker`)
+          cssMarker = { match: VENDOR_CSS.exec(line), line }
+          vendoredPart = true
+        }
+        return line
+      })
+      .join('\n')
 
-  // 2. Substitute the vendored stylesheet into its `String.raw` placeholder.
-  const placeholders = source.split(CSS_PLACEHOLDER).length - 1
-  if (placeholders > 1) {
-    throw new Error(`lib/client/${name}: "${CSS_PLACEHOLDER}" appears ${placeholders} times (expected at most one)`)
-  }
-  if (placeholders === 1) {
-    if (!cssMarker) {
+    // 2. Substitute the vendored stylesheet into its `String.raw` placeholder.
+    const placeholders = source.split(CSS_PLACEHOLDER).length - 1
+    if (placeholders > 1) {
+      throw new Error(`lib/client/${name}: "${CSS_PLACEHOLDER}" appears ${placeholders} times (expected at most one)`)
+    }
+    if (placeholders === 1) {
+      if (!cssMarker) {
+        throw new Error(
+          `lib/client/${name}: placeholder "${CSS_PLACEHOLDER}" needs a "// @vendor-css: <package> <subpath>" marker line`
+        )
+      }
+      const [, indent, pkg, subpath] = cssMarker.match
+      const { version, text: css } = readVendored(name, pkg, subpath)
+      const body = css.replace(/\r\n/gu, '\n')
+      source = source.replace(CSS_PLACEHOLDER, rawTemplateBody(body))
+      const notice = `${indent}// vendored ${pkg}@${version} (${subpath}) -- MIT, see THIRD_PARTY_NOTICES.md`
+      source = source.replace(cssMarker.line, () => notice)
+      vendored.push({ pkg, version, css: true })
+    } else if (cssMarker) {
       throw new Error(
-        `lib/client/${name}: placeholder "${CSS_PLACEHOLDER}" needs a "// @vendor-css: <package> <subpath>" marker line`
+        `lib/client/${name}: "// @vendor-css:" marker without a "${CSS_PLACEHOLDER}" placeholder`
       )
     }
-    const [, indent, pkg, subpath] = cssMarker.match
-    const { version, text: css } = readVendored(name, pkg, subpath)
-    const body = css.replace(/\r\n/gu, '\n')
-    source = source.replace(CSS_PLACEHOLDER, rawTemplateBody(body))
-    const notice = `${indent}// vendored ${pkg}@${version} (${subpath}) -- MIT, see THIRD_PARTY_NOTICES.md`
-    source = source.replace(cssMarker.line, () => notice)
-    vendored.push({ pkg, version, css: true })
-  } else if (cssMarker) {
-    throw new Error(
-      `lib/client/${name}: "// @vendor-css:" marker without a "${CSS_PLACEHOLDER}" placeholder`
-    )
+
+    // 3. Bundle budget: strip comment-only lines from hand-written parts. Vendor
+    //    parts carry generated/third-party text and are left alone.
+    if (!vendoredPart) source = stripWholeLineComments(source, name)
+
+    // 4. Bundle budget: drop the indentation of code lines. Styles parts are pure
+    //    payload (CSS inside multi-line templates) and are skipped outright, and
+    //    any other part whose scanner finds a line-spanning literal is skipped
+    //    whole by stripCodeIndent. Both keep their bytes verbatim.
+    if (!vendoredPart && !/styles/u.test(name)) {
+      const stripped = stripCodeIndent(source, name)
+      source = stripped.text
+      budget.parts.push({ name, ...stripped })
+      budget.bytes += stripped.strippedBytes
+      budget.lines += stripped.strippedLines
+      // Determinism check: the transform is idempotent on its own output.
+      if (stripCodeIndent(source, name).text !== source) {
+        throw new Error(`lib/client/${name}: indentation strip is not idempotent`)
+      }
+    }
+
+    chunks.push(joinChunk(source))
   }
 
-  // 3. Bundle budget: strip comment-only lines from hand-written parts. Vendor
-  //    parts carry generated/third-party text and are left alone.
-  if (!vendoredPart) source = stripWholeLineComments(source, name)
+  const body = chunks.join('')
+  writeFileSync(outFile, body, 'utf8')
 
-  chunks.push(joinChunk(source))
+  const lineCount = body === '' ? 0 : body.split('\n').length - (body.endsWith('\n') ? 1 : 0)
+  const js = vendored.filter((entry) => !entry.css)
+  const styles = vendored.filter((entry) => entry.css)
+  const details = [
+    ...js.map((entry) => `${entry.pkg}@${entry.version}`),
+    ...styles.map((entry) => `${entry.pkg}@${entry.version} css`)
+  ]
+  console.log(`built lib/client.js from ${parts.length} parts (${lineCount} lines, ${Math.round(Buffer.byteLength(body) / 1024)} KiB)`)
+  if (details.length) console.log(`vendored: ${details.join(', ')}`)
+
+  const skipped = budget.parts.filter((entry) => entry.skipped)
+  for (const entry of budget.parts) {
+    if (entry.skipped) console.log(`bundle budget: kept lib/client/${entry.name} intact (${entry.skipped})`)
+    else if (entry.strippedBytes > 0) {
+      console.log(`bundle budget: lib/client/${entry.name} -${entry.strippedBytes} B of indentation on ${entry.strippedLines} line(s)`)
+    }
+  }
+  console.log(
+    `bundle budget: stripped ${budget.bytes} B of indentation across ${budget.lines} line(s) ` +
+      `in ${budget.parts.length - skipped.length} part(s); ${skipped.length} part(s) kept intact`
+  )
 }
 
-const body = chunks.join('')
-writeFileSync(outFile, body, 'utf8')
-
-const lineCount = body === '' ? 0 : body.split('\n').length - (body.endsWith('\n') ? 1 : 0)
-const js = vendored.filter((entry) => !entry.css)
-const styles = vendored.filter((entry) => entry.css)
-const details = [
-  ...js.map((entry) => `${entry.pkg}@${entry.version}`),
-  ...styles.map((entry) => `${entry.pkg}@${entry.version} css`)
-]
-console.log(`built lib/client.js from ${parts.length} parts (${lineCount} lines, ${Math.round(Buffer.byteLength(body) / 1024)} KiB)`)
-if (details.length) console.log(`vendored: ${details.join(', ')}`)
+// `npm run build:client` executes this file; importing it (the fixture test) has
+// no side effects.
+const executedDirectly =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+if (executedDirectly) build()
