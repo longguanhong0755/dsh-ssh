@@ -40,6 +40,7 @@ always comes with the next action.
 | `runtime-sudo-required` | 安装系统服务需要 root 或 sudo。换用 root 账号，或让插件退回 setsid 方式运行。 | 是 |
 | `runtime-unsupported-platform` | 远端服务依赖 Linux 的 systemd/setsid；请使用 Linux 主机、WSL 或 Docker。 | 否 |
 | `source-server-update-in-progress` | 另一台桌面正在更新这台设备的远端服务，等它完成后再重试。 | 是 |
+| `ssh-agent-unavailable` | 没有检测到可用的 ssh-agent。先启动 ssh-agent 并用 ssh-add 加载私钥，再重试；或改用私钥登录。 | 否 |
 | `terminal-closed` | 终端已经关闭（连接断开或会话结束）。需要继续操作就重新打开一个终端；远端正在运行的任务不受影响。 | 否 |
 | `terminal-limit` | 同时打开的终端数量已达上限。先关掉不用的终端，等它断开后再开新的。 | 是 |
 | `terminal-offline` | 终端没能打开远端通道。确认设备在线后点「重新连接」；仍失败就看设备详情里的连接错误。 | 是 |
@@ -78,6 +79,7 @@ always comes with the next action.
 | `runtime-sudo-required` | Installing the system service needs root or sudo. Use root, or let the plugin fall back to setsid. | Yes |
 | `runtime-unsupported-platform` | The remote service needs Linux systemd/setsid; use a Linux host, WSL or Docker. | No |
 | `source-server-update-in-progress` | Another desktop is updating this device; retry when it finishes. | Yes |
+| `ssh-agent-unavailable` | No ssh-agent was found. Start ssh-agent, add your key with ssh-add, then retry; or sign in with a private key instead. | No |
 | `terminal-closed` | This terminal is already closed (connection dropped or session ended). Open a new terminal to continue; remote tasks are unaffected. | No |
 | `terminal-limit` | The open-terminal limit is reached. Close a terminal you no longer use, then open a new one. | Yes |
 | `terminal-offline` | The terminal could not open a channel to the host. Confirm the device is online and reconnect; if it still fails, read the connection error in the device details. | Yes |

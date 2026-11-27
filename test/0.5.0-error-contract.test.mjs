@@ -86,6 +86,7 @@ test('T: representative codes map to the stage (and only the evidenced action)',
     ['remote-authentication-failed', 'ssh/auth', 'edit-credentials'],
     ['remote-authentication-unsupported', 'ssh/auth', 'edit-credentials'],
     ['remote-authentication-key-missing', 'ssh/auth', 'edit-credentials'],
+    ['ssh-agent-unavailable', 'ssh/auth', 'edit-credentials'],
     ['remote-host-key-changed', 'ssh/hostkey', 'review-host-key'],
     ['known-host-not-found', 'ssh/hostkey', 'review-host-key'],
     ['remote-connection-timeout', 'ssh/network', 'retry'],
@@ -137,7 +138,8 @@ test('T: action tokens are the ones lib/ssh.js already attaches as evidence', ()
     'remote-connection-unknown',
     'remote-host-key-changed',
     'remote-host-not-found',
-    'remote-host-unreachable'
+    'remote-host-unreachable',
+    'ssh-agent-unavailable'
   ])
   for (const code of Object.keys(ERROR_ACTION_BY_CODE)) {
     const action = actionForCode(code)
@@ -158,6 +160,7 @@ test('T: credential and host-key failures never offer a retry, catalog and trans
     ['remote-authentication-failed', 'edit-credentials'],
     ['remote-authentication-unsupported', 'edit-credentials'],
     ['remote-authentication-key-missing', 'edit-credentials'],
+    ['ssh-agent-unavailable', 'edit-credentials'],
     ['remote-host-key-changed', 'review-host-key'],
     ['known-host-not-found', 'review-host-key']
   ]
