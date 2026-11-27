@@ -1,6 +1,6 @@
 {
   "name": "@looooong/dsh-ssh",
-  "version": "0.5.0-beta.1",
+  "version": "0.5.0-beta.2",
   "description": "Remote workspaces for DeepSeek Harness: deploy and supervise a persistent dsh runtime on an SSH host, WSL distribution or Docker container, project it into the native workspace list, and use it from the local app: chat, terminal, files and port forwarding.",
   "license": "MIT",
   "author": "longguanhong0755",
@@ -30,10 +30,11 @@
     "build:client": "node scripts/build-client.mjs",
     "docs:errors": "node scripts/errors-doc.mjs",
     "styles": "node scripts/classes.mjs",
-    "test": "node --test",
+    "test": "node --test \"test/**/*.{cjs,mjs,js}\"",
     "e2e:live": "node scripts/e2e-live.mjs",
     "e2e:lock": "node scripts/e2e-lock.mjs",
     "e2e:bridge": "node scripts/e2e-bridge.mjs",
+    "e2e:fake": "node scripts/e2e-fake-ssh.mjs",
     "reload": "node scripts/reload.mjs",
     "pack:check": "npm pack --dry-run --json"
   },

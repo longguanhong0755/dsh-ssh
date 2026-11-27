@@ -2,14 +2,19 @@
 //
 // Five gates, cheapest first:
 //   1. every shipped module parses (`scripts/check.mjs`);
-//   2. the unit/regression suite passes (`node --test`);
+//   2. the unit/regression suite passes (`node --test "test/**/*.{cjs,mjs,js}"`,
+//      scoped so the gitignored local-only `analysis/` scratch dir can never
+//      fail the gate);
 //   3. the error table in `docs/errors.md` matches the catalog;
 //   4. every style class the client builds has a rule in the injected sheet;
-//   5. `lib/client.js` is exactly what `scripts/build-client.mjs` produces —
+//   5. every timer/observer/listener has a disposer (`scripts/audit-timers.mjs`),
+//      the mechanical form of the 0.5.x rule in AGENTS.md §11: "客户端新增
+//      timer/observer/listener/retry 必须有 disposer；禁止裸 setInterval 无清理";
+//   6. `lib/client.js` is exactly what `scripts/build-client.mjs` produces —
 //      a stale bundle is restored and the run fails, so a part edit can never
 //      ship without its generated entry;
-//   6. the npm tarball contains no local state, analysis notes or client parts;
-//   7. `lib/client.js` stays under the hard size cap (spec appendix A#16).
+//   7. the npm tarball contains no local state, analysis notes or client parts;
+//   8. `lib/client.js` stays under the hard size cap (spec appendix A#16).
 //
 // Kept dependency-free and cross-platform: Windows cannot `execFile` npm.cmd
 // without a shell, so npm is invoked through a shell only there.
@@ -31,9 +36,19 @@ function run(label, command, args, options = {}) {
 }
 
 run('check: parsing every shipped module', process.execPath, ['scripts/check.mjs'])
-run('test: unit and regression suite', process.execPath, ['--test'])
+// Anchored on a glob under `test/`, not a bare directory: Node 24 does not
+// accept a directory argument to `--test` (it resolves it as a module path and
+// dies with "Cannot find module .../test"). The glob also keeps `analysis/` out
+// — that is gitignored local scratch, and a single stray `*-test.mjs` probe
+// there would turn this gate red for everyone on the machine. Keep in sync with
+// package.json's `test` script.
+run('test: unit and regression suite', process.execPath, ['--test', 'test/**/*.{cjs,mjs,js}'])
 run('docs: the error table matches lib/errors.js', process.execPath, ['scripts/errors-doc.mjs', '--check'])
 run('styles: every class the client builds has a rule', process.execPath, ['scripts/classes.mjs'])
+// Static audit rather than a test run: it must hold even when the suite is
+// filtered, and its output names every offending file:line so a failure is
+// actionable. Skips `lib/client.js` (a build artifact) and scans the parts.
+run('timers: every timer/observer/listener has a disposer', process.execPath, ['scripts/audit-timers.mjs'])
 
 const bundle = path.join(root, 'lib', 'client.js')
 const before = readFileSync(bundle, 'utf8')

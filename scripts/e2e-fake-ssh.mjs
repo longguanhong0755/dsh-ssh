@@ -45,7 +45,7 @@ const SKIPPED = [
   },
   {
     id: 'remote-install',
-    reason: 'The runtime installer/systemd path is root-only and host-mutating; covered by e2e-lock in a /tmp runtime root and by the acceptance checklist, not by the fake harness.'
+    reason: 'The fake harness does not exercise the runtime installer/systemd path; live lock testing is currently disabled, so remote installation remains unverified here.'
   },
   {
     id: 'credentials-sync',

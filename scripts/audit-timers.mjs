@@ -1,0 +1,545 @@
+// Gate: every client/host timer, observer and listener has a disposer.
+//
+// AGENTS.md §11 makes this a hard rule for 0.5.x: "客户端新增
+// timer/observer/listener/retry 必须有 disposer；禁止裸 setInterval 无清理".
+// Until now the rule lived only in prose and relied on a reviewer noticing. This
+// script is the mechanical check behind it.
+//
+// What it scans
+//   * `lib/client/*.js` -- the hand-written browser parts that are concatenated
+//     into the bundle. The generated `lib/client.js` is skipped on purpose: it is
+//     a build artifact, and a finding there would be unfixable by hand.
+//   * every other `lib/**/*.js` -- the host half, where a leaked interval keeps a
+//     Node process (and an SSH pool) alive after the plugin unloads.
+//
+// The three rules (all matched per file, no data-flow analysis)
+//   1. `setInterval(...)` / `setTimeout(...)` must have their return value
+//      captured (assigned to a variable/property, returned, or pushed) AND the
+//      file must call the matching `clearInterval(` / `clearTimeout(`.
+//   2. `new MutationObserver(...)` / `ResizeObserver` / `IntersectionObserver`
+//      require a `.disconnect()` somewhere in the same file.
+//   3. every `addEventListener('name', ...)` needs a `removeEventListener('name'`
+//      in the same file, matched by event name.
+//
+// Deliberate escapes, all narrow and reasoned (WHITELIST below)
+//   A whole-file skip is only allowed for pure build artifacts. Everything else
+//   is a line-precise `{ file, line, reason }` entry, so the exemption shows up in
+//   review and rots visibly when the line moves or disappears: a whitelist entry
+//   that stops matching a finding fails the gate instead of quietly widening.
+//
+// Two shapes are *never* violations, because they cannot leak by construction:
+//   * `await new Promise((resolve) => setTimeout(resolve, ms))` -- the handle is
+//     fire-and-forget inside a promise the caller awaits, so there is nothing to
+//     clear; cancelling is the caller's `signal`, not a timer handle.
+//   * `{ once: true }` listeners -- the platform detaches them after one fire.
+// Both are still recorded in the ledger as `STRUCTURAL_EXEMPTIONS`, so a reader
+// can see they were considered rather than silently dropped.
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join, relative, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+/**
+ * Whole-file exemptions. Reserved for files that are not hand-written source
+ * (build outputs, vendored blobs), where a line-level entry is meaningless.
+ */
+export const WHOLE_FILE_WHITELIST = [
+  {
+    file: 'lib/client.js',
+    reason:
+      'build artifact: concatenation of lib/client/*.js (scripts/build-client.mjs). ' +
+      'Never edited by hand, so auditing it would only duplicate the part findings ' +
+      'at shifted line numbers. The parts it is built from are audited instead.'
+  },
+  {
+    file: 'lib/client/05-vendor-xterm.js',
+    reason:
+      'vendored xterm.js UMD bundle copied verbatim into the client; not plugin source. ' +
+      'Its own disposables are xterm internals and it is replaced wholesale on upgrade.'
+  },
+  {
+    file: 'lib/client/31-styles-vendor.js',
+    reason: 'vendored xterm.css text part; contains no JavaScript timers, observers or listeners.'
+  }
+]
+
+/**
+ * Line-level exemptions: `{ file, line, reason }`. `line` points at the timer,
+ * observer or `addEventListener` call. A moved or deleted line fails the gate
+ * (`test/0.5.0-timer-audit.test.mjs`), so these cannot silently outlive the code
+ * they excuse -- that is the point of pinning the number.
+ *
+ * Keep this list short. A new entry is a claim that leaking is correct here, and
+ * the reason has to say why, not just what.
+ */
+export const WHITELIST = [
+  // --- one-shot defers that re-check liveness before acting -------------------
+  {
+    file: 'lib/bridge/compaction.js',
+    line: 393,
+    reason:
+      'one-shot 50ms defer of a queued prompt. The callback re-checks ' +
+      'state.running/compacting/closed/disposed and pushes the prompt back onto the queue ' +
+      'instead of starting it, so a fire after teardown re-queues rather than leaks work. ' +
+      'There is no repeating handle to clear.'
+  },
+  {
+    file: 'lib/bridge/sessions.js',
+    line: 180,
+    reason:
+      'one-shot 50ms defer of a queued turn, same shape as compaction.js:393 -- the callback ' +
+      'awaits the stale-SDK refresh, re-checks state.running/closed and re-queues when the ' +
+      'session is gone. Cannot repeat.'
+  },
+  {
+    file: 'lib/bridge/state.js',
+    line: 73,
+    reason:
+      'debounced journal save. This handle must NOT be cleared: the callback sets ' +
+      'this.saveTimer = null and persists. saveSoon() is idempotent via its ' +
+      'if (this.saveTimer) return guard, and the timer is unref()d so it never holds the ' +
+      'process open. Clearing it would drop the pending write.'
+  },
+  {
+    file: 'lib/client/86-row-decoration.js',
+    line: 413,
+    reason:
+      'one-shot 50ms fallback next to requestAnimationFrame(once); the once() helper self-guards ' +
+      'with an early return, so a stray fire after teardown is a no-op and cannot repeat.'
+  },
+  {
+    file: 'lib/client/87-hover-patch.js',
+    line: 863,
+    reason:
+      'one-shot 0ms defer that re-runs a hover attach on the next macrotask; the scheduled work ' +
+      'is idempotent and re-reads live DOM state, so running after teardown is benign.'
+  },
+  {
+    file: 'lib/client/56-import-dialog.js',
+    line: 100,
+    reason: 'one-shot synchronous submit defer inside the dialog effect; the callback only reads current component state.'
+  },
+  {
+    file: 'lib/client/56-import-dialog.js',
+    line: 701,
+    reason: 'one-shot autofocus/scroll defer; runs once against a node re-checked at call time.'
+  },
+  {
+    file: 'lib/client/71-quick-connect.js',
+    line: 727,
+    reason:
+      'one-shot focus restore to the opener after the palette unmounts; target.isConnected is ' +
+      'checked before scheduling and focus failures are caught if it unmounts meanwhile.'
+  },
+  {
+    file: 'lib/client/71-quick-connect.js',
+    line: 841,
+    reason:
+      'one-shot deferred item.run() after the palette closes, so a dialog opened from the palette ' +
+      'does not compete with it for focus; the callback checks item.run before invoking it.'
+  },
+  {
+    file: 'lib/client/35-ui-primitives.js',
+    line: 646,
+    reason:
+      '1500ms "copied" flash reset. The handle is intentionally not kept: the timer only calls ' +
+      'setCopied(false), component unmount already drops that state, and a late fire is a no-op.'
+  },
+  // --- listeners on nodes that live and die with the row/button they sit on ---
+  {
+    file: 'lib/client/86-row-decoration.js',
+    line: 232,
+    reason:
+      'click listener on a <button> created per render inside rowTerminalActionButton() and ' +
+      'appended into the DSH row. The node is never retained by this module and no ' +
+      'removeEventListener target exists: the listener dies with the detached row DOM, and the ' +
+      'handler closes over no timer, observer or subscription.'
+  },
+  {
+    file: 'lib/client/86-row-decoration.js',
+    line: 341,
+    reason:
+      'same pattern as line 232 for the row "view files" button: fresh node per render, listener ' +
+      'goes with the row DOM, handler holds no disposable resource.'
+  },
+  {
+    file: 'lib/client/86-row-decoration.js',
+    line: 346,
+    reason:
+      'same pattern as line 232 for the row "new task" button: fresh node per render, listener ' +
+      'goes with the row DOM, handler holds no disposable resource.'
+  }
+]
+
+/**
+ * Structural exemptions: shapes that cannot leak by construction. They are
+ * reported in the ledger (so the reader can see they were considered) but they
+ * are never violations and never need a whitelist entry -- adding one would just
+ * be noise that hides the entries that do need review.
+ */
+export const STRUCTURAL_EXEMPTIONS = {
+  sleep: 'fire-and-forget delay inside a Promise; the caller awaits it and cancels via its own signal',
+  once: '{ once: true } listener is detached by the platform after it fires'
+}
+
+/**
+ * A whole-file skip is only legitimate for a file that is not hand-written
+ * source: generated artifacts and vendored (copied-verbatim) blobs.
+ */
+const ARTIFACT_ALLOWED = new Set([
+  'lib/client.js',
+  'lib/client/05-vendor-xterm.js',
+  'lib/client/31-styles-vendor.js'
+])
+
+const TIMER_WITH_NAME = /(?:\b(?:window|globalThis)\s*\.\s*)?\b(setInterval|setTimeout)\s*\(/gu
+const CLEAR_FOR = { setInterval: /clearInterval\s*\(/u, setTimeout: /clearTimeout\s*\(/u }
+const OBSERVER_NEW = /\bnew\s+(MutationObserver|ResizeObserver|IntersectionObserver)\s*\(/gu
+const DISCONNECT = /\.disconnect\s*\(/u
+const ADD_LISTENER = /\.addEventListener\s*\(\s*(['"])([^'"]+)\1/gu
+const REMOVE_LISTENER = /\.removeEventListener\s*\(\s*(['"])([^'"]+)\1/gu
+const ONCE_OPTION = /\{\s*once:\s*true\s*\}/u
+
+/**
+ * The handle must be kept: assigned to a variable/property, declared, or pushed
+ * onto a collection. A bare statement or `void setTimeout(...)` keeps nothing and
+ * can never be cleared, which is exactly the "裸 setInterval" the rule forbids.
+ *
+ * The `const|let|var` form is listed first because `const timer = setTimeout(...)`
+ * is the most common captured shape in this codebase -- reading it as "discarded"
+ * would make the gate useless.
+ */
+const CAPTURED_FORMS = [
+  /^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=(?!=)/u, // const timer = ...
+  /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*=(?!=)/u, // timer = ..., state.timer = ..., a.b.c = ...
+  /^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*$/u,
+  /^return\s/u,
+  /^\S+\.(?:push|add|set)\s*\(/u // timers.push(...), liveTimers.add(...)
+]
+
+/** Mask comments so prose mentioning `setTimeout` never reads as a call site. */
+function maskComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//gu, (comment) => comment.replace(/[^\n]/gu, ' '))
+    .replace(/(^|[^:])\/\/[^\n]*/gu, (match, prefix) => prefix + ' '.repeat(match.length - prefix.length))
+}
+
+/**
+ * Mask string and template literals, keeping newlines so line numbers stay put.
+ *
+ * `lib/preflight.js` builds a *remote* shell command whose text embeds
+ * `r.setTimeout(8000, ...)`: that is Node code running on the far side of an SSH
+ * connection, not a local timer, and the same applies to `lib/remote/deploy.js`.
+ * Without this the gate would demand clearTimeout for a timer this process never
+ * created -- an unfixable finding, which is the fastest way to get a gate muted.
+ */
+function maskStrings(text) {
+  let out = ''
+  let quote = null
+  let depth = 0 // `${` interpolation nesting inside a template literal
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]
+    if (quote) {
+      if (char === '\\') {
+        out += text[index + 1] === '\n' ? ' \n' : '  '
+        index += 1
+        continue
+      }
+      if (char === quote && depth === 0) {
+        quote = null
+        out += char
+        continue
+      }
+      // Inside a template literal, `${` switches back to real code so nested
+      // calls are still recognised as code (see lib/preflight.js).
+      if (quote === '`' && char === '$' && text[index + 1] === '{') {
+        depth += 1
+        out += '${'
+        index += 1
+        continue
+      }
+      if (quote === '`' && depth > 0) {
+        if (char === '{') depth += 1
+        else if (char === '}') depth -= 1
+        out += char
+        continue
+      }
+      out += char === '\n' ? '\n' : ' '
+      continue
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      quote = char
+      depth = 0
+      out += char
+      continue
+    }
+    out += char
+  }
+  return out
+}
+
+/**
+ * Some call sites assign the handle inside a guard on the same line, e.g.
+ * `if (!stopped) timer = setTimeout(tick, delay)` (36-job-polling.js). The head
+ * does not *start* with the assignment, so look for one anywhere before the call.
+ */
+function capturesAnywhere(head) {
+  return /(?:^|[\s(;{])(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=(?!=)/u.test(head) ||
+    /(?:^|[\s(;{])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*=(?!=)/u.test(head)
+}
+
+/** Is the call part of a fire-and-forget delay inside a promise being awaited? */
+function isDeferredSleep(line, offset) {
+  const before = line.slice(0, offset)
+  return /new\s+Promise\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{?\s*$/u.test(before) ||
+    /Promise\s*\(/u.test(before)
+}
+
+export function isWhitelisted(file, line, kind) {
+  return WHITELIST.find(
+    (entry) => entry.file === file && entry.line === line && (!entry.kind || entry.kind === kind)
+  )
+}
+
+/**
+ * Scan one file's source.
+ * @param {string} file repo-relative path, always POSIX separators
+ * @returns {{violations: object[], exempt: object[]}}
+ */
+export function scanSource(file, source) {
+  const violations = []
+  const exempt = []
+  // Comments are blanked for every rule; strings only for the timer rule, so
+  // event names inside `addEventListener('focusin')` survive (see maskStrings).
+  // Order matters: comments MUST go first. An apostrophe in prose ("don't",
+  // "client's") otherwise opens a phantom string literal that swallows the rest
+  // of the file, which made this gate blind past the first such comment.
+  const lines = maskComments(source).split('\n')
+  const codeLines = maskStrings(lines.join('\n')).split('\n')
+  const rawLines = source.split('\n')
+  const all = lines.join('\n')
+  const codeAll = codeLines.join('\n')
+
+  // A file that never clears anything can be rejected in one pass; the per-line
+  // rules below still run so every offending line is reported, not just the first.
+  const hasAnyClear = /clear(?:Interval|Timeout)\s*\(/u.test(codeAll)
+  const hasDisconnect = DISCONNECT.test(all)
+  const removedEvents = new Set()
+  for (const match of all.matchAll(REMOVE_LISTENER)) removedEvents.add(match[2])
+
+  const build = (line, kind, name, detail) => {
+    const snippet = (rawLines[line - 1] ?? '').trim()
+    const entry = {
+      file,
+      line,
+      kind,
+      snippet: snippet.length > 140 ? `${snippet.slice(0, 140)}...` : snippet,
+      detail
+    }
+    if (name !== undefined) entry.name = name
+    return entry
+  }
+
+  // A violation unless the whitelist excuses it by exact file + line.
+  const report = (line, kind, name, detail) => {
+    const entry = build(line, kind, name, detail)
+    const white = isWhitelisted(file, line, kind)
+    if (white) {
+      entry.reason = white.reason
+      exempt.push(entry)
+    } else {
+      violations.push(entry)
+    }
+  }
+
+  // A shape that cannot leak: recorded for the ledger, never a violation.
+  const note = (line, kind, name, shape) => {
+    const entry = build(line, kind, name, STRUCTURAL_EXEMPTIONS[shape])
+    entry.shape = shape
+    exempt.push(entry)
+  }
+
+  for (const [index, line] of lines.entries()) {
+    const lineNo = index + 1
+    const codeLine = codeLines[index] ?? ''
+
+    // Timers come from the string-masked view: a `setTimeout` spelled inside a
+    // template literal is remote code, not a call this process makes.
+    for (const match of codeLine.matchAll(TIMER_WITH_NAME)) {
+      const kind = match[1]
+
+      // `r.setTimeout(8000, ...)` is a socket method, not the global timer; the
+      // same goes for `s.setTimeout(...)` in the remote probe code. A preceding
+      // `.` means this is somebody else's method and there is no handle to clear.
+      // (`window.setTimeout` is consumed by TIMER_WITH_NAME itself, so a leading
+      // dot here always means a method call on another object.)
+      if (codeLine[match.index - 1] === '.') continue
+
+      // Shape 1: awaited sleep -- the handle is deliberately discarded.
+      if (isDeferredSleep(codeLine, match.index)) {
+        note(lineNo, 'timer', kind, 'sleep')
+        continue
+      }
+      const head = codeLine.slice(0, match.index).trim()
+      const captured = CAPTURED_FORMS.some((pattern) => pattern.test(head)) || capturesAnywhere(head)
+      if (captured && (CLEAR_FOR[kind].test(codeAll) || hasAnyClear)) continue
+      if (captured) {
+        report(
+          lineNo,
+          'timer',
+          kind,
+          `handle is kept but the file never calls clear${kind === 'setInterval' ? 'Interval' : 'Timeout'}()`
+        )
+      } else {
+        report(lineNo, 'timer', kind, `return value is discarded (bare ${kind}); the handle can never be cleared`)
+      }
+    }
+
+    for (const match of line.matchAll(OBSERVER_NEW)) {
+      if (hasDisconnect) continue
+      report(lineNo, 'observer', match[1], `no .disconnect() anywhere in the file`)
+    }
+
+    for (const match of line.matchAll(ADD_LISTENER)) {
+      const eventName = match[2]
+      // `{ once: true }` listeners are detached by the platform after one fire.
+      if (ONCE_OPTION.test(line)) {
+        note(lineNo, 'listener', eventName, 'once')
+        continue
+      }
+      if (removedEvents.has(eventName)) continue
+      report(lineNo, 'listener', eventName, `no removeEventListener('${eventName}') in the file`)
+    }
+  }
+
+  return { violations, exempt }
+}
+
+/** Repo-relative, POSIX-separated path of `abs` under `root`. */
+function relPath(root, abs) {
+  return relative(root, abs).split(sep).join('/')
+}
+
+function walk(dir, out) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+      walk(abs, out)
+      continue
+    }
+    if (entry.isFile() && /\.(?:m?js)$/u.test(entry.name)) out.push(abs)
+  }
+  return out
+}
+
+/**
+ * Audit the repository (or `clientDir` + `hostDir`, for tests with fixtures).
+ * @returns {{ files: string[], violations: object[], exempt: object[] }}
+ */
+export function auditTimers({ root = repoRoot, clientDir, hostDir } = {}) {
+  const parts = clientDir ?? join(root, 'lib', 'client')
+  const host = hostDir ?? join(root, 'lib')
+
+  const abs = []
+  for (const entry of readdirSync(parts, { withFileTypes: true })) {
+    if (entry.isFile() && /\.js$/u.test(entry.name)) abs.push(join(parts, entry.name))
+  }
+  for (const file of walk(host, [])) {
+    // `lib/client.js` is the bundle; keep it only so the ledger below can prove
+    // it is deliberately skipped rather than silently missed.
+    if (!abs.includes(file)) abs.push(file)
+  }
+
+  const relPaths = abs.map((file) => relPath(root, file)).sort()
+  const violations = []
+  const exempt = []
+  // Iterate the absolute paths: `files` is repo-relative for display, but
+  // reading/statting it directly would resolve against the process cwd, which is
+  // only `root` by coincidence. A fixture root would silently scan nothing.
+  for (const file of abs) {
+    const relativePath = relPath(root, file)
+    if (WHOLE_FILE_WHITELIST.some((entry) => entry.file === relativePath)) continue
+    let stat
+    try {
+      stat = statSync(file)
+    } catch {
+      continue
+    }
+    if (!stat.isFile()) continue
+    const scanned = scanSource(relativePath, readFileSync(file, 'utf8'))
+    violations.push(...scanned.violations)
+    exempt.push(...scanned.exempt)
+  }
+
+  return { files: relPaths, violations, exempt }
+}
+
+const LABEL = { timer: 'timer', observer: 'observer', listener: 'listener' }
+
+export function formatFindings(violations) {
+  return violations
+    .map((item) => {
+      const subject = item.name ? `${LABEL[item.kind]} ${item.name}` : LABEL[item.kind]
+      return `  ${item.file}:${item.line}  ${subject} — ${item.detail}\n      ${item.snippet}`
+    })
+    .join('\n')
+}
+
+/** Guard the whitelist itself: no blanket file exemptions for real source. */
+export function checkWhitelistShape() {
+  const errors = []
+  for (const entry of WHOLE_FILE_WHITELIST) {
+    if (!entry.reason || entry.reason.length < 20) errors.push(`whole-file entry ${entry.file} has no real reason`)
+    if (!ARTIFACT_ALLOWED.has(entry.file)) {
+      errors.push(`whole-file exemption ${entry.file} is not a known build artifact — use a line-level entry instead`)
+    }
+  }
+  for (const entry of WHITELIST) {
+    if (!entry.file || !Number.isInteger(entry.line)) errors.push(`whitelist entry ${JSON.stringify(entry)} needs file + line`)
+    if (!entry.reason || entry.reason.length < 20) errors.push(`whitelist entry ${entry.file}:${entry.line} has no real reason`)
+  }
+  return errors
+}
+
+/**
+ * Whitelist rot check. An entry that no longer matches a finding means the code
+ * moved, was fixed, or the detector learned to understand it — in all three
+ * cases the entry is now a lie that would hide a future real violation at that
+ * line. Fail instead of letting the list grow stale.
+ *
+ * @returns {string[]} human-readable rot descriptions
+ */
+export function checkWhitelistFreshness(exempt = auditTimers().exempt) {
+  const matched = new Set(exempt.filter((item) => item.reason && !item.shape).map((item) => `${item.file}:${item.line}`))
+  return WHITELIST.filter((entry) => !matched.has(`${entry.file}:${entry.line}`)).map(
+    (entry) => `${entry.file}:${entry.line} — no finding here any more (line moved, fixed, or now understood). Remove or relocate this entry.`
+  )
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const shapeErrors = checkWhitelistShape()
+  if (shapeErrors.length) {
+    console.error(`timers: the whitelist is malformed:\n  ${shapeErrors.join('\n  ')}`)
+    process.exit(1)
+  }
+  const { files, violations, exempt } = auditTimers()
+  const rot = checkWhitelistFreshness(exempt)
+  if (rot.length) {
+    console.error(`timers: stale whitelist entry/entries:\n  ${rot.join('\n  ')}`)
+    process.exit(1)
+  }
+  if (violations.length) {
+    console.error(
+      `timers: ${violations.length} uncleaned timer/observer/listener(s) — add a disposer or a reasoned whitelist entry:\n` +
+        formatFindings(violations)
+    )
+    process.exit(1)
+  }
+  const structural = exempt.filter((item) => item.shape).length
+  console.log(
+    `timers: ${files.length} file(s) scanned, ${exempt.length} exemption(s) ` +
+      `(${WHITELIST.length} reasoned, ${structural} structural, ${WHOLE_FILE_WHITELIST.length} whole-file artifact), 0 uncleaned`
+  )
+}

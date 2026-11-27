@@ -6,17 +6,11 @@
 // host records is used) and the remote workspace is removed afterwards unless
 // `--keep` is passed.
 //
-// Safety (0.5.0 stabilization hosts are read-only outside `/tmp`):
-// - the deploy root is `/tmp/dsh-ssh-bridge-<stamp>`; `RemoteManager.hostHome`
-//   is overridden to it, so runtime/workspaces stay under `/tmp`, and
-//   `installService` is forced to `setsid` (no systemd unit, no crontab);
-// - credentials are NOT synced by default. `--credentials-file <path>` (with
-//   `--llm`) is the only way a real provider file is uploaded, and the harness
-//   prints a warning before doing it. Without `--llm` the harness creates and
-//   attaches the workspace, records the turn cases as skipped, and exits 0;
-// - every remote path is checked up front and every pool write/command is
-//   guarded (`scripts/e2e-safe-root.mjs`). `--dry-run` prints the plan and
-//   exits 0; `--allow-remote-write` is the warned escape hatch.
+// Real execution is disabled: lexical path checks do not isolate remote child
+// processes or prevent symlink escapes. --allow-remote-write cannot bypass this.
+// --dry-run prints an offline plan; it does not validate remote isolation.
+// The retained harness code requires explicit --llm and --credentials-file to
+// upload credentials, but must not execute until isolation is implemented.
 //
 //   node scripts/e2e-bridge.mjs --host home130 --dry-run
 //   node scripts/e2e-bridge.mjs --host home130              # no LLM turn
@@ -47,6 +41,10 @@ import {
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = parseArgs(process.argv.slice(2))
 const dryRun = args.has('dry-run')
+if (!dryRun) {
+  console.error('[e2e:safety] refusing to run: remote process isolation is missing; child processes and symlinks can write outside /tmp. --allow-remote-write cannot bypass this restriction. Use --dry-run for an offline plan.')
+  process.exit(1)
+}
 const allowRemoteWrite = args.has('allow-remote-write')
 const wantLlm = args.has('llm')
 const credentialsFile = stringArg(args, 'credentials-file', '')
@@ -113,7 +111,7 @@ if (dryRun) {
       `rm -rf ${remoteProject}`,
       `rm -rf ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>')}`
     ],
-    note: 'Turns are skipped unless --llm --credentials-file is passed; the default run only creates and attaches the workspace.'
+    note: 'Offline plan only, not a remote sandbox. Path checks cannot constrain child processes or symlink targets; real execution is disabled until isolation exists. Turns require --llm --credentials-file.'
   })
   process.exit(0)
 }

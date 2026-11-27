@@ -69,6 +69,44 @@ test('package.json keeps e2e scripts and excludes analysis/test from the tarball
   assert.ok(!pkg.files.some((entry) => entry.startsWith('test')), 'test/ must not ship')
 })
 
+test('package.json exposes e2e:fake and the script it points at exists', () => {
+  const pkg = JSON.parse(read('package.json'))
+  const fake = pkg.scripts['e2e:fake']
+  assert.equal(fake, 'node scripts/e2e-fake-ssh.mjs', 'e2e:fake must run the fake SSH harness')
+  const target = fake.replace(/^node\s+/u, '').trim()
+  assert.ok(existsSync(join(repo, target)), `e2e:fake target ${target} must exist`)
+  const order = Object.keys(pkg.scripts)
+  assert.ok(
+    order.indexOf('e2e:fake') > order.indexOf('e2e:bridge') && order.indexOf('e2e:fake') < order.indexOf('reload'),
+    'e2e:fake belongs with the other e2e scripts, before reload'
+  )
+})
+
+test('the test runner is scoped to test/, never a bare node --test glob', () => {
+  // `analysis/` is gitignored local scratch (analysis notes, GUI probes, real
+  // host e2e output). A bare `node --test` globs the whole cwd, so one
+  // `*-test.mjs` probe dropped in there — e.g. a deliberately failing fixture
+  // check — turns `npm test` and `npm run verify` red for every agent on the
+  // machine, with no repository change to blame.
+  //
+  // Node 24 does not accept a bare directory argument: `node --test test/`
+  // tries to load `test` as a module and exits 1, so the working form is a
+  // glob scoped under `test/`. Assert the semantics instead of one literal
+  // spelling, and do not pin the extension set — adding an extension must not
+  // require editing this test. What must never come back is a bare
+  // `node --test`, which drags the whole cwd (including gitignored `analysis/`)
+  // into discovery.
+  const pkg = JSON.parse(read('package.json'))
+  assert.match(pkg.scripts.test, /(^|\s|["'])test\//u, 'test script must scope node --test to test/')
+  assert.doesNotMatch(pkg.scripts.test, /^node\s+--test\s*$/u, 'test script must never be a bare node --test')
+
+  // scripts/verify.mjs runs the same suite; it must stay scoped too, or
+  // `npm run verify` remains vulnerable to the same analysis/ scratch file.
+  const verify = read('scripts/verify.mjs')
+  assert.match(verify, /'--test',\s*'test\//u, 'verify must scope node --test to test/')
+  assert.doesNotMatch(verify, /'--test'\s*\]/u, 'verify must not run a bare node --test')
+})
+
 test('the fake SSH harness is loopback-only and lists its scenarios', () => {
   const source = read('scripts/e2e-fake-ssh.mjs')
   assert.match(source, /ssh2\.Server/u)

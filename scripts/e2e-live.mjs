@@ -1,4 +1,5 @@
-// Live stability harness for real SSH hosts.
+// Live stability harness for real SSH hosts. Real execution is disabled:
+// path checks do not isolate child processes or prevent symlink escapes.
 //
 // Drives the plugin's own classes (SSH pool -> RemoteManager), not the desktop
 // UI, so a run exercises exactly the code under test and never touches the
@@ -41,6 +42,10 @@ import {
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = parseArgs(process.argv.slice(2))
 const dryRun = args.has('dry-run')
+if (!dryRun) {
+  console.error('[e2e:safety] refusing to run: remote process isolation is missing; child processes and symlinks can write outside /tmp. --allow-remote-write cannot bypass this restriction. Use --dry-run for an offline plan.')
+  process.exit(1)
+}
 const allowRemoteWrite = args.has('allow-remote-write')
 
 const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').slice(0, 19)
@@ -95,7 +100,7 @@ if (dryRun) {
       `rm -rf ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>')}`,
       `rm -rf ${remoteBase}-<host>`
     ],
-    note: 'RemoteManager.hostHome is overridden to the runtime home and installService is forced to setsid, so no home deploy root, systemd unit or crontab write can happen.'
+    note: 'Offline plan only, not a remote sandbox. Path checks cannot constrain child processes or symlink targets; real execution is disabled until isolation exists.'
   })
   process.exit(0)
 }

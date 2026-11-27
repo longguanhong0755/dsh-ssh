@@ -1,22 +1,7 @@
-// Live check for the remote install lock against real SSH hosts.
-//
-// Two desktops pointing at the same host share `~/.dsh-remote/runtime`, so an
-// install must be serialized remotely, and the loser must receive a clear
-// `source-server-update-in-progress` answer instead of corrupting the tree.
-// This harness proves the shell protocol (`mkdir` -> holder -> `rm -rf`) on the
-// host itself, using a throwaway runtime root so the deployed runtime is never
-// touched:
-//
-//   acquire -> contend -> release -> stale takeover -> concurrent race
-//
-// Safety: the throwaway root is `/tmp/dsh-ssh-lock-<stamp>/runtime` (override
-// with `--runtime-root`); every remote path is checked up front and every pool
-// command is guarded (`scripts/e2e-safe-root.mjs`). `--dry-run` prints the plan
-// and exits 0; `--allow-remote-write` is the warned escape hatch.
-//
-//   node scripts/e2e-lock.mjs --hosts home130
-//   node scripts/e2e-lock.mjs --hosts home130,home132 --verbose
-//   node scripts/e2e-lock.mjs --hosts home130 --dry-run
+// Live lock testing is disabled until remote directory ownership and cleanup
+// can be verified without following replaced paths or symlinks. The shared
+// path and command checks are lexical checks, not a remote sandbox.
+// --allow-remote-write does not override the disabled live harness.
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -34,9 +19,48 @@ import {
   joinRemotePath,
   parseArgs,
   printDryRun,
-  stringArg
+  stringArg,
+  validateRemotePath
 } from './e2e-safe-root.mjs'
 
+const args = parseArgs(process.argv.slice(2))
+const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').slice(0, 19)
+const remoteRoot = stringArg(args, 'remote-root', defaultRemoteRoot(stamp, 'dsh-ssh-lock'))
+const runtimeRoot = stringArg(args, 'runtime-root', joinRemotePath(remoteRoot, 'runtime'))
+const lockDir = joinRemotePath(runtimeRoot, 'install.lock')
+
+try {
+  validateRemotePath('remote root', remoteRoot)
+  validateRemotePath('runtime root', runtimeRoot)
+  if (!/^\/tmp\/dsh-ssh-lock-[A-Za-z0-9_-]+$/u.test(remoteRoot) || runtimeRoot !== `${remoteRoot}/runtime`) {
+    throw new Error('lock preview requires a dedicated /tmp/dsh-ssh-lock-* root and its runtime child')
+  }
+  assertSafeRemotePaths([{ label: 'remote root', path: remoteRoot }, { label: 'runtime root', path: runtimeRoot }])
+} catch (error) {
+  console.error(`[e2e:safety] refusing to run: ${error.message}`)
+  process.exit(1)
+}
+
+if (!args.has('dry-run')) {
+  console.error('[e2e:safety] refusing to run: live lock testing is disabled because remote ownership and cleanup cannot be verified safely')
+  process.exit(1)
+}
+
+printDryRun({
+  script: 'e2e-lock',
+  root: remoteRoot,
+  paths: [
+    { label: 'remote root', path: remoteRoot },
+    { label: 'runtime root', path: runtimeRoot },
+    { label: 'install lock', path: lockDir }
+  ],
+  commands: [],
+  note: 'Preview only. Live execution and cleanup are disabled; lexical path checks are not a remote sandbox.'
+})
+
+// Preserved for a future redesign. Never call this until remote ownership and
+// cleanup can be proved safe; its original checks are not a sandbox.
+async function disabledOriginalLiveHarness() {
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = parseArgs(process.argv.slice(2))
 const dryRun = args.has('dry-run')
@@ -60,32 +84,6 @@ const remotePlan = [
   { label: 'install lock', path: lockDir },
   { label: 'lock holder', path: joinRemotePath(lockDir, 'holder') }
 ]
-
-try {
-  assertSafeRemotePaths(remotePlan, { allowRemoteWrite })
-} catch (error) {
-  console.error(`[e2e:safety] ${error.message}`)
-  process.exit(1)
-}
-
-if (dryRun) {
-  printDryRun({
-    script: 'e2e-lock',
-    root: remoteRoot,
-    paths: remotePlan,
-    commands: [
-      `rm -rf ${runtimeRoot}`,
-      `rm -rf ${lockDir}`,
-      `mkdir -p ${lockDir}`,
-      `printf 'started=%s\\nversion=%s\\n' <epoch> lock-e2e > ${joinRemotePath(lockDir, 'holder')}`,
-      `cat ${joinRemotePath(lockDir, 'holder')}`,
-      `test -d ${lockDir} && echo dir-present || echo dir-gone`,
-      `rm -rf ${runtimeRoot}`
-    ],
-    note: 'Only the install-lock protocol under the /tmp runtime root is exercised; the deployed ~/.dsh-remote runtime is never touched.'
-  })
-  process.exit(0)
-}
 
 const results = []
 const failures = []
@@ -292,3 +290,5 @@ async function main() {
 }
 
 await main()
+}
+void disabledOriginalLiveHarness

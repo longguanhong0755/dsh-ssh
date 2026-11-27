@@ -18,12 +18,33 @@
 
 ### 变更
 
-- 界面与文档术语统一为「设备 / 工作区」，对照表见 `docs/terminology.md`。
+- 界面与文档术语统一为「设备 / 工作区」；术语对照见 `docs/BACKLOG.md` B-35（术语表尚未落盘，暂以规格 A 章为准）。
 - 客户端 bundle 仍在体积上限内；`npm run verify` 全绿。
 
 ### 发布
 
 - 版本 0.5.0-beta.2，作为 0.5.0 候选；0.5.0 等真机验收通过后发布。
+
+## 0.5.0-beta.2 追加修复（2026-11-27）
+
+第二轮稳定化，同样只修问题、不加功能。
+
+### 修复
+
+- 面板底栏的「设置」按钮从死按钮修好：旧的 `ctx.layout.selectPanel('settings')` 必定抛 `main panel "settings" is not registered`（DSH 的 `main` 槽位里没有 `settings`，设置本身是独立 modal），异常被吞掉后按钮点了没反应。改为与规格 B.4 第 8 条一致：主路径是 `sidebar.settings` 条目的 store 句柄 `handle.create().actions.openSection('ssh-remote')`；不可用时走账号菜单兜底，仍不可用则隐藏入口，不再留下看得见却点不动的按钮。
+- 快速连接面板的「设置」入口不再依赖不存在的 `[data-slot]` 标记定位按钮。
+- 快速连接换成 DSH 的快捷键命令：不再抢占 `Ctrl+Shift+P`（macOS 为 `Cmd+Shift+P`），改由「快速连接」命令出现在 DSH 的快捷键设置里，默认不绑定按键，想要快捷键自己设一个。侧栏 SSH 面板标题行另加了搜索按钮，不设快捷键也能打开；设置页里不重复显示这个按钮。
+
+### 变更
+
+- 新增门禁：客户端 `setInterval`/`setTimeout`/`MutationObserver`/`addEventListener` 没有对应清理时 `npm run verify` 直接失败，不再是只写在文档里的约定。
+- 工作区锚点路径的零泄漏检查从字符串黑名单升级成领域级测试：用合成 store 根跑真实的投影、健康、错误与响应函数，并带一条「故意泄漏必须判失败」的对照用例。
+
+### 工程
+
+- 新增假 SSH 服务端 e2e（`npm run e2e:fake`）：用 `ssh2` 起 loopback 服务端，覆盖连接池、终端回显、文件预览保存、`-L`/`-R` 转发、桥接事件顺序、缺口重连、强杀、传输抖动等场景，CI 上可跑，不需要真机。
+- 真机 e2e 脚本（`e2e:live`/`e2e:bridge`/`e2e:lock`）加根目录守卫：远端只允许在 `/tmp` 下读写，禁止 `systemctl`/`crontab` 等改动系统的命令，并支持 `--dry-run` 先打印计划再执行。
+- CI 扩为 Ubuntu + Windows 的 Node 22/24 矩阵，外加 macOS nightly；发布流程在 `npm publish` 前先跑 `npm run pack:check`。
 
 ## 0.5.0-beta.1 — 2026-11-26
 

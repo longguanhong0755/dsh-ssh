@@ -1,15 +1,13 @@
-// Guards that keep the real-host e2e harnesses inside /tmp.
-//
-// A stabilization host is not disposable: `scripts/e2e-live.mjs`,
-// `e2e-bridge.mjs` and `e2e-lock.mjs` must never write `~/.dsh-remote`,
-// `/etc/systemd` or a crontab entry unless the operator explicitly passes
-// `--allow-remote-write`. These tests exercise the shared guard and the
-// `--dry-run` entry points; no host is contacted and no network is used.
+// Offline tests for the lexical checks and disabled live lock harness.
+// The shared checks are not a sandbox and do not prove remote path ownership.
+// These tests do not contact any host or use the network.
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { dirname, resolve } from 'node:path'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   assertSafeRemotePaths,
@@ -214,6 +212,29 @@ test('every real-host harness has a /tmp-only --dry-run that exits 0', () => {
   }
 })
 
+test('live and bridge real execution fail closed regardless of overrides', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'dsh-e2e-safety-'))
+  try {
+    for (const script of ['scripts/e2e-live.mjs', 'scripts/e2e-bridge.mjs']) {
+      for (const extra of [[], ['--allow-remote-write'], ['--allow-remote-write', '--remote-root', '/root/evil'], ['--llm', '--credentials-file', '/tmp/creds.yaml']]) {
+        const out = join(temp, 'must-not-exist')
+        const run = spawnSync(process.execPath, [script, '--out', out, ...extra], { cwd: repo, encoding: 'utf8', timeout: 30000 })
+        assert.equal(run.status, 1, `${script}: ${run.stdout} ${run.stderr}`)
+        assert.match(run.stderr, /refusing to run.*isolation is missing/u)
+        assert.match(run.stderr, /child processes and symlinks/u)
+        assert.match(run.stderr, /--allow-remote-write cannot bypass/u)
+        assert.equal(existsSync(out), false, 'refusal must precede local artifact creation')
+      }
+      const preview = dryRun(script)
+      assert.equal(preview.status, 0, preview.stderr)
+      assert.match(preview.stdout, /not a remote sandbox/u)
+      assert.match(preview.stdout, /real execution is disabled/u)
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('--dry-run still refuses an unsafe root without --allow-remote-write', () => {
   const run = dryRun('scripts/e2e-live.mjs', ['--hosts', 'home130', '--remote-root', '/root/evil'])
   assert.equal(run.status, 1)
@@ -221,11 +242,30 @@ test('--dry-run still refuses an unsafe root without --allow-remote-write', () =
   assert.match(`${run.stderr}${run.stdout}`, /--allow-remote-write/u)
 })
 
-test('--allow-remote-write is the explicit warned escape hatch', () => {
-  const run = dryRun('scripts/e2e-lock.mjs', ['--hosts', 'home130', '--runtime-root', '/root/evil-runtime', '--allow-remote-write'])
+test('lock preview rejects dangerous roots even with the override', () => {
+  for (const runtime of ['/tmp', '/tmp/', '/tmp/other-user/runtime', '/root/evil-runtime', '/tmp/dsh-ssh-lock-test/../other']) {
+    for (const override of [[], ['--allow-remote-write']]) {
+      const run = dryRun('scripts/e2e-lock.mjs', ['--runtime-root', runtime, ...override])
+      assert.equal(run.status, 1, `${runtime}: ${run.stdout} ${run.stderr}`)
+      assert.match(run.stderr, /refusing to run/u)
+    }
+  }
+})
+
+test('lock live execution always fails closed before connecting', () => {
+  for (const extra of [[], ['--allow-remote-write'], ['--runtime-root', '/tmp'], ['--remote-root', '/tmp/dsh-ssh-lock-existing']]) {
+    const run = spawnSync(process.execPath, ['scripts/e2e-lock.mjs', ...extra], { cwd: repo, encoding: 'utf8', timeout: 30000 })
+    assert.equal(run.status, 1, `${run.stdout} ${run.stderr}`)
+    assert.match(run.stderr, /refusing to run/u)
+    assert.doesNotMatch(run.stdout, /\[PASS\]|\[ssh:/u)
+  }
+})
+
+test('lock preview does not schedule deletion or imply a sandbox', () => {
+  const run = dryRun('scripts/e2e-lock.mjs', ['--remote-root', '/tmp/dsh-ssh-lock-test'])
   assert.equal(run.status, 0, run.stderr)
-  assert.match(run.stdout, /WARNING --allow-remote-write/u)
-  assert.match(run.stdout, /\/root\/evil-runtime/u)
+  assert.doesNotMatch(run.stdout, /rm -rf/u)
+  assert.match(run.stdout, /not a remote sandbox/u)
 })
 
 test('bridge harness never syncs credentials unless --llm names a file', () => {

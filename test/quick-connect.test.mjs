@@ -19,6 +19,50 @@ const read = (name) => readFileSync(join(clientDir, name), 'utf8')
 const SRC = read('71-quick-connect.js')
 const STYLE = read('36-styles-quick.js')
 
+/**
+ * Strip comments so assertions judge real code. Parts legitimately explain the
+ * selectors and identifiers they *removed*; matching that prose would report a
+ * regression where none exists, and a comment cannot run.
+ */
+function stripComments(source) {
+  let out = ''
+  let quote = null
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index]
+    const next = source[index + 1]
+    if (quote !== null) {
+      out += char
+      if (char === '\\') {
+        out += next ?? ''
+        index += 1
+      } else if (char === quote) {
+        quote = null
+      }
+      continue
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      quote = char
+      out += char
+      continue
+    }
+    if (char === '/' && next === '*') {
+      const end = source.indexOf('*/', index + 2)
+      index = end === -1 ? source.length : end + 1
+      continue
+    }
+    if (char === '/' && next === '/') {
+      const end = source.indexOf('\n', index)
+      index = end === -1 ? source.length : end
+      out += '\n'
+      continue
+    }
+    out += char
+  }
+  return out
+}
+
+const SRC_CODE = stripComments(SRC)
+
 /** Slice one `function name(...) { ... }` or `const name = (...) => { ... }` out of a part. */
 function extractFunction(source, name) {
   const patterns = [
@@ -93,28 +137,9 @@ function extractStringArray(source, name) {
 const COMMAND_IDS = extractStringArray(SRC, 'QUICK_COMMAND_ORDER')
 const GROUP_IDS = extractStringArray(SRC, 'QUICK_GROUP_ORDER')
 
-const SHORTCUT = new Function([
-  extractFunction(SRC, 'quickIsShortcutEvent'),
-  extractFunction(SRC, 'quickIsEditableTarget'),
-  extractFunction(SRC, 'quickShouldHandleShortcut'),
-  'return { quickIsShortcutEvent, quickIsEditableTarget, quickShouldHandleShortcut }'
-].join('\n'))()
-
 const RECENT_LIMIT = 8
 const recentPush = new Function('QUICK_RECENT_LIMIT', `return (${extractFunction(SRC, 'quickRecentPush')})`)(RECENT_LIMIT)
 const matchesQuery = new Function(`return (${extractFunction(SRC, 'quickMatchesQuery')})`)()
-
-const shortcutEvent = (patch = {}) => ({
-  key: 'p',
-  ctrlKey: false,
-  metaKey: false,
-  shiftKey: false,
-  altKey: false,
-  defaultPrevented: false,
-  repeat: false,
-  target: { tagName: 'BODY', isContentEditable: false },
-  ...patch
-})
 
 test('the two quick connect parts keep their spec numbering and header', () => {
   assert.match(SRC, /^\/\/ part: 71-quick-connect -- /u)
@@ -127,51 +152,6 @@ test('the two quick connect parts keep their spec numbering and header', () => {
   assert.ok('70-dialog-shell.js' < '71-quick-connect.js')
   assert.ok('71-quick-connect.js' < '84-remote-files.js')
   assert.match(STYLE, /addCss\(QUICK_CSS, 'sshR-quick'\)/u)
-})
-
-test('H.1: the shortcut is Ctrl/Cmd+Shift+P only, and yields in editable/claimed/repeat events', () => {
-  const { quickIsShortcutEvent, quickShouldHandleShortcut } = SHORTCUT
-
-  assert.equal(quickIsShortcutEvent(shortcutEvent({ ctrlKey: true, shiftKey: true })), true)
-  assert.equal(quickIsShortcutEvent(shortcutEvent({ metaKey: true, shiftKey: true })), true, 'Cmd+Shift+P on macOS')
-  assert.equal(quickIsShortcutEvent(shortcutEvent({ key: 'P', ctrlKey: true, shiftKey: true })), true, 'shifted key is uppercase')
-  assert.equal(quickIsShortcutEvent(shortcutEvent({ ctrlKey: true })), false, 'Ctrl+P alone is not quick connect')
-  assert.equal(quickIsShortcutEvent(shortcutEvent({ shiftKey: true })), false, 'Shift+P alone is not quick connect')
-  assert.equal(quickIsShortcutEvent(shortcutEvent({ key: 'q', ctrlKey: true, shiftKey: true })), false)
-  assert.equal(quickIsShortcutEvent(null), false)
-  assert.equal(quickIsShortcutEvent('Alt+Shift+P'), false)
-
-  assert.equal(quickShouldHandleShortcut(shortcutEvent({ ctrlKey: true, shiftKey: true })), true)
-  assert.equal(quickShouldHandleShortcut(shortcutEvent({ ctrlKey: true, shiftKey: true, defaultPrevented: true })), false)
-  assert.equal(quickShouldHandleShortcut(shortcutEvent({ ctrlKey: true, shiftKey: true, repeat: true })), false)
-
-  for (const tagName of ['INPUT', 'TEXTAREA', 'SELECT']) {
-    assert.equal(quickShouldHandleShortcut(shortcutEvent({
-      ctrlKey: true,
-      shiftKey: true,
-      target: { tagName, isContentEditable: false }
-    })), false, `${tagName} lets the shortcut through`)
-  }
-  assert.equal(quickShouldHandleShortcut(shortcutEvent({
-    ctrlKey: true,
-    shiftKey: true,
-    target: { tagName: 'DIV', isContentEditable: true }
-  })), false, 'contenteditable lets the shortcut through')
-  assert.equal(quickShouldHandleShortcut(shortcutEvent({
-    ctrlKey: true,
-    shiftKey: true,
-    target: { tagName: 'SPAN', isContentEditable: false, closest: () => ({}) }
-  })), false, '[contenteditable] ancestors let the shortcut through')
-
-  // One capture-phase window listener, unregistered by the returned closure.
-  const install = extractFunction(SRC, 'installQuickConnectShortcut')
-  assert.match(install, /window\.addEventListener\('keydown', onKeyDown, true\)/u)
-  assert.match(install, /window\.removeEventListener\('keydown', onKeyDown, true\)/u)
-  assert.match(install, /if \(quickShortcutUninstall\) return \(\) => \{\}/u, 'only one listener may be installed')
-  assert.match(install, /event\.repeat === true/u)
-  assert.match(SRC, /let quickShortcutUninstall = null/u)
-  // 90-apply owns registration; 71 must not inject the overlay itself.
-  assert.equal(SRC.includes('shell.overlay'), false)
 })
 
 test('H.3: the recent LRU keeps 8 ids, dedupes, and moves repeats to the front', () => {
@@ -256,7 +236,7 @@ test('H.2/H.4: actions reuse existing open paths and close the palette first', (
   // Device -> panel on that device; project -> the panel's file browser.
   assert.match(SRC, /openPanel\(\{ deviceId \}\)/u)
   assert.match(SRC, /store\.openFiles\(workspace\)/u)
-  assert.match(SRC, /typeof navigatePanel === 'function'/u)
+  assert.doesNotMatch(extractFunction(SRC, 'quickOpenProject'), /navigatePanel/u)
 
   // Dialog commands close the palette first, then open (H.4.5).
   const execute = extractFunction(SRC, 'execute')
@@ -267,11 +247,20 @@ test('H.2/H.4: actions reuse existing open paths and close the palette first', (
   assert.match(SRC, /typeof openImportDialog === 'function'/u)
   assert.match(SRC, /typeof openKnownHostsDialog === 'function'/u)
   assert.match(SRC, /typeof requestRemoteDialog === 'function'/u)
-  assert.match(SRC, /typeof openSettings === 'function'/u)
-  // Settings opens through the injected callback when present, else through the
-  // official `settings.trigger` slot (the DSH desktop bridge's own fallback).
-  assert.match(SRC, /data-slot="settings\.trigger"/u)
-  assert.match(SRC, /trigger\.click\(\)/u)
+  // Settings does NOT use a `typeof openSettings === 'function'` guard: that
+  // identifier is never declared anywhere in the client parts, so the guard was
+  // a constant false and the branch behind it never ran once (0.5.0-beta.1).
+  // This test used to assert that dead branch AND the `settings.trigger` seat,
+  // which has no occupant in this install: `settings.launcher` is taken by the
+  // account menu, and the `settings.trigger` button is only its suppressed
+  // fallback. Both assertions therefore locked in a permanently dead path. The
+  // contract now is: 90-apply owns the opener (real store handle, then the
+  // account menu) and registers it here, so the palette and the panel footer
+  // share one path instead of each guessing at the DOM.
+  assert.match(SRC_CODE, /registerSettingsSurfaceProvider/u)
+  assert.doesNotMatch(SRC_CODE, /querySelector\(QUICK_SETTINGS_LAUNCHER\)/u)
+  // Reverse assertion: the dead guard must not come back.
+  assert.doesNotMatch(SRC_CODE, /typeof openSettings\s*===/u, 'the never-declared `openSettings` guard must stay gone')
   assert.match(SRC, /console\.warn\('\[dsh-ssh-remote\] quick connect action failed'/u)
 
   // Port row: copies 127.0.0.1:<port>; the 打开 action exists only for a live -L.

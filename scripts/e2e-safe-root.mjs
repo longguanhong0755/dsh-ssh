@@ -1,14 +1,7 @@
-// Safety guard shared by the real-host e2e harnesses.
-//
-// The 0.5.0 stabilization hosts are not disposable: an e2e run may write only
-// under `/tmp`. The product still derives its remote layout from the SSH user's
-// `$HOME` (`~/.dsh-remote/runtime`, `~/.dsh-remote/workspaces`) and, on a root
-// host with systemd, installs `/etc/systemd/system/*.service`. The harnesses
-// therefore (a) declare every remote path they intend to touch, (b) refuse to
-// run unless all of them are under `/tmp`, and (c) wrap the SSH pool so a write
-// or a mutating shell command that escapes `/tmp` fails before it reaches the
-// host. `--allow-remote-write` is the explicit escape hatch: it prints one
-// warning per violating path/command and lets the run continue.
+// Lexical checks shared by real-host e2e harnesses. These checks are not a
+// sandbox: symlinks, shell expansion, subprocesses and unrecognized commands
+// can escape the apparent path. They do not establish directory ownership or
+// authorize deletion. --allow-remote-write bypasses even these checks.
 //
 // This module is imported by `scripts/e2e-live.mjs`, `e2e-bridge.mjs` and
 // `e2e-lock.mjs` and is covered by `test/0.5.0-release-safety.test.mjs`.
@@ -131,12 +124,9 @@ export function assertSafeRemotePaths(entries, { allowRemoteWrite = false, log =
 }
 
 /**
- * One mutating shell command may only name paths under `/tmp`.
- *
- * Read-only probes are allowed to mention `$HOME`: the product probes the real
- * login home (`df -Pk "$HOME"`, `printf %s "$HOME"`) but the harness overrides
- * the deploy root, so those reads never write. Service managers and cron are
- * denied outright: a harness must not install a boot unit anywhere.
+ * Heuristically inspect known command and path patterns. This does not prove
+ * that a command is read-only or confined to `/tmp`, and cannot resolve remote
+ * symlinks or inspect subprocesses. Service-manager patterns are flagged.
  */
 export function inspectRemoteCommand(command) {
   const text = String(command || '')
@@ -165,10 +155,9 @@ export function inspectRemoteCommand(command) {
 const DRY_RUN_RESULT = Object.freeze({ stdout: '', stderr: '', code: 0, dryRun: true })
 
 /**
- * Wrap a TargetPool so every remote write is checked before it leaves this
- * machine. The guard is intentionally conservative: an `exec`/`run` command
- * that is mutating and names a path outside `/tmp` is rejected; reads (`cat`,
- * `test`, `df`, `printf "$HOME"`) are not.
+ * Wrap selected TargetPool methods with lexical checks. This is a diagnostic
+ * filter, not isolation: unrecognized commands, other methods, subprocesses,
+ * shell expansion and symlinks can bypass it.
  *
  * In `dryRun` mode the wrappers record the operations and return a stub
  * instead of calling the real pool, so a plan can be printed without opening a
