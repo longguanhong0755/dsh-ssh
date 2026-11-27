@@ -4,16 +4,18 @@
 // resolution), the queue gates, the two streaming directions with their
 // `.part`-then-commit protocol, progress/ETA, the byte watchdog and the frozen
 // snapshot the client polls. This file pins that engine through the seams the
-// plugin injects — a fake SFTP-shaped `remote`, a fake clock, a fake part
-// suffix, real temp directories for the local side — so no test opens a socket
-// or touches a real machine.
+// plugin injects — a fake SFTP-shaped `remote`, a fake clock, real temp
+// directories for the local side — so no test opens a socket or touches a real
+// machine. The resume path itself (deterministic `.part` names, offsets, sweep
+// cleanup) is pinned in `0.6.0-transfer-resume.test.mjs`.
 //
 // The cases, in the order the engine meets them:
 //   * enqueue validation (bad arguments fail at the request, not mid-queue);
 //   * upload success (write `.part` → atomic move → size check → no residue);
-//   * upload rollback (a failed write never replaces the target);
+//   * upload rollback (a failed write never replaces the target and keeps the
+//     `.part` for the next attempt);
 //   * download success and the three conflict strategies;
-//   * cancel (queued and running), including `.part` cleanup and idempotence;
+//   * cancel (queued and running): no target, the `.part` kept until `sweep()`;
 //   * progress/ETA (bytes through the pipe, the rate ring on the fake clock);
 //   * the frozen snapshot field set;
 //   * the per-host / global / maxTasks gates;
@@ -47,9 +49,11 @@ import {
 
 // ── shared fixtures ───────────────────────────────────────────────────────
 
-// A fixed part suffix and a fixed clock make every `.part` path and every
-// rate/ETA number an exact, readable expectation instead of a range.
-const PART = 'abcd1234'
+// A fixed clock makes every rate/ETA number an exact, readable expectation
+// instead of a range. The `.part` suffix is no longer random: it is a digest of
+// the source identity + expected size (+ mtime), so the tests read the planned
+// part path off the record (`manager.tasks.get(id).items[0].partPath`) instead
+// of hard-coding a suffix. The formula itself is pinned in the resume test.
 const BASE_NOW = Date.UTC(2026, 0, 1, 12, 0, 0)
 
 // The snapshot shape is a client contract (W4b polls it); these lists are the
@@ -97,9 +101,14 @@ async function makeTempDir(t) {
 }
 
 function makeManager(t, options = {}) {
-  const manager = new TransferManager({ random: () => PART, log: () => {}, ...options })
+  const manager = new TransferManager({ log: () => {}, ...options })
   t.after(() => manager.dispose())
   return manager
+}
+
+/** The `.part` path the plan chose for one item (already known at enqueue). */
+function plannedPart(manager, id, index = 0) {
+  return manager.tasks.get(id).items[index].partPath
 }
 
 /** Resolve with the final snapshot once the task settles (done/failed/cancelled). */
@@ -373,8 +382,9 @@ test('upload writes a .part first, then commits it and leaves no residue', async
     localPaths: [sourcePath],
     remoteDir: '/srv/out'
   })
-  const partPath = `/srv/out/report.txt${TRANSFER_PART_TAG}${PART}`
+  const partPath = plannedPart(manager, created.id)
   assert.match(partPath, TRANSFER_PART_RE)
+  assert.match(partPath, /^\/srv\/out\/report\.txt\.dsh-part-[0-9a-f]{8}$/u)
 
   const final = await settleOf(manager, created.id)
   assert.equal(final.state, 'done')
@@ -409,7 +419,7 @@ test('upload writes a .part first, then commits it and leaves no residue', async
   assert.deepEqual(remote.callsOf('unlink'), [], 'a committed upload has nothing to clean up')
 })
 
-test('a failed upload write keeps the old target and best-effort removes its .part', async (t) => {
+test('a failed upload write keeps the old target and its .part for the next attempt', async (t) => {
   const dir = await makeTempDir(t)
   const sourcePath = join(dir, 'report.txt')
   await writeFile(sourcePath, 'new payload')
@@ -426,6 +436,7 @@ test('a failed upload write keeps the old target and best-effort removes its .pa
     remoteDir: '/srv/out',
     conflict: 'overwrite'
   })
+  const partPath = plannedPart(manager, created.id)
   const final = await settleOf(manager, created.id)
 
   assert.equal(final.state, 'failed')
@@ -438,14 +449,10 @@ test('a failed upload write keeps the old target and best-effort removes its .pa
 
   // The whole point: the sentinel was never replaced by a partial file.
   assert.equal(remote.files.get('/srv/out/report.txt').toString(), 'SENTINEL')
-  assert.deepEqual(
-    [...remote.files.keys()].filter((path) => path.includes(TRANSFER_PART_TAG)),
-    []
-  )
-  assert.deepEqual(
-    remote.callsOf('unlink').map(([, path]) => path),
-    [`/srv/out/report.txt${TRANSFER_PART_TAG}${PART}`]
-  )
+  // 0.6.0 W4c: the failed attempt must NOT delete the `.part`. It is the only
+  // resumable state the next attempt has, and `sweep()` is what removes it.
+  assert.equal(remote.files.has(partPath), true, 'the failed .part is kept for a retry')
+  assert.deepEqual(remote.callsOf('unlink'), [], 'a failure does not delete the .part')
   assert.deepEqual(remote.callsOf('moveIntoPlace'), [], 'a failed write never commits')
 })
 
@@ -541,7 +548,8 @@ test('upload conflict rename writes the .part beside the suffixed target', async
   assert.equal(final.error.code, '')
   // The `.part` path is derived from the plan's directory, not from slicing
   // `targetPath` with `name.length` (which produced `/srv/out/rep/...`).
-  const partPath = `/srv/out/report (1).txt${TRANSFER_PART_TAG}${PART}`
+  const partPath = plannedPart(manager, created.id)
+  assert.match(partPath, /^\/srv\/out\/report \(1\)\.txt\.dsh-part-[0-9a-f]{8}$/u)
   assert.ok(remote.calls.some(([call, path]) => call === 'openWrite' && path === partPath), 'wrote the planned .part')
   assert.deepEqual(remote.callsOf('moveIntoPlace'), [
     ['moveIntoPlace', partPath, '/srv/out/report (1).txt']
@@ -622,13 +630,16 @@ test('download conflict skip settles done without touching disk or the remote', 
 
 // ── cancel ────────────────────────────────────────────────────────────────
 
-test('cancel stops a running upload: no target, the .part is removed, idempotent after', { timeout: 8000 }, async (t) => {
+test('cancel stops a running upload: no target, the .part is kept until sweep', { timeout: 8000 }, async (t) => {
   const dir = await makeTempDir(t)
   const sourcePath = join(dir, 'slow.bin')
   await writeFile(sourcePath, 'some bytes to stall on')
+  const clock = makeClock()
   const remote = memoryRemote()
   const manager = makeManager(t, {
     remote,
+    now: clock.now,
+    limits: { terminalRetentionMs: 1000 },
     fs: { createReadStream: () => stalledReader(Buffer.from('stalled')) }
   })
 
@@ -637,7 +648,7 @@ test('cancel stops a running upload: no target, the .part is removed, idempotent
     localPaths: [sourcePath],
     remoteDir: '/srv/out'
   })
-  const partPath = `/srv/out/slow.bin${TRANSFER_PART_TAG}${PART}`
+  const partPath = plannedPart(manager, created.id)
   await waitFor(() => remote.files.has(partPath), { label: 'the .part to be opened' })
 
   const cancelled = manager.cancel(created.id)
@@ -645,18 +656,24 @@ test('cancel stops a running upload: no target, the .part is removed, idempotent
   assert.equal(cancelled.error.code, 'transfer-cancelled')
   assert.equal(cancelled.error.retryable, false)
 
-  // The abort unwinds the pipe and the `finally` removes the `.part`; the
-  // target path was never opened, so it must not exist.
-  await waitFor(() => !remote.files.has(partPath), { label: 'the .part cleanup' })
+  const final = await settleOf(manager, created.id)
+  assert.equal(final.state, 'cancelled')
+  // 0.6.0 W4c: a cancel no longer deletes the `.part`. Those bytes are exactly
+  // what a retry of the same source resumes from; `sweep()` owns the cleanup.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(remote.files.has(partPath), true, 'the cancelled .part is kept for a retry')
   assert.equal(remote.files.has('/srv/out/slow.bin'), false, 'the target was never created')
-  assert.deepEqual(
-    [...remote.files.keys()].filter((path) => path.includes(TRANSFER_PART_TAG)),
-    []
-  )
+  assert.deepEqual(remote.callsOf('unlink'), [], 'a cancel does not delete the .part')
 
   // Cancelling a terminal task is a no-op that returns the settled snapshot.
   const again = manager.cancel(created.id)
   assert.equal(again.state, 'cancelled')
+
+  // Once the terminal record expires, the sweep removes its `.part`.
+  clock.advance(1000)
+  assert.equal(manager.snapshot(created.id), null)
+  await waitFor(() => !remote.files.has(partPath), { label: 'the sweep .part cleanup' })
+  assert.deepEqual(remote.callsOf('unlink').map(([, path]) => path), [partPath])
   assert.equal(manager.cancel('transfer-missing'), null)
 })
 
@@ -1041,10 +1058,11 @@ test('a transfer that sends no bytes is failed by the idle watchdog', { timeout:
   assert.equal(final.error.retryable, true)
   assert.ok(final.error.hint.length > 0)
   assert.equal(remote.files.has('/srv/out/idle.bin'), false, 'the target was never created')
-  await waitFor(
-    () => ![...remote.files.keys()].some((path) => path.includes(TRANSFER_PART_TAG)),
-    { label: 'watchdog .part cleanup' }
-  )
+  // 0.6.0 W4c: the watchdog failure keeps the (empty) `.part` for a retry; only
+  // the sweep deletes it.
+  const partPath = plannedPart(manager, created.id)
+  assert.equal(remote.files.has(partPath), true, 'the failed .part survives the watchdog')
+  assert.equal(manager.snapshot(created.id).state, 'failed')
 })
 
 // ── classifyTransferError (pure) ──────────────────────────────────────────
@@ -1140,16 +1158,20 @@ test('createSshRemote.exists turns "no such file" into false and rethrows real e
   )
 })
 
-test('createSshRemote.openWrite passes path/mode and close() tears the channel down', async () => {
+test('createSshRemote.openWrite passes path/mode/flags and close() tears the channel down', async () => {
   const sftp = fakeSftp()
   const remote = createSshRemote({ ssh: fakeSsh(sftp), targets: fakeTargets() })
 
   const sink = await remote.openWrite({ id: 'h1' }, '/srv/out/a.dsh-part-x', { mode: 0o600 })
+  const resumed = await remote.openWrite({ id: 'h1' }, '/srv/out/a.dsh-part-x', { mode: 0o600, flags: 'a' })
   assert.deepEqual(sftp.writeCalls, [
-    { path: '/srv/out/a.dsh-part-x', options: { mode: 0o600 } }
+    // The default flags truncate; a resumed part is opened with `'a'`.
+    { path: '/srv/out/a.dsh-part-x', options: { mode: 0o600, flags: 'w' } },
+    { path: '/srv/out/a.dsh-part-x', options: { mode: 0o600, flags: 'a' } }
   ])
   sink.close()
-  assert.ok(sftp.ended >= 1)
+  resumed.close()
+  assert.ok(sftp.ended >= 2)
 })
 
 test('createSshRemote.moveIntoPlace uses mv -f on posix and caches the platform probe', async () => {
