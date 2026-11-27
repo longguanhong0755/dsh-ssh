@@ -181,17 +181,19 @@ test('transferTaskName：单文件取 currentFile 的 basename，多文件用计
 
 // ── route surface ─────────────────────────────────────────────────────────
 
-test('只调用 /transfer/list|status|cancel|enqueue 这四个路径', () => {
+test('只调用 /transfer/list|status|cancel|enqueue|retry 这五个路径', () => {
   const hits = [...SOURCE.matchAll(/\/ssh-remote\/transfer\/([a-z-]+)/gu)].map((match) => match[1])
   assert.ok(hits.length > 0, 'the panel talks to the transfer routes')
-  const allowed = new Set(['list', 'status', 'cancel', 'enqueue'])
+  const allowed = new Set(['list', 'status', 'cancel', 'enqueue', 'retry'])
   for (const name of hits) assert.ok(allowed.has(name), `unexpected endpoint ${name}`)
-  // W4b-1 reads the list and posts the cancel; status/enqueue belong to W4b-2.
+  // W4b-1 reads the list and posts the cancel; status/enqueue belong to W4b-2 and
+  // retry to W4c-2b (a failed/cancelled task resumes from its `.part`).
   assert.ok(
     SOURCE.includes("api('GET', `/ssh-remote/transfer/list?hostId=${encodeURIComponent(hostId)}`)"),
     'the list call filters by hostId'
   )
   assert.ok(SOURCE.includes("api('POST', '/ssh-remote/transfer/cancel', { id })"), 'cancel posts the task id only')
+  assert.ok(SOURCE.includes("api('POST', '/ssh-remote/transfer/retry', { id })"), 'retry posts the task id only')
 })
 
 // ── polling + visibility ──────────────────────────────────────────────────
