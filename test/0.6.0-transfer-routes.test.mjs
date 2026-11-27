@@ -2,7 +2,8 @@
 //
 // `lib/transfer.js` is covered by 0.6.0-transfer-core.test.mjs; this file pins
 // what a client actually sees:
-//   * the exact route table (four endpoints, no half-built `retry`), and that
+//   * the exact route table (the five endpoints — `retry` is W4c-2's resume
+//     route, W4a deliberately shipped it absent), and that
 //     `lib/routes.js` mounts the group right after the file routes;
 //   * the request/response shapes of enqueue/status/list/cancel, including the
 //     "paths only, never bytes" upload contract;
@@ -201,16 +202,17 @@ async function makeTempDir(t) {
 
 // ── route table ───────────────────────────────────────────────────────────
 
-test('the transfer table is exactly the four W4a endpoints, with their verbs', () => {
+test('the transfer table is exactly the five endpoints, with their verbs (retry added by W4c-2)', () => {
   const { routes, byPath } = build({})
-  assert.equal(routes.length, 4)
+  assert.equal(routes.length, 5)
   assert.deepEqual(
     routes.map((route) => [route.path.slice(PREFIX.length + 1), route.methods.join(',')]),
     [
       ['enqueue', 'POST'],
       ['status', 'GET'],
       ['list', 'GET'],
-      ['cancel', 'POST']
+      ['cancel', 'POST'],
+      ['retry', 'POST']
     ]
   )
   for (const route of routes) {
@@ -218,9 +220,10 @@ test('the transfer table is exactly the four W4a endpoints, with their verbs', (
     assert.equal(typeof route.handler, 'function')
     assert.ok(route.path.startsWith(`${PREFIX}/`))
   }
-  // W4c turns `retry` into "resume"; W4a must not ship a route the client could
-  // bind to before it means anything.
-  assert.equal(byPath.has(`${PREFIX}/retry`), false)
+  // W4c-2 adds `retry` on top of the deterministic `.part` names, so it is a
+  // resume and not a second enqueue; the row must be there and it must be POST.
+  assert.equal(byPath.has(`${PREFIX}/retry`), true)
+  assert.deepEqual(byPath.get(`${PREFIX}/retry`).methods, ['POST'])
 })
 
 test('createTransferRoutes requires a TransferManager', () => {
@@ -237,12 +240,12 @@ test('registerTransferRoutes adapts to the register.route convention', () => {
     store: fakeStore(),
     log: () => {}
   })
-  assert.equal(routes.length, 4)
+  assert.equal(routes.length, 5)
   assert.deepEqual(registered.map((row) => row.path), routes.map((row) => row.path))
   assert.deepEqual(registered.map((row) => row.methods), routes.map((row) => row.methods))
   for (const row of registered) assert.equal(typeof row.handler, 'function')
   // The bare-array form is returned even without a route() hook.
-  assert.equal(registerTransferRoutes({ transfer, store: fakeStore() }).length, 4)
+  assert.equal(registerTransferRoutes({ transfer, store: fakeStore() }).length, 5)
 })
 
 test('createRoutes mounts the transfer group right after the file routes', () => {
@@ -267,14 +270,16 @@ test('createRoutes mounts the transfer group right after the file routes', () =>
   })
   const paths = routes.map((route) => route.path)
   assert.equal(paths.length, new Set(paths).size, 'no path may be mounted twice')
-  for (const suffix of ['enqueue', 'status', 'list', 'cancel']) {
+  for (const suffix of ['enqueue', 'status', 'list', 'cancel', 'retry']) {
     assert.ok(paths.includes(`${PREFIX}/${suffix}`), `${suffix} must be mounted`)
   }
   assert.ok(paths.includes(LIST_FILES), 'the sibling file picker route must be mounted')
   const fileIndex = paths.indexOf('/ssh-remote/local/list')
   const transferIndex = paths.indexOf(`${PREFIX}/enqueue`)
   assert.ok(fileIndex >= 0 && transferIndex > fileIndex, 'transfer routes come after the file routes')
-  assert.equal(paths.includes(`${PREFIX}/retry`), false)
+  // W4c-2 (retry) rides in the same group, still behind the file routes.
+  assert.ok(paths.includes(`${PREFIX}/retry`), 'retry must be mounted')
+  assert.ok(paths.indexOf(`${PREFIX}/retry`) > fileIndex, 'retry comes after the file routes too')
 })
 
 // ── enqueue: upload ──────────────────────────────────────────────────────
