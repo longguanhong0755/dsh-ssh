@@ -2,7 +2,7 @@
 
 本文件记录 0.5.0 明确不做、但以后可能要做的功能与治理项。0.5.0 的范围以 `docs/0.5.0-spec.md` 为准；这里的东西**不占 0.5.0 工期**，谁想做先在任务板上开任务并写清验收，再动手。
 
-优先级：P1 = 下一个版本优先考虑；P2 = 有价值但可等；P3 = 想法/依赖上游。状态：待评估 / 已排期 / 已否决。
+优先级：P1 = 下一个版本优先考虑；P2 = 有价值但可等；P3 = 想法/依赖上游。状态：待评估 / 已排期 / 已完成 / 已否决；条目原文与实现不符、复核后不成立的，记「已完成·条目不成立」并保留原文备查。
 
 ## 一、功能延后
 
@@ -47,10 +47,16 @@
 
 | 编号 | 项目 | 现状 | 要做什么 | 风险 | 优先级 |
 | --- | --- | --- | --- | --- | --- |
-| B-35 | `docs/terminology.md` 消失 | spec M 章与若干任务把 `docs/terminology.md` 列为交付物，仓库里没有该文件，也没有任何测试或脚本引用它 | 二选一：补一份术语表（设备/工作区/线路/端口规则，中英对照），或从 spec 里删掉该交付物 | 补文档要确认当前用词已统一，否则会写出一份与代码不符的表 | P3 |
-| B-36 | acceptance 脚本把「已跳过」写成「通过」 | `analysis/0.5.0-acceptance/run-acceptance.mjs` 里拿不到产物的检查项（需要真实 DSH 窗口/真机 e2e 的结果）返回 `pass` 而不是 `skip` | 结果增加 `status: 'skip'` 与 `reason`，`README` 写清哪些项必须人工/真机补；总览分开统计 pass/skip/fail | acceptance 报告是发布证据，写成 pass 会误导验收 | P1（证据可信度） |
-| B-37 | 部分产品文件没有 `// part:` 头 | spec/AGENTS 要求客户端每个 part 首行是 `// part: <name> -- <concern>`；实测 `lib/client/04-spritesheet.js`、`08-panel-icons.js`、`26-codex-detect.js`、`28-cred.js` 没有 | 补合规头注释，或把这条规则降级为「文件位于 `lib/client/` 且被 `scripts/build-client.mjs` 拼接」。同时让 `npm run verify` 有一条断言，避免规则只写在文档里 | 改头注释会改 `lib/client.js` 文本与体积（很小但会动到 bundle 哈希） | P3 |
-| B-38 | `docs/0.5.0-spec.md` 用词过时 | spec §B.1 仍写 io 列只用「已存凭据」，但 `lib/client/26-codex-detect.js` 会调用 `ssh -o BatchMode=yes` 探测可用性（会写 known_hosts、可能触发 agent 签名） | spec §B.1 数据来源表补一行说明探测行为，并在隐私章节写明"排障时会发起一次无交互 ssh 探测" | 无功能风险，只是文档与实现不一致 | P3（文档） |
+| B-35 | `docs/terminology.md` 消失 | 【已完成】该文件已在仓库里（2600 B，0.5.0 的 b718274 起）；0.6.0 W6 逐条核对设备/工作区/已知主机/主机密钥指纹/远程服务，以及 `50-panel-store.js` 末尾的措辞覆盖与 `hideProjectDeviceNames`，与实现一致，未改文件 | 无需再做（原「仓库里没有该文件」已不成立） | 无 | P3 |
+| B-36 | acceptance 脚本把「已跳过」写成「通过」 | 【已完成】`analysis/0.5.0-acceptance/run-acceptance.mjs` 缺产物改判 `skip` + 可读 `reason`；pass 的硬条件是「夹具退出 0 **且** 逐场景打印 `ok <场景名>`」；汇总分 pass/skip/fail，退出码 0/1 只由失败决定，`--strict` 下仍有 skip 返回 2；`--harness` 换非默认夹具仅供自测（报告标注「非默认夹具,仅供自测」，其 pass 不能当发布证据）；`acceptanceComplete` 恒为 false | 已交付（acceptance-skip）；发布签署流程改用 `--strict` | 默认退出 0 可能被只看退出码的脚本误读，发布签署必须用 `--strict` | P1（证据可信度） |
+| B-37 | 部分产品文件没有 `// part:` 头 | 【已完成】条目点名的 `lib/client/04-spritesheet.js`、`08-panel-icons.js`、`26-codex-detect.js`、`28-cred.js` 在本仓库从未存在（`git log --all`/`git ls-files` 零命中）；现行 53 个 part 首行全部合规，`scripts/build-client.mjs` 构建期本就有 `HEADER` 校验 | 已补：`scripts/check.mjs` 把同一条首行规则前置到 `npm run verify` 的第一项，失败时打印文件名与实际首行（构建期校验仍保留，这次只是让失败更早更清楚） | 无（补头不适用；断言只读，`lib/client.js` 字节不变） | P3 |
+| B-38 | `docs/0.5.0-spec.md` 用词过时 | 【已完成·条目不成立】spec §B.1 是「目标」，全文没有「已存凭据」数据来源表，也没有隐私章节；产品代码（`lib/**`）没有 `ssh -o BatchMode=yes` 探测，全仓库仅 `scripts/e2e-isolation.mjs` 的测试 argv 用到该参数 | 无需再做（spec 一字未改：不给产品补不存在的副作用） | 无 | P3（文档） |
+
+## 二·补、0.6.0 遗留
+
+| 编号 | 项目 | 现状 | 要做什么 | 风险 | 优先级 |
+| --- | --- | --- | --- | --- | --- |
+| B-39 | 断点续传只在假后端上验证 | W4c-1 的续传路径没在真实 sshd/SFTP 上跑过：上传用 `flags:'a'` 追加 `.part`、下载用 `createReadStream({ start })` 从偏移续读，`.part` 残留与 size 校验都只靠 fake sftp 覆盖 | M7 真机冒烟：中断后重试同一文件，确认远端 `.part` 是追加而不是截断、下载偏移从正确字节开始、续传完成后的 size/sha 与源一致；补一条真机 e2e 或留可复核的手动证据 | 假后端不暴露真实 SFTP server 的 flags/offset 语义差异（如 `a` vs `a+`、偏移边界、权限）；真机验证前不得对外宣称「断点续传可用」 | P1（证据可信度） |
 
 ## 三、已否决（记录原因，不再重复评估）
 
