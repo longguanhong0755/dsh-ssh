@@ -6,7 +6,8 @@
 //     `lib/routes.js` mounts the group right after the file routes;
 //   * the request/response shapes of enqueue/status/list/cancel, including the
 //     "paths only, never bytes" upload contract;
-//   * the 400/404/405 mapping, with the existing codes (no code is added here);
+//   * the 400/404/405 mapping, with the transfer codes (W4a-3 gives a gone id
+//     its own `transfer-not-found` code);
 //   * the redaction boundary the plan §九 draws: `local/list-files` *answers*
 //     with this machine's absolute paths (that is what the upload panel picks
 //     from), while every failure body, hint and log line goes through
@@ -557,7 +558,7 @@ test('status answers one snapshot and forwards the task id', async () => {
   assert.deepEqual(transfer.calls.snapshot, ['transfer-m1-aa11'])
 })
 
-test('status answers 404 with an existing transfer code for an unknown/expired id', async () => {
+test('status answers 404 with the transfer-not-found code for an unknown/expired id', async () => {
   const logs = []
   const { call } = build({
     log: (level, message) => logs.push({ level, message }),
@@ -567,9 +568,9 @@ test('status answers 404 with an existing transfer code for an unknown/expired i
   assert.equal(res.statusCode, 404)
   const body = payload(res)
   assert.equal(body.ok, false)
-  // Terminal tasks are swept after 10 minutes, so "gone" is the transfer
-  // family's terminal state, not a new code (W4a adds none).
-  assert.equal(body.code, 'transfer-cancelled')
+  // Terminal tasks are swept after 10 minutes, so "gone" means the id is not
+  // found (unknown or expired) — its own code, not the cancelled one.
+  assert.equal(body.code, 'transfer-not-found')
   assert.match(body.error, /不存在或已过期/u)
   assert.ok(body.hint.length > 0)
   assert.ok(body.hintEn.length > 0)
@@ -680,7 +681,7 @@ test('cancel answers 404 for an id the queue no longer holds', async () => {
   const { call, transfer } = build({ overrides: { cancel: () => null } })
   const res = await call(`${PREFIX}/cancel`, postRequest(`${PREFIX}/cancel`, { id: 'transfer-gone-0000' }))
   assert.equal(res.statusCode, 404)
-  assert.equal(payload(res).code, 'transfer-cancelled')
+  assert.equal(payload(res).code, 'transfer-not-found')
   assert.deepEqual(transfer.calls.cancel, ['transfer-gone-0000'])
 })
 

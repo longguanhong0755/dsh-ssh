@@ -42,7 +42,10 @@ const NO_STAGE_CODES = [
   // `terminal-limit` gives) and `transfer-cancelled` is the user's own action,
   // not a broken step in the chain, so neither names a stage.
   'transfer-busy',
-  'transfer-cancelled'
+  'transfer-cancelled',
+  // 0.6.0 (W4a-3): an unknown or expired transfer id is an answer about the
+  // request record, not a step of the chain, so it names no stage either.
+  'transfer-not-found'
 ]
 
 // -- the catalog table -------------------------------------------------------

@@ -52,6 +52,7 @@ always comes with the next action.
 | `transfer-cancelled` | 这次传输已取消，目标文件没有被半成品覆盖。需要时重新入队即可。 | 否 |
 | `transfer-connection-lost` | 传输过程中连接断了。重新连接后再传一次；已经传完的文件不需要重传。 | 是 |
 | `transfer-local-disk-full` | 本机目录写不下这个文件（磁盘已满）。换一个本机目录或清理空间，再重新入队。 | 是 |
+| `transfer-not-found` | 终态任务只保留 10 分钟。需要的话重新入队；还在传的任务刷新列表即可。 | 否 |
 | `transfer-permission-denied` | 远端路径对这个用户不可读写。确认目标目录可写（下载时源文件可读）后重新入队。 | 否 |
 | `transfer-remote-disk-full` | 远端目标目录所在的磁盘满了。清理远端空间或换一个目标目录，再重新入队。 | 是 |
 | `transfer-source-missing` | 本机源文件不存在、是目录或读不了。重新选择要上传的文件。 | 否 |
@@ -104,6 +105,7 @@ always comes with the next action.
 | `transfer-cancelled` | This transfer was cancelled and the target was never replaced by a partial file. Enqueue it again if you still need it. | No |
 | `transfer-connection-lost` | The connection dropped mid-transfer. Reconnect and run it again; files that already finished need no re-send. | Yes |
 | `transfer-local-disk-full` | The local disk cannot hold this file (no space left). Choose another local folder or free space, then enqueue again. | Yes |
+| `transfer-not-found` | A finished transfer is only kept for 10 minutes. Enqueue it again if you still need it; refresh the list for a task that is still running. | No |
 | `transfer-permission-denied` | The remote path is not readable or writable for this user. Make the target directory writable (or the source file readable), then enqueue again. | No |
 | `transfer-remote-disk-full` | The remote disk holding the target directory is full. Free space or choose another target directory, then enqueue again. | Yes |
 | `transfer-source-missing` | The local source is missing, is a directory, or cannot be read. Pick the file to upload again. | No |
