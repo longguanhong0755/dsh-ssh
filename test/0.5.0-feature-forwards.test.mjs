@@ -163,9 +163,22 @@ async function waitFor(predicate, timeoutMs = 2000, intervalMs = 20) {
   }
 }
 
-async function freeRangePort() {
+// Bind a range port in one step (listen, not probe-then-listen). The other
+// forwarding test files run in parallel and use the same 39400-39800 range, so a
+// probe-then-bind occupier could lose the port in the gap; binding directly
+// cannot.
+async function occupyRangePort() {
   for (let port = LOCAL_PORT_RANGE[0]; port <= LOCAL_PORT_RANGE[1]; port += 1) {
-    if (await canBindPort(port)) return port
+    const server = net.createServer()
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(port, LOOPBACK, resolve)
+      })
+      return { server, port }
+    } catch {
+      await closeServer(server)
+    }
   }
   throw new Error('no free port in the forwarding range')
 }
@@ -547,12 +560,7 @@ test('-L tunnels, stop releases the local port, and a dropped SSH connection err
 
 test('an auto local port skips a busy port inside 39400-39800 and reports the bound one', async (t) => {
   const echo = await echoServer()
-  const busyPort = await freeRangePort()
-  const blocker = net.createServer((socket) => socket.destroy())
-  await new Promise((resolve, reject) => {
-    blocker.once('error', reject)
-    blocker.listen(busyPort, LOOPBACK, resolve)
-  })
+  const { server: blocker, port: busyPort } = await occupyRangePort()
   const harness = makeHarness({ forwards: [rule('fw-shift', { localPort: 0, remotePort: echo.port })] })
   const { manager, host } = harness
   t.after(async () => {

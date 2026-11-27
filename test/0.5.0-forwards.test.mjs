@@ -18,9 +18,40 @@ import {
   parseNetstatListen
 } from '../lib/forwards.js'
 
-async function freeRangePort() {
+// The automatic-forwarding range 39400-39800 is shared with the other
+// forwarding test files, which `node --test` runs in parallel with this one. A
+// *requested* port must therefore come from the OS ephemeral pool (always well
+// outside that range), otherwise a parallel file can grab the probed port
+// between `canBindPort()` and `manager.start()` and the tunnel legitimately
+// shifts away (spec F.2) — that is product contract, not a bug, but it would
+// make the "binds the requested port" assertion flap. Auto-port behaviour
+// inside 39400-39800 is covered by the auto phase below and the shift test.
+function freeLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer()
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address()
+      probe.close(() => resolve(port))
+    })
+  })
+}
+
+// Bind a port inside 39400-39800 in one step (listen, not probe-then-listen), so
+// the occupier in the "shift" test cannot lose the port to a parallel file
+// between the free check and the listen.
+async function occupyRangePort() {
   for (let port = LOCAL_PORT_RANGE[0]; port <= LOCAL_PORT_RANGE[1]; port += 1) {
-    if (await canBindPort(port)) return port
+    const server = net.createServer()
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(port, '127.0.0.1', resolve)
+      })
+      return { server, port }
+    } catch {
+      await closeServer(server)
+    }
   }
   throw new Error('no free port in the forwarding range')
 }
@@ -61,6 +92,19 @@ function roundtrip(port, payload = 'ping') {
 
 function tick(ms = 20) {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// Bounded poll for a state that settles a moment after it is observed (a dropped
+// transport flips the row to `error` before its listener close callback fires).
+// The assertion is unchanged — the port must become bindable — this only lets
+// the kernel finish handing it back under parallel full-suite load.
+async function waitFor(predicate, timeoutMs = 2000, intervalMs = 20) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (await predicate()) return true
+    if (Date.now() >= deadline) return false
+    await tick(intervalMs)
+  }
 }
 
 function makePool({ targetPort = 0, forwardIn = null } = {}) {
@@ -106,7 +150,7 @@ test('P.2-8 (-L): binds the requested loopback port, tunnels, and releases it on
     await manager.dispose()
     await closeServer(echo.server)
   })
-  const port = await freeRangePort()
+  const port = await freeLoopbackPort()
   const host = { id: 'host-l', name: 'home130' }
   const row = rule('fw-1', { localPort: port, remotePort: echo.port })
 
@@ -135,9 +179,7 @@ test('P.2-8 (-L): a busy requested port shifts inside 39400-39800 instead of fai
   const echo = await echoServer()
   const forwarded = makePool({ targetPort: echo.port })
   const manager = new ForwarderPool({ pool: forwarded.resolve })
-  const busyPort = await freeRangePort()
-  const occupier = net.createServer()
-  await new Promise((resolve) => occupier.listen(busyPort, '127.0.0.1', resolve))
+  const { server: occupier, port: busyPort } = await occupyRangePort()
   t.after(async () => {
     await manager.dispose()
     await closeServer(occupier)
@@ -248,7 +290,7 @@ test('P.2-8: a dropped SSH connection marks running rules as error and frees the
   assert.equal(row.state, 'error')
   assert.equal(row.errorCode, 'terminal-offline')
   assert.equal(row.error, DISCONNECTED_MESSAGE)
-  assert.equal(await canBindPort(bound), true, 'a dropped transport must release the listener')
+  assert.equal(await waitFor(() => canBindPort(bound)), true, 'a dropped transport must release the listener')
 
   // Reconnect path: only autoStart rules restart, as the caller does after a
   // successful reconnect (spec F.5).
