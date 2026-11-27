@@ -86,11 +86,13 @@ export const WHITELIST = [
   },
   {
     file: 'lib/bridge/sessions.js',
-    line: 180,
+    line: 204,
     reason:
       'one-shot 50ms defer of a queued turn, same shape as compaction.js:393 -- the callback ' +
       'awaits the stale-SDK refresh, re-checks state.running/closed and re-queues when the ' +
-      'session is gone. Cannot repeat.'
+      'session is gone. Cannot repeat.' +
+      ' (Line moved 180 -> 204 in 0.6.0-W5b without touching this call: the anchor self-heal ' +
+      'added 24 lines to handleAgentCreated above it. Same call site, same reasoning.)'
   },
   {
     file: 'lib/bridge/state.js',
