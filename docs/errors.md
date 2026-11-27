@@ -48,6 +48,15 @@ always comes with the next action.
 | `terminal-closed` | 终端已经关闭（连接断开或会话结束）。需要继续操作就重新打开一个终端；远端正在运行的任务不受影响。 | 否 |
 | `terminal-limit` | 同时打开的终端数量已达上限。先关掉不用的终端，等它断开后再开新的。 | 是 |
 | `terminal-offline` | 终端没能打开远端通道。确认设备在线后点「重新连接」；仍失败就看设备详情里的连接错误。 | 是 |
+| `transfer-busy` | 传输队列已满，或这台设备正在传别的任务。等前面的任务完成再入队，或一次少选几个文件。 | 是 |
+| `transfer-cancelled` | 这次传输已取消，目标文件没有被半成品覆盖。需要时重新入队即可。 | 否 |
+| `transfer-connection-lost` | 传输过程中连接断了。重新连接后再传一次；已经传完的文件不需要重传。 | 是 |
+| `transfer-local-disk-full` | 本机目录写不下这个文件（磁盘已满）。换一个本机目录或清理空间，再重新入队。 | 是 |
+| `transfer-permission-denied` | 远端路径对这个用户不可读写。确认目标目录可写（下载时源文件可读）后重新入队。 | 否 |
+| `transfer-remote-disk-full` | 远端目标目录所在的磁盘满了。清理远端空间或换一个目标目录，再重新入队。 | 是 |
+| `transfer-source-missing` | 本机源文件不存在、是目录或读不了。重新选择要上传的文件。 | 否 |
+| `transfer-target-changed` | 源文件或目标文件在这次传输期间变了，不能接着上次的进度继续。放弃续传，从头再传一次。 | 否 |
+| `transfer-verify-failed` | 传输后大小校验不一致，目标文件可能已经被替换。先核对文件内容，确认后再重试，不要盲目重传。 | 否 |
 
 ## English
 
@@ -91,3 +100,12 @@ always comes with the next action.
 | `terminal-closed` | This terminal is already closed (connection dropped or session ended). Open a new terminal to continue; remote tasks are unaffected. | No |
 | `terminal-limit` | The open-terminal limit is reached. Close a terminal you no longer use, then open a new one. | Yes |
 | `terminal-offline` | The terminal could not open a channel to the host. Confirm the device is online and reconnect; if it still fails, read the connection error in the device details. | Yes |
+| `transfer-busy` | The transfer queue is full, or this device is already transferring. Wait for the running task, or pick fewer files at once. | Yes |
+| `transfer-cancelled` | This transfer was cancelled and the target was never replaced by a partial file. Enqueue it again if you still need it. | No |
+| `transfer-connection-lost` | The connection dropped mid-transfer. Reconnect and run it again; files that already finished need no re-send. | Yes |
+| `transfer-local-disk-full` | The local disk cannot hold this file (no space left). Choose another local folder or free space, then enqueue again. | Yes |
+| `transfer-permission-denied` | The remote path is not readable or writable for this user. Make the target directory writable (or the source file readable), then enqueue again. | No |
+| `transfer-remote-disk-full` | The remote disk holding the target directory is full. Free space or choose another target directory, then enqueue again. | Yes |
+| `transfer-source-missing` | The local source is missing, is a directory, or cannot be read. Pick the file to upload again. | No |
+| `transfer-target-changed` | The source or target changed since the last attempt, so that progress cannot be resumed. Start a fresh transfer instead. | No |
+| `transfer-verify-failed` | The size check after the transfer did not match, so the target may already have been replaced. Inspect the file before retrying rather than re-sending blindly. | No |

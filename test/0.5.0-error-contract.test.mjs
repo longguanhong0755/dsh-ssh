@@ -37,7 +37,12 @@ const NO_STAGE_CODES = [
   'proxy-hop-loop',
   'proxy-jump-missing',
   'route-none',
-  'terminal-limit'
+  'terminal-limit',
+  // 0.6.0 (W4a): `transfer-busy` is a local queue/session cap (the same answer
+  // `terminal-limit` gives) and `transfer-cancelled` is the user's own action,
+  // not a broken step in the chain, so neither names a stage.
+  'transfer-busy',
+  'transfer-cancelled'
 ]
 
 // -- the catalog table -------------------------------------------------------
