@@ -20,6 +20,10 @@ always comes with the next action.
 | `forward-remote-denied` | 远端 sshd 不允许端口转发（AllowTcpForwarding 关闭），或该端口在这个用户下不可绑定。在服务器上放开转发，或换一个端口。 | 否 |
 | `known-host-not-found` | 这条主机密钥记录已经不存在（可能刚被删除或已过期），刷新列表即可。 | 否 |
 | `preflight-failed` | 按上面的检查项处理后再试：换 Linux 目标、清理磁盘、确认主目录可写，或改用「本机下载后上传」。 | 是 |
+| `proxy-hop-denied` | 跳板上的 sshd 不允许转发（AllowTcpForwarding 关闭，或该地址被拒）。在跳板上放开转发，或把这条线路改成直连。 | 否 |
+| `proxy-hop-failed` | 跳板设备没连上，或它没能转发到目标。先测跳板设备的连接；跳板能连、目标仍打不开，就在跳板上确认目标地址和端口可达。 | 是 |
+| `proxy-hop-loop` | 跳板链路形成环或超过 3 跳。把其中一条线路改成直连，或换一个不在同一条链路里的跳板。 | 否 |
+| `proxy-jump-missing` | 这条线路的跳板设备已经不在了（被删除或不是 SSH 设备）。重新选一个跳板，或把这条线路改成直连。 | 否 |
 | `remote-authentication-failed` | 检查用户名、密码或私钥；确认服务器允许这种登录方式（PasswordAuthentication / PubkeyAuthentication）。 | 否 |
 | `remote-authentication-key-missing` | 这台设备的凭据没有读到（系统凭据库可能已锁定），重新输入一次密码或私钥口令。 | 否 |
 | `remote-authentication-unsupported` | 服务器只接受交互式二次验证，改用私钥登录，或在服务器上关闭该验证方式。 | 否 |
@@ -59,6 +63,10 @@ always comes with the next action.
 | `forward-remote-denied` | The remote sshd refused the forward (AllowTcpForwarding is off, or the port is not bindable for this user). Enable forwarding on the server, or pick another port. | No |
 | `known-host-not-found` | This host-key record no longer exists (it may have just been deleted or expired). Refresh the list. | No |
 | `preflight-failed` | Fix the failing checks first: a Linux target, free disk, a writable home, or download-locally mode. | Yes |
+| `proxy-hop-denied` | The jump host refused the forward (AllowTcpForwarding is off, or the destination is not allowed). Enable forwarding on the jump, or make this route direct. | No |
+| `proxy-hop-failed` | The jump device could not be reached, or it could not forward to the target. Test the jump device first; if it connects, check on the jump that the target address and port are reachable. | Yes |
+| `proxy-hop-loop` | The jump chain loops or is longer than 3 hops. Make one of these routes direct, or pick a jump device that is not on the same chain. | No |
+| `proxy-jump-missing` | The jump device this route names is gone (deleted, or not an SSH device). Pick another jump device, or make this route direct. | No |
 | `remote-authentication-failed` | Check the user, password or key, and that the server allows this login method. | No |
 | `remote-authentication-key-missing` | The stored credential could not be read; enter the password or passphrase again. | No |
 | `remote-authentication-unsupported` | The server only offers interactive verification; use a private key or disable it on the server. | No |

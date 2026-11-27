@@ -29,7 +29,16 @@ import { renderErrorTable } from '../scripts/errors-doc.mjs'
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 
 /** Catalog codes that deliberately carry no stage (see ERROR_STAGE_BY_CODE). */
-const NO_STAGE_CODES = ['config-parse-failed', 'config-write-failed', 'route-none', 'terminal-limit']
+const NO_STAGE_CODES = [
+  'config-parse-failed',
+  'config-write-failed',
+  // 0.6.0 (W3a): a loop or a missing jump device is fixed in the route editor,
+  // not on the network, so neither names a connection stage.
+  'proxy-hop-loop',
+  'proxy-jump-missing',
+  'route-none',
+  'terminal-limit'
+]
 
 // -- the catalog table -------------------------------------------------------
 
@@ -95,6 +104,12 @@ test('T: representative codes map to the stage (and only the evidenced action)',
     ['remote-host-unreachable', 'ssh/network', 'retry'],
     ['remote-host-not-found', 'ssh/network', 'retry'],
     ['route-all-failed', 'ssh/network', ''],
+    // 0.6.0 (W3a) ProxyJump: the two hop failures are network evidence, the two
+    // configuration ones are not, and only the three fixable ones name a step.
+    ['proxy-hop-failed', 'ssh/network', 'edit-jump'],
+    ['proxy-hop-denied', 'ssh/network', 'edit-jump'],
+    ['proxy-hop-loop', '', ''],
+    ['proxy-jump-missing', '', 'edit-jump'],
     ['terminal-offline', 'ssh/network', ''],
     ['terminal-closed', 'ssh/network', ''],
     ['source-server-update-in-progress', 'remote/deploy', ''],
@@ -130,6 +145,10 @@ test('T: representative codes map to the stage (and only the evidenced action)',
 test('T: action tokens are the ones lib/ssh.js already attaches as evidence', () => {
   assert.deepEqual(Object.keys(ERROR_ACTION_BY_CODE).sort(), [
     'known-host-not-found',
+    // 0.6.0 (W3a): the next step for a jump failure lives on the jump device.
+    'proxy-hop-denied',
+    'proxy-hop-failed',
+    'proxy-jump-missing',
     'remote-authentication-failed',
     'remote-authentication-key-missing',
     'remote-authentication-unsupported',
@@ -162,7 +181,11 @@ test('T: credential and host-key failures never offer a retry, catalog and trans
     ['remote-authentication-key-missing', 'edit-credentials'],
     ['ssh-agent-unavailable', 'edit-credentials'],
     ['remote-host-key-changed', 'review-host-key'],
-    ['known-host-not-found', 'review-host-key']
+    ['known-host-not-found', 'review-host-key'],
+    // 0.6.0 (W3a): a jump that refuses forwarding, or that no longer exists, is
+    // a configuration answer — retrying the same chain cannot help.
+    ['proxy-hop-denied', 'edit-jump'],
+    ['proxy-jump-missing', 'edit-jump']
   ]
   for (const [code, action] of noRetry) {
     assert.equal(ERROR_CATALOG[code].retryable, false, `${code} must not offer a retry`)
