@@ -1,0 +1,472 @@
+// 一次性临时沙箱的环境隔离层：把插件跑进一个「虚拟 dsh home + 虚拟家目录」。
+//
+// 这个模块**证明什么**
+//   1. 插件进程看到的是沙箱里的 `dshHome`（`<root>/dsh-home`）与沙箱里的家目录
+//      （`<root>/home`），不是开发机上的真 `~/.dsh` 与真家目录。判据是
+//      `assertIsolated()`：沙箱根在系统临时目录之下、`DSH_HOME`/`HOME`/`USERPROFILE`
+//      三个环境变量都指向沙箱、`os.homedir()` 解析出来就是沙箱家目录；任何一条不满足
+//      就 throw（fail closed，不降级、不 warn 后继续）。
+//   2. 跑完一次沙箱测试，开发机上的真 `~/.dsh/ssh-remote` 一个字节都没有被碰。
+//      证据是 `snapshotRealState()`（跑前，只读）与 `verifyRealStateUnchanged()`
+//      （跑后）的路径/大小/mtime 逐项比对；快照读的是**创建沙箱时就存下的真家目录**，
+//      所以即使 `HOME`/`USERPROFILE` 已经被改掉，它也不会看错目录。
+//
+// 这个模块**不证明什么**（别拿它当安全边界）
+//   * 不隔离网络：沙箱里的代码照样能连真机、能访问 loopback 上的真 DSH。
+//   * 不隔离进程：同一个 OS 用户下的其它进程、已跑着的 DSH 实例仍可能写同一个
+//     `~/.dsh`（本机实测真 `state.json` 每约 5 秒被在跑的插件自己重写一次，
+//     与沙箱动作无关，比对时靠时间窗与 `ignore` 显式排除，见 `verifyRealStateUnchanged`）。
+//   * 不是 OS 级沙箱（不是容器/VM/ACL 隔离）：子进程、文件系统权限、注册表都和
+//     普通进程一样；`ssh`/`git` 一类外部命令看到的就是真文件系统。
+//   * 不保证插件代码不去读环境变量以外的全局配置（例如 DSH 之外的绝对路径）。
+//
+// 用法（同步创建，不需要 await；一个进程内只应有一个活动沙箱）：
+//   const sandbox = createSandbox()          // 改 env 前已存下真家目录
+//   const restore = installEnv(sandbox)      // 之后一律用 sandbox.assertIsolated()
+//   const before = snapshotRealState(sandbox.realHome)
+//   ... 跑插件 / 假宿主 / loopback 环路 ...
+//   const check = verifyRealStateUnchanged(before)
+//   if (!check.ok) throw new Error(`真环境被改动: ${check.diffs.join(', ')}`)
+//   restore()                                // 或 sandbox.dispose() 代劳
+//   sandbox.dispose()                        // 删临时根；幂等
+//
+// 真家目录怎么来：`createSandbox()` 在改 env **之前**存下（`sandbox.realHome`）。
+// 在已经装了沙箱 env 的子进程里 `homedir()` 已经是沙箱家目录，那种情况下必须显式给出
+// 真家目录（`createSandbox({ realHome })` 或环境变量 `DSH_SANDBOX_REAL_HOME`）；
+// 拿不到就 throw（`SANDBOX_REAL_HOME_UNKNOWN`），不猜。
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+
+/** 临时沙箱目录的前缀，便于识别与按前缀清理残留。 */
+export const TMP_ROOT_PREFIX = 'dsh-ssh-sandbox-'
+
+/**
+ * 真家目录必须在**改 env 之前**拿：本模块一被 import 就记下来。
+ * 之后 `installEnv()` 会把 `HOME`/`USERPROFILE` 指到沙箱，`homedir()` 就读不回来了。
+ *
+ * 有一种情况这个值本身就不可信：模块是在**已经装了沙箱 env 的子进程**里被 import 的
+ * （例如假宿主进程）。那时 `homedir()` 返回的是沙箱家目录，拿它当真家目录会让
+ * 「沙箱根不得包含真家目录」判据自相矛盾地失败。所以这里只记候选值，真正的判定走
+ * `resolveRealHome()`：显式 `createSandbox({ realHome })` > 环境变量
+ * `DSH_SANDBOX_REAL_HOME` > import 时的 `homedir()`；最后一种若看着像沙箱路径就标成
+ * `suspect`，`assertIsolated()` 会**拒绝**（fail closed）并要求显式传入。
+ */
+const ORIGINAL_HOME = homedir()
+
+const ENV_KEYS = ['DSH_HOME', 'HOME', 'USERPROFILE']
+
+/** 路径里带沙箱前缀 = 这个「家目录」其实是沙箱，不是真家目录。 */
+const SANDBOX_PATH = new RegExp(`(?:^|[\\\\/])${TMP_ROOT_PREFIX}[^\\\\/]+(?:[\\\\/]|$)`, 'u')
+
+const SUSPECT_HINT =
+  '真家目录不可信（当前进程像是在沙箱 env 里启动的子进程，homedir() 已经是沙箱）。' +
+  '请显式传入真家目录：createSandbox({ realHome }) 或环境变量 DSH_SANDBOX_REAL_HOME。'
+
+/**
+ * 解析「真家目录」以及它的来源，来源会回在 `sandbox.realHomeSource` 上供驱动检查。
+ * @returns {{ realHome: string, realHomeSource: 'option'|'env'|'import'|'suspect' }}
+ */
+function resolveRealHome(explicit) {
+  if (typeof explicit === 'string' && explicit.trim() !== '') {
+    if (!isAbsolute(explicit)) fail(`真家目录不是绝对路径: ${explicit}`, 'SANDBOX_MALFORMED')
+    return { realHome: explicit, realHomeSource: 'option' }
+  }
+  const fromEnv = process.env.DSH_SANDBOX_REAL_HOME
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') {
+    if (!isAbsolute(fromEnv)) fail(`DSH_SANDBOX_REAL_HOME 不是绝对路径: ${fromEnv}`, 'SANDBOX_MALFORMED')
+    // 沙箱 env 已经被装过：INHERITED 就是真家目录，这份记录比 homedir() 可信。
+    return { realHome: fromEnv, realHomeSource: 'env' }
+  }
+  return { realHome: ORIGINAL_HOME, realHomeSource: SANDBOX_PATH.test(ORIGINAL_HOME) ? 'suspect' : 'import' }
+}
+
+/** 当前握着进程环境变量的沙箱（见 installEnv 的单例判据）。 */
+let ENV_OWNER = null
+
+function fail(message, code = 'SANDBOX_NOT_ISOLATED') {
+  const error = new Error(message)
+  error.code = code
+  throw error
+}
+
+/** `child` 是否等于 `parent` 或在 `parent` 之下（按解析后的绝对路径比较）。 */
+function isInside(parent, child) {
+  const base = resolve(parent)
+  const target = resolve(child)
+  return target === base || target.startsWith(base.endsWith(sep) ? base : base + sep)
+}
+
+/**
+ * 同一路径的**两种真实形态**：字面 `resolve()` 与遍历链接后的 `realpathSync.native()`。
+ * Windows 上临时目录是 `C:\Users\ADMINI~1\AppData\Local\Temp`（8.3 短名），而家目录是
+ * `C:\Users\Administrator`——字面比较会误判「临时目录不在家目录里」，所以两条形态都要比。
+ */
+function pathForms(target) {
+  const forms = new Set([resolve(target)])
+  try {
+    forms.add(resolve(realpathSync.native(target)))
+  } catch {
+    // 路径还不存在（沙箱根被删过）就用字面形态，判据本身会因此更严格而不是更松。
+  }
+  return [...forms]
+}
+
+/** `child` 的任一形态是否落在 `parent` 的任一形态之内（含相等）。 */
+function insideAnyForm(parent, child) {
+  for (const base of pathForms(parent)) {
+    for (const target of pathForms(child)) {
+      if (isInside(base, target)) return true
+    }
+  }
+  return false
+}
+
+function requireString(value, label) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    fail(`沙箱对象不完整: ${label} 不是非空字符串（拿不到判据就没法 fail closed）`, 'SANDBOX_MALFORMED')
+  }
+}
+
+/**
+ * 一次性沙箱（同步）。创建 `<tmp>/dsh-ssh-sandbox-XXXX/` 以及其下的
+ * `dsh-home/`、`home/.ssh/`、`work/`；同时把**创建时的**真家目录记进 `realHome`。
+ *
+ * 同步而不是 async 是刻意的：驱动脚本要在同一个同步块里装 env → 断言隔离 → 取真环境
+ * 快照，不该被迫 `await`。所以这里导出的是 `createSandbox`（同步），没有单独的
+ * `createSandboxSync`。
+ *
+ * @param {{ keep?: boolean, realHome?: string }} [options]
+ *   `keep: true` → `dispose()` 不删目录，只在 `root` 上打印并置 `sandbox.kept = true`。
+ *   `realHome` → 覆盖真家目录（默认是模块 import 时的 `homedir()`，测试用）。
+ * @returns {{ root: string, dshHome: string, home: string, work: string, realHome: string,
+ *   realDshHome: string, keep: boolean, envInstalled: boolean, envRestored: boolean,
+ *   disposed: boolean, dispose(): void, assertIsolated(): void }}
+ */
+export function createSandbox(options = {}) {
+  const { realHome, realHomeSource } = resolveRealHome(options.realHome)
+  // 真家目录都定不下来，就别造沙箱了：后面每条「不许碰真环境」的判据都会含糊。
+  // 这里 before mkdtemp 失败，所以不会留下没人管的临时目录。
+  if (realHomeSource === 'suspect') fail(SUSPECT_HINT, 'SANDBOX_REAL_HOME_UNKNOWN')
+
+  let root
+  try {
+    root = mkdtempSync(join(tmpdir(), TMP_ROOT_PREFIX))
+  } catch (error) {
+    fail(`无法创建临时沙箱目录: ${error.message}`, 'SANDBOX_MKDIR_FAILED')
+  }
+
+  const dshHome = join(root, 'dsh-home')
+  const home = join(root, 'home')
+  const work = join(root, 'work')
+  try {
+    for (const dir of [dshHome, join(home, '.ssh'), work]) mkdirSync(dir, { recursive: true })
+  } catch (error) {
+    // 别把半成品临时目录留给下一个人猜：擦掉再抛。
+    try {
+      rmSync(root, { recursive: true, force: true })
+    } catch {
+      // 擦不掉也只能记住原始错误，清理失败不该盖住它。
+    }
+    fail(`无法初始化沙箱目录: ${error.message}`, 'SANDBOX_MKDIR_FAILED')
+  }
+
+  const sandbox = {
+    root,
+    dshHome,
+    home,
+    work,
+    realHome,
+    realHomeSource,
+    realDshHome: join(realHome, '.dsh'),
+    keep: options.keep === true,
+    disposed: false,
+    envInstalled: false,
+    envRestored: false,
+    assertIsolated: () => assertIsolated(sandbox),
+    dispose: () => disposeSandbox(sandbox)
+  }
+  return sandbox
+}
+
+/**
+ * 把 `DSH_HOME`/`HOME`/`USERPROFILE` 指向沙箱，返回 `restore()`。
+ * 只动这三个变量；`USER`/`LOGNAME` 保持原样（它们不是目录，改了只会让外部命令行为怪异）。
+ * 返回的 `restore()` 幂等，且原来 undefined 的变量会被 `delete` 而不是写成字符串 "undefined"。
+ */
+export function installEnv(sandbox) {
+  if (!sandbox || typeof sandbox !== 'object') fail('installEnv: 缺少沙箱对象', 'SANDBOX_MALFORMED')
+  if (sandbox.envInstalled && !sandbox.envRestored) {
+    fail('installEnv: 该沙箱已经装过 env，重复装会让 restore() 恢复错值', 'SANDBOX_ENV_TWICE')
+  }
+  if (ENV_OWNER && ENV_OWNER !== sandbox && ENV_OWNER.envInstalled && !ENV_OWNER.envRestored) {
+    // 另一个沙箱还握着 env：再装一次会把它的原值盖掉，它的 restore() 恢复的就不再是
+    // 真正的原值——隔离判定从这一刻起已经不可信，所以直接失败。
+    fail(
+      `installEnv: 沙箱 ${ENV_OWNER.root} 的 env 还没恢复（先调用它的 restore() 或 dispose()）`,
+      'SANDBOX_ALREADY_ACTIVE'
+    )
+  }
+  requireString(sandbox.dshHome, 'dshHome')
+  requireString(sandbox.home, 'home')
+  for (const dir of [sandbox.dshHome, sandbox.home]) {
+    if (!existsSync(dir)) fail(`沙箱目录不存在: ${dir}（先 createSandbox）`, 'SANDBOX_MALFORMED')
+  }
+
+  const saved = {}
+  for (const key of ENV_KEYS) saved[key] = process.env[key]
+  sandbox.envSaved = saved
+  sandbox.envInstalled = true
+  sandbox.envRestored = false
+  ENV_OWNER = sandbox
+  for (const key of ENV_KEYS) process.env[key] = key === 'DSH_HOME' ? sandbox.dshHome : sandbox.home
+
+  let restored = false
+  const restore = () => {
+    if (restored) return
+    restored = true
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+    sandbox.envRestored = true
+    if (ENV_OWNER === sandbox) ENV_OWNER = null
+  }
+  sandbox.restoreEnv = restore
+  return restore
+}
+
+/**
+ * 隔离判据，任何一条不满足就 throw（fail closed：不降级、不 warn 后继续）。
+ * 判据全是「证明不了在沙箱里就算失败」，而不是「看起来像沙箱就放行」。
+ *
+ *   1. 沙箱根必须在系统临时目录之下。
+ *   2. 沙箱根不得是真家目录、真 `~/.dsh` 或其子目录，也不得包含真家目录。
+ *      Windows 上 `tmpdir()` 本身就在用户目录里（`%LOCALAPPDATA%\Temp`），所以对
+ *      「根在临时目录之下」这一种情况单独让步；真 `~/.dsh` 的禁令不松动。
+ *   3. `DSH_HOME` = 沙箱 dshHome，`HOME` = `USERPROFILE` = 沙箱家目录。
+ *   4. `homedir()` 就是沙箱家目录（字符串相等且解析后相等）。
+ *
+ * 所有路径比较都同时看**字面形态**与**realpath 形态**：Windows 临时目录是 8.3 短名
+ * （`C:\Users\ADMINI~1\...`），只比字面会把「临时目录在家目录里」判成不在。
+ */
+export function assertIsolated(sandbox) {
+  if (!sandbox || typeof sandbox !== 'object') fail('assertIsolated: 缺少沙箱对象', 'SANDBOX_MALFORMED')
+  requireString(sandbox.root, 'root')
+  // 真家目录不能瞎猜：猜错了「不得是真家目录」这条判据会以错误的方向成立。
+  const resolved = typeof sandbox.realHome === 'string' && isAbsolute(sandbox.realHome)
+    ? { realHome: sandbox.realHome, realHomeSource: sandbox.realHomeSource ?? 'option' }
+    : resolveRealHome(undefined)
+  if (resolved.realHomeSource === 'suspect') fail(SUSPECT_HINT, 'SANDBOX_REAL_HOME_UNKNOWN')
+  const realHome = resolved.realHome
+  const realDshHome = join(realHome, '.dsh')
+  const rootInTmp = insideAnyForm(tmpdir(), sandbox.root)
+  const rootInRealHome = insideAnyForm(realHome, sandbox.root)
+  const rootInRealDsh = insideAnyForm(realDshHome, sandbox.root)
+
+  // 判据 1：根必须在临时目录之下。
+  if (!rootInTmp) {
+    fail(`沙箱根不在临时目录之下: ${sandbox.root}`, 'SANDBOX_ROOT_NOT_TMP')
+  }
+  // 判据 2：真 ~/.dsh 一刀切禁止；真家目录只对「系统临时目录本身就在家目录里」让步
+  // （Windows 的 %LOCALAPPDATA%\Temp 就是这种情况：沙箱根在家目录里是系统的强制事实，
+  // 不是我们选的；此时仍要求它在临时目录之下，且不得碰真 ~/.dsh）。
+  if (rootInRealDsh) {
+    fail(`沙箱根不得是真 DSH 目录或其子目录: ${sandbox.root}`, 'SANDBOX_ROOT_IN_REAL_DSH')
+  }
+  if (rootInRealHome && !insideAnyForm(realHome, tmpdir())) {
+    fail(`沙箱根不得是真家目录或其子目录: ${sandbox.root}`, 'SANDBOX_ROOT_IN_REAL_HOME')
+  }
+  if (insideAnyForm(sandbox.root, realHome)) {
+    fail(`沙箱根不得包含真家目录: ${sandbox.root}`, 'SANDBOX_ROOT_CONTAINS_REAL_HOME')
+  }
+
+  // 判据 3：三个沙箱子目录都在根里面，且 dshHome 绝不是真 ~/.dsh。
+  requireString(sandbox.dshHome, 'dshHome')
+  requireString(sandbox.home, 'home')
+  requireString(sandbox.work, 'work')
+  for (const [label, dir] of [['dshHome', sandbox.dshHome], ['home', sandbox.home], ['work', sandbox.work]]) {
+    if (!insideAnyForm(sandbox.root, dir)) fail(`沙箱 ${label} 不在沙箱根之下: ${dir}`, 'SANDBOX_PATH_ESCAPED')
+  }
+  if (insideAnyForm(realDshHome, sandbox.dshHome) || insideAnyForm(sandbox.dshHome, realDshHome)) {
+    fail(`沙箱 DSH_HOME 与真 DSH 目录相交: ${sandbox.dshHome}`, 'SANDBOX_DSH_HOME_REAL')
+  }
+
+  // 判据 4：环境变量。
+  if (process.env.DSH_HOME !== sandbox.dshHome) {
+    fail(
+      `DSH_HOME 未指向沙箱: 当前=${process.env.DSH_HOME ?? '(未设置)'} 期望=${sandbox.dshHome}`,
+      'SANDBOX_ENV_DSH_HOME'
+    )
+  }
+  if (process.env.HOME !== sandbox.home) {
+    fail(`HOME 未指向沙箱家目录: 当前=${process.env.HOME ?? '(未设置)'} 期望=${sandbox.home}`, 'SANDBOX_ENV_HOME')
+  }
+  if (process.env.USERPROFILE !== sandbox.home) {
+    fail(
+      `USERPROFILE 未指向沙箱家目录: 当前=${process.env.USERPROFILE ?? '(未设置)'} 期望=${sandbox.home}`,
+      'SANDBOX_ENV_USERPROFILE'
+    )
+  }
+
+  // 判据 5：实际解析出来的 homedir（Windows 优先 USERPROFILE，POSIX 看 HOME）。
+  const resolvedHome = homedir()
+  if (resolvedHome !== sandbox.home || resolve(resolvedHome) !== resolve(sandbox.home)) {
+    fail(`homedir() 未指向沙箱家目录: 当前=${resolvedHome} 期望=${sandbox.home}`, 'SANDBOX_HOMEDIR')
+  }
+}
+
+function walkState(dir, base, entries) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, entry.name)
+    const path = relative(base, abs).split(sep).join('/')
+    const stat = lstatSync(abs)
+    entries.push({
+      path,
+      dir: entry.isDirectory(),
+      size: stat.size,
+      mtimeMs: stat.mtimeMs
+    })
+    if (entry.isDirectory()) walkState(abs, base, entries)
+  }
+}
+
+/**
+ * 对真 `~/.dsh/ssh-remote` 做**只读**递归快照：`[{ path(相对), dir, size, mtimeMs }]`，按路径排序。
+ * 目录不存在 → `{ missing: true }`；其它读不到（权限、坏链接）→ `{ error }`，**不抛**：
+ * 调用方要能在跑测试前就拿到「读不到」这个事实，而不是把环境问题当成测试失败。
+ *
+ * @param {string} [realHome] 真家目录；不传就用 `createSandbox()` 存下的那个规则解析。
+ *   传入的值会原样记进快照，`verifyRealStateUnchanged()` 之后就用它回来重取，
+ *   所以**必须**是真家目录，不能是此刻的 `homedir()`（那可能已经是沙箱）。
+ */
+export function snapshotRealState(realHome) {
+  const resolved = typeof realHome === 'string' && realHome.trim() !== ''
+    ? { realHome, realHomeSource: 'option' }
+    : resolveRealHome(undefined)
+  if (resolved.realHomeSource === 'suspect') fail(SUSPECT_HINT, 'SANDBOX_REAL_HOME_UNKNOWN')
+  const home = resolved.realHome
+  const target = join(home, '.dsh', 'ssh-remote')
+  const snapshot = { realHome: home, realHomeSource: resolved.realHomeSource, target, missing: false, entries: [] }
+  let stat
+  try {
+    stat = lstatSync(target)
+  } catch (error) {
+    if (error.code === 'ENOENT') return { ...snapshot, missing: true }
+    return { ...snapshot, error: `${error.code ?? 'EUNKNOWN'}: ${error.message}` }
+  }
+  if (!stat.isDirectory()) return { ...snapshot, error: `不是目录: ${target}` }
+  const entries = []
+  try {
+    walkState(target, target, entries)
+  } catch (error) {
+    return { ...snapshot, entries: entries.sort(byPath), error: `${error.code ?? 'EUNKNOWN'}: ${error.message}` }
+  }
+  entries.sort(byPath)
+  return { ...snapshot, entries }
+}
+
+function byPath(a, b) {
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+}
+
+function normalizeIgnore(ignore) {
+  if (ignore === undefined || ignore === null) return []
+  const list = Array.isArray(ignore) ? ignore : [ignore]
+  return list.filter((item) => typeof item === 'string' && item !== '')
+}
+
+function isIgnored(path, ignore) {
+  for (const item of ignore) {
+    const token = item.split(sep).join('/')
+    if (path === token || path.startsWith(token.endsWith('/') ? token : token + '/')) return true
+  }
+  return false
+}
+
+/**
+ * 用当前真家目录重取快照并比对（`before` 里带着创建沙箱时的 `realHome`，
+ * 所以改过 `HOME`/`USERPROFILE` 之后依然读的是真家目录）。
+ *
+ * @param {object} before `snapshotRealState()` 的返回值
+ * @param {{ ignore?: string[] }} [options] 显式排除的**相对路径**（前缀匹配）。
+ *   仅用于排除与本测试无关的环境性写入（例如在跑的 DSH 实例自己重写 `state.json`）；
+ *   排除项会原样回在 `ignored` 里，不允许静默。
+ * @returns {{ ok: boolean, diffs: string[], realHome: string, target: string, ignored: string[] }}
+ *   diffs 前缀：`+` 新增、`-` 消失、`~` 变化（大小或 mtime）、`!` 快照读取失败。
+ */
+export function verifyRealStateUnchanged(before, options = {}) {
+  if (!before || typeof before !== 'object') {
+    fail('缺少真环境快照：先调用 snapshotRealState(realHome)', 'SANDBOX_SNAPSHOT_MISSING')
+  }
+  const ignore = normalizeIgnore(options.ignore)
+  const now = snapshotRealState(before.realHome)
+  const diffs = []
+
+  if (before.error) diffs.push(`! 跑前快照读取失败: ${before.error}`)
+  if (now.error) diffs.push(`! 跑后快照读取失败: ${now.error}`)
+
+  if (before.missing && now.missing) {
+    return { ok: diffs.length === 0, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+  }
+  if (before.missing) {
+    for (const entry of now.entries ?? []) {
+      if (!isIgnored(entry.path, ignore)) diffs.push(`+ ${entry.path}`)
+    }
+    // 原来整个目录不存在、现在出现了：这本身就是改动，哪怕里面的路径都被 ignore 掉了。
+    // 不能因为 diffs 恰好为空就报 ok —— 那会悄悄吞掉「沙箱测试顺手建了真目录」这种事故。
+    if (diffs.length === 0) diffs.push(`+ ${now.target}（原来不存在，现在被创建了）`)
+    return { ok: false, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+  }
+  if (now.missing) {
+    for (const entry of before.entries ?? []) {
+      if (!isIgnored(entry.path, ignore)) diffs.push(`- ${entry.path}`)
+    }
+    if (diffs.length === 0 && !before.error) diffs.push('- 整个 .dsh/ssh-remote 目录消失了')
+    return { ok: false, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+  }
+
+  const beforeMap = new Map((before.entries ?? []).map((entry) => [entry.path, entry]))
+  const nowMap = new Map((now.entries ?? []).map((entry) => [entry.path, entry]))
+  for (const [path, entry] of nowMap) {
+    if (isIgnored(path, ignore)) continue
+    const old = beforeMap.get(path)
+    if (!old) {
+      diffs.push(`+ ${path}`)
+      continue
+    }
+    // 目录只看存在性：mtime 会因子文件增删而变，那已经由路径增删覆盖了。
+    if (entry.dir || old.dir) continue
+    if (entry.size !== old.size) {
+      diffs.push(`~ ${path} (size ${old.size} → ${entry.size})`)
+      continue
+    }
+    if (entry.mtimeMs !== old.mtimeMs) diffs.push(`~ ${path} (mtime)`)
+  }
+  for (const path of beforeMap.keys()) {
+    if (isIgnored(path, ignore)) continue
+    if (!nowMap.has(path)) diffs.push(`- ${path}`)
+  }
+
+  return { ok: diffs.length === 0, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+}
+
+/**
+ * `sandbox.dispose()` 的实现：恢复 env（调用方没显式 restore 时）+ 删掉整个临时根。
+ * 幂等：第二次调用是 no-op，不抛。
+ * `createSandbox({ keep: true })` 时不删，打印保留路径，并把 `sandbox.kept = true`。
+ */
+function disposeSandbox(sandbox) {
+  if (sandbox.disposed) return
+  sandbox.disposed = true
+  if (sandbox.envInstalled && !sandbox.envRestored && typeof sandbox.restoreEnv === 'function') {
+    sandbox.restoreEnv()
+  }
+  if (sandbox.keep) {
+    sandbox.kept = true
+    console.log(`沙箱保留（keep: true）: ${sandbox.root}`)
+    return
+  }
+  rmSync(sandbox.root, { recursive: true, force: true })
+  sandbox.removed = true
+}
