@@ -2,7 +2,22 @@
 
 ## 0.6.0（未发布）
 
-### W12 稳定性修正与本轮验证（2026-11-29）
+### W13b 本地临时 bundle 清理与验证（2026-11-29；当前快照）
+
+- 本地代码/测试提交 `ff77f7b`（`iter/0.6.0`，未 push/publish）。仅修本地临时 bundle 清理：fallback catch 将 `localBundle` 置空前先捕获 bundle 目录，在 `finally` 对成功与失败路径尽力移除；远端 npm fallback 保持原样。没有远端 staging/rollback 或 runtime lock 竞态修复。
+- 定向先红后绿：`node --test test/runtime-install-cleanup.test.mjs` 修正前 **1 failure**（缺失 `ENOENT` 清理断言），修正后 **1/1 pass**；lock + cleanup 组合定向测试 **11/11 pass**。fake pool 只证明建模的控制流程，不是真实远端文件系统/主机验收。
+- root 集成：`npm run verify` **exit 0 / 1513 pass / 0 fail / all gates passed**；client **1,116,788 B**（cap **1,258,291 B**，headroom **141,503 B**），包审计 **117 files**；构建 **53 parts / 21,320 lines / 1,091 KiB**，styles **610 used / 655 styled / 0 unruled**。
+- 本次假宿主沙箱：soak **10 phases / 30 cycles / leaks=0 / release clean**，heap growth **7,555,748 B / ratio 0.2938362181006347**，teardown **realState ok ignored=[]**；stress **10 phases / 200 cycles / leaks=0 / release clean**，load **315 requests / concurrency 32 / rounds 5**、statuses **{200:65,400:50,404:65,405:135}**、`races=[] / closedHang=[] / fatal=0 / transportErrors=0`，heap growth **7,723,640 B / ratio 0.22985299912030407**，teardown **realState ok ignored=[]**。`leaks=0` 仅限假宿主被测指标与阈值，非全局零泄漏。
+- W13a 未解决的远端风险照旧：删除 canonical `dshRoot` 后没有 staging/rollback；stale takeover 双客户端竞态、释放时 TOCTOU/owner-token、detached npm 前台超时后可能继续运行，stale age 仅为启发式。没有真实文件系统/主机、OS 级沙箱、SSH、GUI 或远端安装验收；未触碰真实主机、DSH 用户 profile、凭据或网络，未 push/publish。
+
+### W13a 远端强制重装顺序与验证（2026-11-29；历史快照）
+
+- 强制重装现在先取得既有 runtime lock，再做 Node / portable-Node preflight；只有 preflight 通过后才删除 `dshRoot`。fake-pool install-lock 定向测试 10/10；新增两例先在旧顺序上失败（既有 8 例通过、2 例在既有版本完整性断言失败），按新顺序修正后通过。fake-pool 结果不是 OS 隔离或真实远端主机证明。
+- root 集成证据：本地代码/测试提交 `d0a4bda`（`iter/0.6.0`，未 push/publish）；`npm test` 1512 pass / 0 fail；最终 `npm run verify` 全部 gates passed，client 1,116,788 B（cap 1,258,291 B，headroom 141,503 B），包审计 117 files。构建 53 parts / 21,320 lines / 1,091 KiB；styles 610 used / 655 styled / 0 unruled。
+- W13 假宿主沙箱 soak 30 cycles、leaks=0，heap growth 7,743,092 B / ratio 0.30108298375252185，teardown realState ok ignored=[]；stress 200 cycles、leaks=0，315 requests / concurrency 32 / rounds 5，statuses {200:65,400:50,404:65,405:135}，races=[] / closedHang=[] / fatal=0 / transportErrors=0，heap growth 3,348,288 B / ratio 0.10077414856178646，teardown realState ok ignored=[]。这些只代表本次沙箱的被测指标，不证明普遍零泄漏。
+- 未测试真实远端 FS/主机，未接触主机、DSH profile、凭据或网络，未发布/推送。仍未解决 stale takeover 双客户端竞态、释放时 TOCTOU/owner-token、可能超时后继续的 detached npm（stale age 仅启发式）及删除后无 staging/rollback（后续安装失败可能留下缺失或部分 runtime）。不宣称 GUI、OS 隔离或真实安装验收。
+
+### W12 稳定性修正与本轮验证（2026-11-29；历史快照）
 
 - SSH 连接池按连接 generation/entry 所有权隔离异步回调；迟到的旧 error/close/fail 不会误删新连接、清除新连接 secret 或 pending host-key。主机密钥清理 follow-up 同时覆盖当前握手失败。验证使用 fake SSH client/VM，不是真实主机。
 - 卸载时跟踪并清理由插件拥有的 timeout；Cordis async disposer 先标记 disposed、清除待触发的计时器并阻止新回调，再等待合并的本地 route-health persistence，最后关闭其它资源。已启动的 detached syncNative/syncPlugins 没有 Abort/drain，因此这不表示取消或等待所有在途任务；其它 void disposer 也未声称 drain。生命周期抽取 VM 测试 5/5。
@@ -12,7 +27,7 @@
 
 ### 新增
 
-- **历史数字注记（截至 W10/W11，2026-11-28）**：下面两条 sandbox 快速/中等/压力档的耗时、内存与用例细节是旧时点记录，不是 W12 实测；当前 W12 全量门禁与 soak/stress 数字见上方 W12 验证条目和 `docs/0.6.0-acceptance.md` 文首快照。
+- **历史数字注记（截至 W10/W11，2026-11-28；W12、W13a 也是旧快照）**：下面两条 sandbox 快速/中等/压力档的耗时、内存与用例细节是旧时点记录，不是 W13b 实测；当前 W13b 全量门禁与 soak/stress 数字见上方 W13b 验证条目和 `docs/0.6.0-acceptance.md` 文首快照。
 - 虚拟环境测试：`npm run sandbox` 用一条命令证明「插件能在完全虚拟的 dsh home 里，被假 DSH 宿主用真 `apply()` 启动、路由真的走 loopback 应答、并发下不炸、一次故障注入之后宿主不塌、写能落盘并还原、反复启停不泄漏、跑完开发机真 `~/.dsh` 一个字节没变」。**十个 phase** 依次是 `env` → `boot` → `sweep` → `parity` → `write` → `load` → `chaos` → `soak` → `dwell` → `teardown`。本机实测快速档 exit 0、墙钟 **8,405 ms**（报告 `durationMs 8,203`）：登记 **72** 条路由，其中 **63** 条可 GET 的走 `127.0.0.1` 真 `http` 应答且**无 5xx**（`200:13,400:10,404:13,405:27`，9 条 POST-only 跳过），同一批路由再用桌面载体 `connection.fetch` 打一遍状态码一致（`mismatched=0`）；`write` 把「写→回读→还原」当成不可拆的判定单元，4 条可逆写往返（设备 create→read→delete、设置 update→read→restore、转发 add→read→remove、线路 add→read→remove）加幂等 404 与缺字段 400 两条边界路径，9 条 POST-only 里 8 条因缺真实 PTY/SFTP/可回读投影显式跳过并逐条列因，结束三项残留断言（63 条 GET 状态分布、活动句柄、`%TEMP%` 沙箱根）→ `created=3 updated=1 deleted=3 roundTrips=ok residue=none checks=15`；并发 load 8 并发 × 3 轮共 **189** 次命中，状态码与 sweep 基线逐条一致（`races=[]`、无 fatal、无 transport 错误），最后一轮两个载体同时打压同一批路由也一致；`chaos` 用**固定种子** `0x5EED`（24301）确定性注入四类**进程内**故障（handler 抛错必 `500` + JSON `code`、socket 断连、半截响应 2 s 内必 settle、并发混合一半正常一半失败且零串味），默认 `rounds=12 injected={throw:6,abort:5,half:4}`，每类注入后同路径恢复 `sweep` 基线、`escapes=[] timeouts=[] processAlive=true`；`soak` 10 轮 Apply/Close 后活动句柄回到基线 ±1、`close()` 后路由镜像归零、effect 全部 disposed，并且从 W8-E 起每 N 轮采一次 `heapUsed`/RSS 做「前 1/4 vs 后 1/4 中位数」趋势判定（`soak.memory={base,tail,growthBytes,growthRatio,rssBase,rssTail,samples}`，本次 `base:37375072,tail:47877600,growthBytes:10502528,growthRatio:0.28100355231422697,samples:10`）。
 - 测试档位固化成三档，按耗时与时机选：**快速** `npm run sandbox` 约 8 秒（改服务端 `lib/**` 或 `scripts/**` 后，实测墙钟 8,405 ms / `durationMs 8,203`）、**中等** `npm run sandbox:soak` 约 13.5 秒（`--soak=30`，提交前，实测 13,507 / 13,308 ms）、**压力** `npm run sandbox:stress` 约 57 秒（`--soak=200 --load-concurrency=32 --load-rounds=5`，合并前/发布前/怀疑泄漏或竞态时，实测 57,126 / 56,911 ms，其中 `soak` phase 自身 51,189 ms）。三档是**同一套十个 phase、同一套断言**，chaos 都用默认 `rounds=12 concurrency=6`，差别只有 soak 轮数与 load 压力。压力档实测 `soak cycles=200 leaks=0 release=clean`、`soak.memory={base:36825800,tail:37963048,growthBytes:1137248,growthRatio:0.03088182741447572,rssBase:133738496,rssTail:123822080,samples:20}`、`load requests=315 concurrency=32 rounds=5 statuses={200:65,400:50,404:65,405:135} races=[] closedHang=[] fatal=0 transportErrors=0`（315 = 63 × 5）、`chaos injected={throw:6,abort:5,half:4}`。内存判泄漏是**双阈值同时满足**（`growthBytes > 24 MiB` 且 `growthRatio > 0.5`）才红，阈值刻意放宽、**会漏报慢漏**（BACKLOG B-44，W10-3 压力档 +9.5 MiB / 0.342 判 pass、W10-4 这次 +1.1 MiB / 0.031 判 pass 都是例子）。三档都 fail-closed：环境证明不了就 exit 2，不会带着没验证的隔离继续跑。
 - 隔离三判据：沙箱根必须在系统临时目录下、`DSH_HOME`/`HOME`/`USERPROFILE`/`os.homedir()` 必须都指向沙箱（字面值与 `realpath` 两种形态都比）、沙箱不得是真 `~/.dsh` 或其子目录/父目录。真 `~/.dsh` 零改动是硬判据：跑前只读快照路径集合与每个文件的 `size`/`mtime`，跑完逐项比对，`ok:true` 才算过。唯一例外是活的 DSH 实例每约 5 秒重写的 `state.json`——它被排除后要**重新严格比对**其余全部文件与路径集合，且报告里必须显式出现 `ignored`/`jitter`；名单外的任何变化、或同时改了别的文件，一律判失败。
