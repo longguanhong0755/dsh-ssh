@@ -19,7 +19,7 @@
 // prints the exact `systemctl` / `rm -rf` pair to clean it up).
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
@@ -38,15 +38,29 @@ import {
   printDryRun,
   stringArg
 } from './e2e-safe-root.mjs'
+import {
+  assertRealhostPrerequisites,
+  assertTargetAllowed,
+  createRunTag,
+  guardLivePool,
+  liveRunsRoot,
+  resolveRealHome,
+  writeLivePlan,
+  writeLiveResult
+} from './realhost-guard.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = parseArgs(process.argv.slice(2))
 const dryRun = args.has('dry-run')
-if (!dryRun) {
-  console.error('[e2e:safety] refusing to run: remote process isolation is missing; child processes and symlinks can write outside /tmp. --allow-remote-write cannot bypass this restriction. Use --dry-run for an offline plan.')
+// Real execution is refused by default. The message keeps the historical
+// isolation wording (tests/run books match it) and states the extra live gates.
+if (!dryRun && String(process.env.DSH_ALLOW_REALHOST ?? '') !== '1') {
+  console.error('[e2e:safety] refusing to run: remote process isolation is missing; child processes and symlinks can write outside /tmp. --allow-remote-write cannot bypass this restriction. Real-host execution also requires DSH_ALLOW_REALHOST=1 and analysis/live-host.json. Use --dry-run for an offline plan.')
   process.exit(1)
 }
 const allowRemoteWrite = args.has('allow-remote-write')
+const liveHostFile = stringArg(args, 'live-host-file', join(repo, 'analysis', 'live-host.json'))
+const liveRunsDir = liveRunsRoot(repo, stringArg(args, 'live-runs', ''))
 
 const stamp = new Date().toISOString().replace(/[:.]/gu, '-').replace('T', '_').slice(0, 19)
 const outRoot = resolve(String(args.get('out') || join(repo, '..', 'analysis', 'e2e', stamp)))
@@ -90,19 +104,23 @@ if (dryRun) {
     root: remoteRoot,
     runtimeRoot: runtimeHome,
     paths: remotePlan,
-    commands: [
-      `mkdir -p ${remoteBase}`,
-      `mkdir -p ${joinRemotePath(runtimeHome, '.dsh-remote', 'runtime')}`,
-      `mkdir -p ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces')}`,
-      `# RemoteManager.create(): project dir under ${remoteBase}-<host>; runtime install under ${joinRemotePath(runtimeHome, '.dsh-remote', 'runtime')}`,
-      `# start (setsid forced by the harness): setsid nohup <wsRoot>/run/start.sh >> <wsRoot>/dsh.log 2>&1 </dev/null &`,
-      `# stop: sh <wsRoot>/run/stop.sh`,
-      `rm -rf ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>')}`,
-      `rm -rf ${remoteBase}-<host>`
-    ],
-    note: 'Offline plan only, not a remote sandbox. Path checks cannot constrain child processes or symlink targets; real execution is disabled until isolation exists.'
+    commands: plannedRemoteCommands(),
+    note: 'Offline plan only, not a remote sandbox. Path checks cannot constrain child processes or symlink targets; real execution is disabled until isolation exists. Real-host execution additionally needs DSH_ALLOW_REALHOST=1 plus analysis/live-host.json.'
   })
   process.exit(0)
+}
+
+function plannedRemoteCommands() {
+  return [
+    `mkdir -p ${remoteBase}`,
+    `mkdir -p ${joinRemotePath(runtimeHome, '.dsh-remote', 'runtime')}`,
+    `mkdir -p ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces')}`,
+    `# RemoteManager.create(): project dir under ${remoteBase}-<host>; runtime install under ${joinRemotePath(runtimeHome, '.dsh-remote', 'runtime')}`,
+    `# start (setsid forced by the harness): setsid nohup <wsRoot>/run/start.sh >> <wsRoot>/dsh.log 2>&1 </dev/null &`,
+    `# stop: sh <wsRoot>/run/stop.sh`,
+    `rm -rf ${joinRemotePath(runtimeHome, '.dsh-remote', 'workspaces', '<id>')}`,
+    `rm -rf ${remoteBase}-<host>`
+  ]
 }
 
 function sleep(ms) {
@@ -486,13 +504,75 @@ async function runParallel(hosts, manager, pool) {
   }
 }
 
+function prepareRealhostPrerequisites() {
+  try {
+    return assertRealhostPrerequisites({
+      whitelistPath: liveHostFile,
+      env: process.env,
+      realHome: resolveRealHome(process.env),
+      tag: createRunTag('dsh-ssh-live')
+    })
+  } catch (error) {
+    console.error(`[e2e:safety] ${error.message}`)
+    process.exit(1)
+  }
+}
+
+async function activateRealhost(prereq, hosts, pool) {
+  for (const host of hosts) {
+    try {
+      assertTargetAllowed(prereq.whitelist, { host: host.host, port: host.port })
+    } catch (error) {
+      console.error(`[e2e:safety] ${host.name}: ${error.message}`)
+      process.exit(1)
+    }
+  }
+  // Audit first, then wrap: the plan is on disk before any socket opens.
+  const audit = await writeLivePlan({
+    runsRoot: liveRunsDir,
+    tag: prereq.tag,
+    host: prereq.whitelist.host,
+    port: prereq.whitelist.port,
+    user: prereq.whitelist.user,
+    commands: plannedRemoteCommands(),
+    allowedRoots: prereq.allowedRoots,
+    note: prereq.whitelist.note
+  })
+  const liveGuard = guardLivePool(pool, { allowedRoots: prereq.allowedRoots, allowRemoteWrite })
+  console.log(`[live-guard] tag ${prereq.tag} target ${prereq.whitelist.host}:${prereq.whitelist.port} → audit ${audit.dir}`)
+  return { prereq, audit, liveGuard }
+}
+
+async function finalizeRealhost(live, report) {
+  try {
+    await writeLiveResult({
+      runsRoot: dirname(live.audit.path),
+      tag: live.prereq.tag,
+      host: live.prereq.whitelist.host,
+      port: live.prereq.whitelist.port,
+      startedAt: report.startedAt,
+      elapsedMs: report.elapsedMs,
+      exitCode: report.fail ? 1 : 0,
+      stdoutTail: JSON.stringify(report.results.slice(-5)),
+      wrotePaths: live.liveGuard?.writes || [],
+      error: report.fail ? `${report.fail} step(s) failed` : ''
+    })
+    console.log(`[live-guard] result ${join(live.audit.dir, 'result.json')}`)
+  } catch (error) {
+    console.error(`[live-guard] could not write result.json: ${error.message}`)
+  }
+}
+
 async function main() {
   console.log(`e2e: ${stamp}`)
+  // Fail closed before any local artifact or host record is read.
+  const prereq = dryRun ? null : prepareRealhostPrerequisites()
   console.log(`e2e: artifacts ${outRoot}`)
   console.log(`e2e: temp dsh home ${tempHome}`)
   const hosts = await cloneHosts()
   console.log(`e2e: hosts ${hosts.map((host) => host.name).join(', ')}`)
   const { manager, pool, guard } = await makeManager(hosts)
+  const live = prereq ? await activateRealhost(prereq, hosts, pool) : null
   try {
     if (parallel) await runParallel(hosts, manager, pool)
     for (const host of hosts) {
@@ -503,6 +583,7 @@ async function main() {
   } finally {
     // The pool keeps keepalive sockets and retry timers alive by design (the
     // app wants them); a one-shot harness must close them or Node never exits.
+    if (live) live.liveGuard?.dispose()
     pool.dispose()
     const report = {
       stamp,
@@ -516,11 +597,16 @@ async function main() {
       remoteBase,
       allowRemoteWrite,
       guardViolations: guard.violations,
+      liveTag: live ? live.prereq.tag : null,
+      liveHost: live ? `${live.prereq.whitelist.host}:${live.prereq.whitelist.port}` : null,
+      liveWrites: live ? live.liveGuard?.writes || [] : [],
+      liveViolations: live ? live.liveGuard?.violations || [] : [],
       keep,
       results,
       pass: results.filter((item) => item.outcome === 'PASS').length,
       fail: results.filter((item) => item.outcome === 'FAIL').length
     }
+    if (live) await finalizeRealhost(live, report)
     await writeFile(join(outRoot, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8')
     console.log(`\ne2e: ${report.pass} passed, ${report.fail} failed in ${(report.elapsedMs / 1000).toFixed(1)}s`)
     console.log(`e2e: report ${join(outRoot, 'report.json')}`)
