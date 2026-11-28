@@ -22,12 +22,45 @@
 //   may sit on the next line or after a multi-line `.then(() => {...})` block —
 //   carries `.catch(` / `?.catch?.(`.
 //
-// Escapes (WHITELIST below)
+// The second rule: detached `.then()` chains
+//   `void` is only one way to discard a promise. `promise.then(ok)` — an
+//   expression statement whose chain ends without a rejection handler — is the
+//   same crash, and the older gate let all of it through. A `.then(` is a
+//   candidate only when all of the following hold:
+//     - the statement it belongs to starts as a **bare expression**
+//       (`f(...)`, `a.b...`, `p.then(...)`, an IIFE); a statement starting with
+//       `const`/`let`/`var`/`return`/`await`/control keyword or a `.`-chain
+//       continuation of something unclassifiable is not a candidate;
+//     - nothing in front of the chain assigns it (`=`, `+=`, ...) or awaits /
+//       returns / yields / throws it;
+//     - the chain's result is **discarded at the end of the statement**: if the
+//       value flows into (`)`, `]`, `,`, a ternary, an operator) it is handed to
+//       a caller and not this gate's business;
+//     - and the statement carries neither `.catch(` / `?.catch?.(` anywhere nor
+//       a second argument on its last `.then(ok, onRejected)`.
+//   `.finally(` does **not** count as a handler: it passes the rejection on.
+//
+// Known misses (deliberate, the conservative direction)
+//   No cross-statement or cross-function data flow is modelled. So
+//   `const p = f(); p.then(x)` *is* reported (the hazard the task calls out),
+//   but `f().then(x)` assigned to a variable and then caught elsewhere, or a
+//   detached chain that is passed to a helper which attaches the handler, is
+//   not analysed — those statements are skipped rather than guessed. The same
+//   goes for a `.then(` written on a physical line that begins a *different*
+//   expression shape (the closing `).then(x)` of a multi-line call) and for a
+//   `.then` followed by a newline before its `(`. Under-reporting is chosen on
+//   purpose: a gate that red-lights whole files gets switched off, and then it
+//   catches nothing at all.
+//
+// Escapes (WHITELIST / THEN_WHITELIST below)
 //   Line numbers rot as fast as `scripts/audit-timers.mjs` documents, so entries
 //   are `{ file, snippet, reason }`: `snippet` is a unique substring of the
 //   statement, which survives the code moving up or down a file. An entry that
 //   matches no finding any more is *stale* and fails the gate — an escape must
-//   never outlive the reason it was granted for.
+//   never outlive the reason it was granted for. The two rules keep separate
+//   buckets on purpose: a `void` snippet and a `.then` snippet can describe the
+//   same physical line, and mixing them would let one rule's escape excuse the
+//   other rule's finding (and would make the staleness report ambiguous).
 //
 // Usage
 //   node scripts/check-fire-and-forget.mjs       # exit 1 on findings or stale entries
@@ -162,12 +195,36 @@ export const WHITELIST = [
   }
 ]
 
+/**
+ * Reasoned escapes for the second rule, kept in their own bucket (see the header:
+ * a shared bucket would let one rule excuse the other's finding). Each entry says
+ * why the whole chain provably cannot reject, with `file:line` evidence.
+ */
+export const THEN_WHITELIST = []
+
 /** `void` preceded by nothing identifier-ish and not a property access (`x.void`). */
 const VOID_TOKEN = /(?<![\w$.])void(?=\s)/gu
 /** The voided expression calls something: `f(`, `a.b(` or an IIFE `(`. */
 const CALLS_SOMETHING = /^(?:\((?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|\(|[A-Za-z_$][\w$]*(?:\s*\?\s*\.\s*[A-Za-z_$][\w$]*|\s*\.\s*[A-Za-z_$][\w$]*)*\s*(?:\?\.)?\s*\()/u
 /** `.catch(` or the optional-chained `?.catch?.(` spelling. */
 const HAS_CATCH = /(?:\?\.|\.)\s*catch\s*(?:\?\.)?\s*\(/u
+/** `.then(` or `?.then?.(` — one physical line's worth, used to find candidates. */
+const THEN_TOKEN = /(?:\?\.|\.)\s*then\s*(?:\?\.)?\s*\(/gu
+/** Same, without the `g` flag, for `String.prototype.search`. */
+const THEN_ONE = /(?:\?\.|\.)\s*then\s*(?:\?\.)?\s*\(/u
+/**
+ * A statement that *is* a bare expression: `f(...)`, `a.b`, `p.then(...)`,
+ * `x[0]...`, a lone receiver identifier on its own line (`ready` above
+ * `.then(...)`), or an IIFE. Anything else (`const`, `let`, `return`, `await`,
+ * `if`, `).then`, a bare literal, `a + b`) is left alone — and `PREFIX_KEYWORD`
+ * then removes the keywords a lone identifier could have been.
+ */
+const BARE_STATEMENT_START = /^(?:[A-Za-z_$][\w$]*\s*(?:[.?]|\(|\[)|[A-Za-z_$][\w$]*\s*$|\(\s*(?:async\b|function\b|\(|[A-Za-z_$][\w$]*\s*\)\s*=>))/u
+/**
+ * Keywords in front of the chain that mean the promise is not discarded by this
+ * statement: it is awaited, returned, thrown, waited on, or wrapped in `new`.
+ */
+const PREFIX_KEYWORD = /(?:^|[^\w$.])(?:await|return|yield|throw|new|typeof|void|delete|if|else|for|while|switch|case|do|try)\b/u
 const MAX_STATEMENT_LINES = 40
 
 /**
@@ -297,13 +354,135 @@ function statementAt(lines, lineIndex, col) {
   return { text: parts.join('\n'), endLine: index }
 }
 
+/** One-line rendering of a statement, for the ledger and for whitelist snippets. */
+function collapse(text) {
+  return text.split('\n').map((row) => row.trim()).join(' ').slice(0, 240)
+}
+
+/**
+ * A bare `=` / compound assignment in `text` (`==`, `===`, `=>`, `!=`, `<=`,
+ * `>=` are comparisons or arrows, not assignments).
+ */
+function hasAssignment(text) {
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] !== '=') continue
+    const previous = text[index - 1]
+    const next = text[index + 1]
+    if (next === '=' || next === '>') {
+      index += 1
+      continue
+    }
+    if ('=!<>'.includes(previous ?? '')) continue
+    return true
+  }
+  return false
+}
+
+/**
+ * Does the chain hand its value to somebody else? Walk forward from the first
+ * `.then(`'s `(`: leaving the statement through a closing bracket, a comma or an
+ * operator means the value is an argument / element / operand, so the caller owns
+ * the rejection and this gate has nothing to say. Reaching a `;` or the end of
+ * the statement means the value is discarded — that is the finding. `?.` / `?.[`
+ * are a continuation of the chain (`x.then(a)?.catch?.(h)`), not a ternary `?`.
+ */
+function isUsedAsValue(text, fromIndex) {
+  const open = text.indexOf('(', fromIndex)
+  if (open < 0) return true
+  let depth = 0
+  for (let index = open; index < text.length; index += 1) {
+    const char = text[index]
+    if (char === '(' || char === '[' || char === '{') depth += 1
+    else if (char === ')' || char === ']' || char === '}') {
+      depth -= 1
+      if (depth < 0) return true
+    } else if (depth === 0) {
+      if (char === ';') return false
+      if (char === '?' && /[.[]/u.test(text[index + 1] ?? '')) continue
+      if (/[,=?:*/%<>!&|+^~-]/u.test(char)) return true
+    }
+  }
+  return false
+}
+
+/** The last `.then(...)` of the statement has a second (rejection) argument. */
+function lastThenHasSecondArgument(text) {
+  let last = -1
+  for (const match of text.matchAll(THEN_TOKEN)) last = match.index
+  if (last < 0) return false
+  const open = text.indexOf('(', last)
+  if (open < 0) return false
+  let depth = 0
+  for (let index = open; index < text.length; index += 1) {
+    const char = text[index]
+    if (char === '(' || char === '[' || char === '{') depth += 1
+    else if (char === ')' || char === ']' || char === '}') {
+      depth -= 1
+      if (depth === 0) return false
+    } else if (depth === 1 && char === ',') return true
+  }
+  return false
+}
+
+/**
+ * The second rule: detached `.then()` chains (see the header for the exact
+ * conditions and the deliberate misses).
+ * @returns {{ findings: object[], covered: object[] }}
+ */
+export function scanThenChains(file, lines, rawLines) {
+  const findings = []
+  const covered = []
+  const seen = new Set()
+  for (const [lineIndex, line] of lines.entries()) {
+    for (const match of line.matchAll(THEN_TOKEN)) {
+      // Top of the chain: walk up through `.<method>` continuation lines so the
+      // statement is read from its first character, not from the `.then`.
+      let startLine = lineIndex
+      while (
+        startLine > 0 &&
+        lineIndex - startLine < MAX_STATEMENT_LINES &&
+        /^(?:\?\.|\.)/u.test(lines[startLine].trim())
+      ) {
+        startLine -= 1
+      }
+      const startCol = lines[startLine].search(/\S/u)
+      if (startCol < 0) continue
+      const key = `${startLine}:${startCol}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const statement = statementAt(lines, startLine, startCol)
+      if (lineIndex > statement.endLine) continue
+      const text = statement.text
+      const firstIndex = text.search(THEN_ONE)
+      if (firstIndex < 0) continue
+      const prefix = text.slice(0, firstIndex)
+      if (!BARE_STATEMENT_START.test(prefix.trim())) continue
+      if (PREFIX_KEYWORD.test(prefix)) continue
+      if (hasAssignment(prefix)) continue
+      if (isUsedAsValue(text, firstIndex)) continue
+      const entry = {
+        kind: 'then',
+        file,
+        line: lineIndex + 1,
+        lines: statement.endLine - startLine + 1,
+        snippet: (rawLines[lineIndex] ?? '').trim().slice(0, 160),
+        statement: collapse(text)
+      }
+      if (HAS_CATCH.test(text) || lastThenHasSecondArgument(text)) covered.push(entry)
+      else findings.push(entry)
+    }
+  }
+  return { findings, covered }
+}
+
 /**
  * Scan one file's source.
  * @param {string} file repo-relative path with POSIX separators
  * @param {string} source file contents
- * @returns {{ findings: object[], covered: object[] }} `findings` are the
- *   candidates without a `.catch`; `covered` are the handled ones, kept so the
- *   ledger can show they were considered.
+ * @returns {{ findings: object[], covered: object[], thenFindings: object[],
+ *   thenCovered: object[] }} `findings`/`covered` are the `void` rule (the
+ *   `then*` pair is the detached-`.then` rule); `covered` are the handled ones,
+ *   kept so the ledger can show they were considered.
  */
 export function scanSource(file, source) {
   const findings = []
@@ -318,17 +497,19 @@ export function scanSource(file, source) {
       const statement = statementAt(lines, lineIndex, match.index)
       const snippet = (rawLines[lineIndex] ?? '').trim().slice(0, 160)
       const entry = {
+        kind: 'void',
         file,
         line: lineIndex + 1,
         lines: statement.endLine - lineIndex + 1,
         snippet,
-        statement: statement.text.split('\n').map((row) => row.trim()).join(' ').slice(0, 240)
+        statement: collapse(statement.text)
       }
       if (HAS_CATCH.test(statement.text)) covered.push(entry)
       else findings.push(entry)
     }
   }
-  return { findings, covered }
+  const then = scanThenChains(file, lines, rawLines)
+  return { findings, covered, thenFindings: then.findings, thenCovered: then.covered }
 }
 
 /** Repo-relative, POSIX-separated path of `abs` under `root`. */
@@ -365,6 +546,8 @@ export function auditFireAndForget({ root = repoRoot, hostDir } = {}) {
   const files = abs.map((file) => relPath(root, file))
   const findings = []
   const covered = []
+  const thenFindings = []
+  const thenCovered = []
   for (const [index, file] of abs.entries()) {
     const relativePath = files[index]
     if (isSkippedDir(relativePath)) continue
@@ -379,8 +562,10 @@ export function auditFireAndForget({ root = repoRoot, hostDir } = {}) {
     const scanned = scanSource(relativePath, readFileSync(file, 'utf8'))
     findings.push(...scanned.findings)
     covered.push(...scanned.covered)
+    thenFindings.push(...scanned.thenFindings)
+    thenCovered.push(...scanned.thenCovered)
   }
-  return { files: files.filter((file) => !isSkippedDir(file)), findings, covered }
+  return { files: files.filter((file) => !isSkippedDir(file)), findings, covered, thenFindings, thenCovered }
 }
 
 /** Which whitelist entry excuses this finding, if any. */
@@ -417,12 +602,12 @@ export function checkWhitelistShape(entries = WHITELIST, wholeFile = WHOLE_FILE_
  * describes anything and must be removed instead of hiding a future risk.
  * @returns {string[]} human-readable stale descriptions
  */
-export function checkWhitelistFreshness(findings, entries = WHITELIST) {
+export function checkWhitelistFreshness(findings, entries = WHITELIST, what = 'fire-and-forget statement') {
   const stale = []
   for (const entry of entries) {
     const hits = findings.filter((finding) => finding.file === entry.file && finding.statement.includes(entry.snippet))
     if (hits.length === 0) {
-      stale.push(`${entry.file} — snippet ${JSON.stringify(entry.snippet)} matches no fire-and-forget statement any more (moved, fixed, or now handled). Remove or relocate this entry.`)
+      stale.push(`${entry.file} — snippet ${JSON.stringify(entry.snippet)} matches no ${what} any more (moved, fixed, or now handled). Remove or relocate this entry.`)
       continue
     }
     if (hits.length > 1) {
@@ -434,37 +619,46 @@ export function checkWhitelistFreshness(findings, entries = WHITELIST) {
 
 export function formatFindings(findings) {
   return findings
-    .map(
-      (item) =>
-        `  ${item.file}:${item.line}  void statement without .catch()\n      ${item.statement}\n      fix: void ${'<call>'}.catch((error) => log('warn', \`<中文短句>: \${errorText(error)}\`))` // eslint-disable-line no-template-curly-in-string
+    .map((item) =>
+      item.kind === 'then'
+        ? `  ${item.file}:${item.line}  detached .then() chain without a rejection handler\n      ${item.statement}\n      fix: attach .catch((error) => log('warn', \`<中文短句>: \${errorText(error)}\`)) to the end of the chain, or \`await\` the chain` // eslint-disable-line no-template-curly-in-string
+        : `  ${item.file}:${item.line}  void statement without .catch()\n      ${item.statement}\n      fix: void ${'<call>'}.catch((error) => log('warn', \`<中文短句>: \${errorText(error)}\`))` // eslint-disable-line no-template-curly-in-string
     )
     .join('\n')
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const shapeErrors = checkWhitelistShape()
+  const shapeErrors = [...checkWhitelistShape(), ...checkWhitelistShape(THEN_WHITELIST, [])]
   if (shapeErrors.length) {
-    console.error(`fire-and-forget: the whitelist is malformed:\n  ${shapeErrors.join('\n  ')}`)
+    console.error(`fire-and-forget: a whitelist is malformed:\n  ${shapeErrors.join('\n  ')}`)
     process.exit(1)
   }
-  const { files, findings, covered } = auditFireAndForget()
-  const stale = checkWhitelistFreshness(findings)
+  const { files, findings, covered, thenFindings, thenCovered } = auditFireAndForget()
+  const stale = [
+    ...checkWhitelistFreshness(findings),
+    ...checkWhitelistFreshness(thenFindings, THEN_WHITELIST, 'detached `.then()` chain')
+  ]
   if (stale.length) {
     console.error(`fire-and-forget: stale whitelist entry/entries:\n  ${stale.join('\n  ')}`)
     process.exit(1)
   }
   const unhandled = findings.filter((finding) => !whitelistedFor(finding))
-  if (unhandled.length) {
+  const thenUnhandled = thenFindings.filter((finding) => !whitelistedFor(finding, THEN_WHITELIST))
+  if (unhandled.length || thenUnhandled.length) {
     console.error(
-      `fire-and-forget: ${unhandled.length} \`void\` call(s) without a rejection handler — an unhandled rejection ` +
-        `exits the whole DSH process. Add .catch() or a reasoned whitelist entry:\n` +
-        formatFindings(unhandled)
+      `fire-and-forget: ${unhandled.length} \`void\` call(s) and ${thenUnhandled.length} detached \`.then()\` chain(s) ` +
+        `without a rejection handler — an unhandled rejection exits the whole DSH process. ` +
+        `Add .catch() or a reasoned whitelist entry:\n` +
+        formatFindings([...unhandled, ...thenUnhandled])
     )
     process.exit(1)
   }
   const excused = findings.length - unhandled.length
+  const thenExcused = thenFindings.length - thenUnhandled.length
   console.log(
-    `fire-and-forget: ${files.length} file(s) scanned, ${covered.length} handled, ` +
-      `${excused} reasoned exemption(s), 0 unhandled`
+    `fire-and-forget: ${files.length} file(s) scanned, ${covered.length} void handled, ${unhandled.length} void unhandled, ` +
+      `${thenCovered.length} then-chains handled, ${thenUnhandled.length} then unhandled, ` +
+      `${excused} reasoned exemption(s)` +
+      `${thenExcused ? `, ${thenExcused} then exemption(s)` : ''}, 0 unhandled`
   )
 }

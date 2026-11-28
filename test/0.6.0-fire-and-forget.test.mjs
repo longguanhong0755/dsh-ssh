@@ -10,6 +10,8 @@
 //      (a stale entry must fail the gate, not silently hide a future call site);
 //   3. detached calls with `.catch` really do keep the process alive -- two child
 //      processes, identical except for the handler, must exit 0 and 1.
+// Section 6 does the same for the second rule (W9-4): a statement-level `.then()`
+// chain whose tail has no rejection handler is the same crash as a bare `void`.
 // The CLI half is exercised on a throw-away copy of the script (never the real
 // tree), so the stale-entry exit path is a genuine `process.exit(1)` and not just
 // a unit test of `checkWhitelistFreshness`.
@@ -299,4 +301,101 @@ test('behavior: a real async throw with no handler is fatal too', () => {
   ].join('\n'))
   assert.equal(result.status, 1, `stdout: ${result.stdout}\nstderr: ${result.stderr}`)
   assert.match(result.stderr, /Error: boom/u)
+})
+
+// ── 6. the second rule: detached `.then()` chains (W9-4) ─────────────────
+// `void` was only one way to discard a promise. These five cases pin the new
+// rule: what it must report, the three shapes it must stay quiet about, and the
+// one behaviour claim that makes the rule worth having.
+
+test('a bare `.then(ok)` expression statement is a `.then` finding, with the fix', () => {
+  const { thenFindings, thenCovered } = scan([
+    'export function tick(state) {',
+    '  this.poll(state).then((value) => use(value))',
+    '}'
+  ])
+  assert.deepEqual(thenFindings.map((item) => [item.file, item.line]), [[FIXTURE_FILE, 2]], JSON.stringify(thenFindings))
+  assert.equal(thenFindings[0].kind, 'then')
+  assert.deepEqual(thenCovered, [])
+  const text = formatFindings(thenFindings)
+  assert.match(text, /lib\/fixture\.js:2/u)
+  assert.match(text, /detached \.then\(\) chain without a rejection handler/u)
+  // Actionable: name a handler, or await the chain.
+  assert.match(text, /\.catch\(/u)
+  assert.match(text, /await/u)
+})
+
+test('`await`, `return` and assignment keep a chain out of the rule; a discarded local promise does not', () => {
+  const { thenFindings, thenCovered } = scan([
+    'async function f(x) {',
+    '  await x.then(use)',
+    '  return x.then(use)',
+    '  const once = x.then(use)',
+    '  const pending = start(x)',
+    '  pending.then(use)',
+    '}'
+  ])
+  // Lines 2-4 are awaited / returned / assigned, so the caller owns the rejection
+  // (or the variable does). Line 6 is the hazard the task calls out by name:
+  // `const p = foo(); p.then(x)` throws its promise away just like a bare `void`.
+  assert.deepEqual(thenFindings.map((item) => item.line), [6], JSON.stringify(thenFindings))
+  assert.deepEqual(thenCovered, [])
+})
+
+test('`.then(ok, onRejected)` -- a second argument -- is handled, not a finding', () => {
+  const { thenFindings, thenCovered } = scan([
+    'x.then(use, (error) => log(error))',
+    'y.then(use, (error) => log(error)).then(() => undefined, () => undefined)'
+  ])
+  assert.deepEqual(thenFindings, [])
+  assert.deepEqual(thenCovered.map((item) => item.line), [1, 2])
+})
+
+test('a `.catch` at the chain end counts, `.finally` does not, and the gate reports both rules', () => {
+  const { thenFindings, thenCovered } = scan([
+    'x.then(use).catch((error) => log(error))',
+    'x.then(use).finally(cleanup).catch((error) => log(error))',
+    'y?.then?.(use)?.catch?.(error => log(error))'
+  ])
+  assert.deepEqual(thenFindings, [])
+  assert.deepEqual(thenCovered.map((item) => item.line), [1, 2, 3])
+  // `.finally` passes the rejection on, so it is not a rejection handler.
+  const onlyFinally = scan(['x.then(use).finally(cleanup)'])
+  assert.deepEqual(onlyFinally.thenFindings.map((item) => item.line), [1])
+
+  // The escapes bucket is separate from the `void` one but rots the same way.
+  const entries = [{ file: FIXTURE_FILE, snippet: 'x.then(use)', reason: 'fixture escape for the second rule, long enough' }]
+  const fixture = scan(['x.then(use)'])
+  assert.equal(whitelistedFor(fixture.thenFindings[0], entries)?.snippet, 'x.then(use)')
+  assert.deepEqual(checkWhitelistFreshness(fixture.thenFindings, entries, 'detached `.then()` chain'), [])
+  const stale = checkWhitelistFreshness([], entries, 'detached `.then()` chain')
+  assert.equal(stale.length, 1)
+  assert.match(stale[0], /matches no detached `\.then\(\)` chain any more/u)
+
+  // The real CLI still exits 0 and its ledger now names both rules.
+  const result = runNode([GATE], { cwd: repoRoot })
+  assert.equal(result.status, 0, `stdout: ${result.stdout}\nstderr: ${result.stderr}`)
+  assert.match(
+    result.stdout,
+    /\d+ file\(s\) scanned, \d+ void handled, 0 void unhandled, \d+ then-chains handled, 0 then unhandled, \d+ reasoned exemption\(s\), 0 unhandled/u,
+    result.stdout
+  )
+})
+
+test('behavior: a detached `.then` chain WITHOUT a catch is fatal (exit 1), with one it survives (exit 0)', () => {
+  const without = runProbe([
+    'Promise.reject(new Error("boom")).then(() => console.log("ran"))',
+    'setTimeout(() => {}, 80)'
+  ].join('\n'))
+  assert.equal(without.status, 1, `stdout: ${without.stdout}\nstderr: ${without.stderr}`)
+  assert.match(without.stderr, /boom|ERR_UNHANDLED_REJECTION/u)
+  assert.doesNotMatch(without.stdout, /ran/u)
+
+  const withCatch = runProbe([
+    'Promise.reject(new Error("boom")).then(() => console.log("ran")).catch((error) => console.log("caught", error.message))',
+    'setTimeout(() => {}, 80)'
+  ].join('\n'))
+  assert.equal(withCatch.status, 0, `stdout: ${withCatch.stdout}\nstderr: ${withCatch.stderr}`)
+  assert.match(withCatch.stdout, /caught boom/u)
+  assert.doesNotMatch(withCatch.stdout, /ran/u)
 })
