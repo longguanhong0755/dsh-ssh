@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import {
   ADDRESS_CHANGED,
   computeAliasStatus,
@@ -518,18 +518,26 @@ test('GET ssh-config: hosts-extra delegates to the deep parser and keeps legacy 
   assert.equal(out.status, 200)
   assert.equal(out.body.ok, true)
   assert.equal(out.body.files.length, 1)
-  assert.ok(out.body.files[0].endsWith(join('.ssh', 'config')))
+  assert.ok(out.body.files[0].startsWith('~/.ssh/') && /\/config$/u.test(out.body.files[0]))
+  // 0.6.0 (W7-3): the success body is a UI payload, so no row carries this
+  // machine's absolute spelling -- neither the parse home nor the real OS home.
+  const bodyText = JSON.stringify(out.body)
+  assert.equal(bodyText.includes(dirname(home)), false, bodyText)
+  assert.equal(bodyText.includes(homedir()), false, bodyText)
+  assert.equal(/[A-Za-z]:[\\/]/u.test(bodyText), false, bodyText)
   assert.deepEqual(out.body.errors, [])
   const byAlias = Object.fromEntries(out.body.aliases.map((row) => [row.alias, row]))
   assert.equal(byAlias.alpha.status, IMPORTED)
   assert.equal(byAlias.alpha.user, 'deploy')
-  assert.equal(byAlias.alpha.identityFile, join(home, 'id_alpha'))
+  // W7-3: the key under home is shown `~`-relative -- the transport expands
+  // `~/` again (`lib/ssh/helpers.js` expandLocalPath), so nothing breaks.
+  assert.equal(byAlias.alpha.identityFile, '~/.ssh/id_alpha')
   assert.equal(byAlias.alpha.supported, true)
   assert.equal(byAlias.alpha.sourceLine, 1)
-  assert.ok(byAlias.alpha.sourceFile.endsWith(join('.ssh', 'config')))
+  assert.ok(byAlias.alpha.sourceFile.startsWith('~/.ssh/') && /\/config$/u.test(byAlias.alpha.sourceFile))
   // 0.4.x floating import menu reads these two legacy names.
   assert.equal(byAlias.alpha.username, 'deploy')
-  assert.equal(byAlias.alpha.privateKeyPath, join(home, 'id_alpha'))
+  assert.equal(byAlias.alpha.privateKeyPath, '~/.ssh/id_alpha')
   assert.equal(typeof byAlias.alpha.reason, 'string')
 
   const wrongMethod = await call(harness.routes, '/ssh-remote/ssh-config', getRequest('POST'))
