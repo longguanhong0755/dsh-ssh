@@ -50,6 +50,7 @@
 | `node scripts/sandbox.mjs --only=boot,sweep` | 只跑选中的 phase（env/teardown 会自动带上） |
 | `node scripts/sandbox.mjs --soak=30` | soak 轮数，1..200，默认 10 |
 | `node scripts/sandbox.mjs --load-concurrency=16 --load-rounds=5` | load 加压：16 并发 × 5 轮（并发 1..32，轮数 1..200） |
+| `npm run sandbox:stress` | 压力档：`--soak=200 --load-concurrency=32 --load-rounds=5 --json`（见 §2.1） |
 
 退出码：**0** 全过；**1** 有断言失败（5xx、双载体不一致、泄漏、fatal、真环境被改）；
 **2** 环境或前置失败 —— fail-closed：`createSandbox`/`installEnv`/`assertIsolated()` 抛错、
@@ -60,6 +61,39 @@
 `load{requests,concurrency,rounds,statuses,mixedParityMismatched,closedHang,races}`、
 `soak{cycles,baseline,leaks,release,sequence}`、`realState{ok,diffs,target,ignored,jitter}`；
 `--keep` 时另加 `keptAt`。`phases[].status` 只有 `pass`/`fail`/`skip` 三种。
+
+### 2.1 三档测试档位（快 / 中 / 压）
+
+同一套八个 phase、同一套断言，只有 soak 轮数与 load 压力不同。三档都是 fail-closed（见 §2 退出码），
+选档只看「现在要证明到哪一步」。
+
+| 档位 | 命令 | 本机实测耗时（2026-11-28，墙钟 / 报告 `durationMs`） | 什么时候跑 |
+| --- | --- | --- | --- |
+| 快速 | `npm run sandbox` | ~7s（7,114 ms / 6,903 ms；soak 10 轮、load 8 并发 × 3 轮） | 每次改服务端 `lib/**` 或 `scripts/**` 之后 |
+| 中等 | `npm run sandbox:soak` | ~12s（12,133 ms / 11,815 ms；soak 30 轮） | 每次提交前 |
+| 压力 | `npm run sandbox:stress` | ~55s（55,218 ms / 54,930 ms；soak 200 轮、load 32 并发 × 5 轮） | 合并到主分支前 / 发布前 / 怀疑泄漏或竞态时 |
+
+- **快速档**：`boot routes=72`；`sweep requests=63 ok=63 fail=0 statuses=200:13,400:10,404:13,405:27 skipped=9`；
+  `parity checked=63 mismatched=0`；`load requests=189 concurrency=8 rounds=3
+  statuses={200:39,400:30,404:39,405:81} races=0`；`soak cycles=10 baseline={"PipeWrap":1,"TCPServerWrap":1}
+  leaks=0 release=clean`；`realState ok=true`。
+- **中等档**：`soak cycles=30 leaks=0 release={cyclesRun:30,routesAfterClose:0,effectsDisposed:"all"}`；
+  `realState ok=true ignored=["state.json"] jitter=true`。
+- **压力档**：`load requests=315 concurrency=32 rounds=5 statuses={200:65,400:50,404:65,405:135}
+  races=[] closedHang=[] mixedParityMismatched=[]`（315 = 63 × 5，状态码正好是 sweep 基线各 × 5）；
+  `soak cycles=200 ms=50439 leaks=[] release={cyclesRun:200,routesAfterClose:0,effectsDisposed:"all"}`；
+  `realState ok=true ignored=["state.json"] jitter=true attempts=2 firstAttemptDiffs=["~ state.json (mtime)"]`。
+
+选档规则：**默认跑快速档**；动过共享状态/生命周期代码再跑中等档；动过连接池、定时器、并发路径，
+或准备合并/发布时跑压力档。压力档只是把同一批断言跑得更久、并发更高——它不替代快速档，也不替代真机验收。
+
+耗时口径：表里是**墙钟 / 报告 `durationMs`**，都是直接跑 `node scripts/sandbox.mjs` 测得；经 `npm run`
+起时还要加 npm 自身的启动开销（压力档本机二次实测墙钟 57,718 ms，那一次同时有别的任务在占 CPU，
+所以表里取 55,218 ms 作代表值）。选档看数量级，不要拿 ±2s 当判据。
+
+**这些都不等于真机验收。** 三档全绿只说明 §1「证明什么」那几条仍然成立，它依旧**不证明**客户端渲染、
+**不证明**真机 SSH 与真 DSH 运行时、**不证明** DSH 真实事件顺序，也**不是** OS 级沙箱（见 §1 与 §6）。
+绿灯之后，设备连接、终端、文件保存与端口转发仍要在真机上验一遍。
 
 ## 3. 隔离三判据
 
@@ -175,4 +209,4 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
 - `scripts/sandbox-env.mjs` —— 环境隔离层（一次性沙箱、`assertIsolated()`、真环境快照比对）。
 - `scripts/sandbox-host.mjs` —— 假 DSH 宿主（真 loopback + 进程内 connection 载体 + `ctx` 动词）。
 - `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（28 例）。
-- `package.json` —— `sandbox` / `sandbox:soak` / `check:fire` 三个脚本行。
+- `package.json` —— `sandbox` / `sandbox:soak` / `sandbox:stress` / `check:fire` 四个脚本行。

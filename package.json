@@ -27,6 +27,7 @@
     "check:fire": "node scripts/check-fire-and-forget.mjs",
     "sandbox": "node scripts/sandbox.mjs",
     "sandbox:soak": "node scripts/sandbox.mjs --soak=30 --json",
+    "sandbox:stress": "node scripts/sandbox.mjs --soak=200 --load-rounds=5 --load-concurrency=32 --json",
     "scan": "node scripts/session-scan.mjs",
     "doctor": "node scripts/anchor-doctor.mjs",
     "repack": "node scripts/anchor-repack.mjs",

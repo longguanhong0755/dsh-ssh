@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0（未发布）
+
+### 新增
+
+- 虚拟环境测试：`npm run sandbox` 用一条命令证明「插件能在完全虚拟的 dsh home 里，被假 DSH 宿主用真 `apply()` 启动、路由真的走 loopback 应答、并发下不炸、反复启停不泄漏、跑完开发机真 `~/.dsh` 一个字节没变」。八个 phase 依次是 `env` → `boot` → `sweep` → `parity` → `load` → `soak` → `dwell` → `teardown`。本机实测快速档 exit 0、6,903 ms（墙钟 7,114 ms）：登记 **72** 条路由，其中 **63** 条可 GET 的走 `127.0.0.1` 真 `http` 应答且**无 5xx**（`200:13,400:10,404:13,405:27`，9 条 POST-only 跳过），同一批路由再用桌面载体 `connection.fetch` 打一遍状态码一致（`mismatched=0`）；并发 load 8 并发 × 3 轮共 **189** 次命中，状态码与 sweep 基线逐条一致（`races=[]`、无 fatal、无 transport 错误），最后一轮两个载体同时打压同一批路由也一致；`soak` 10 轮 Apply/Close 后活动句柄回到基线 ±1、`close()` 后路由镜像归零、effect 全部 disposed。
+- 测试档位固化成三档，按耗时与时机选：**快速** `npm run sandbox` 约 7 秒（改服务端 `lib/**` 或 `scripts/**` 后）、**中等** `npm run sandbox:soak` 约 12 秒（`--soak=30`，提交前，实测 11,815 ms）、**压力** `npm run sandbox:stress` 约 55 秒（`--soak=200 --load-concurrency=32 --load-rounds=5`，合并前/发布前/怀疑泄漏或竞态时，实测 54,930 ms）。压力档实测 `soak cycles=200 leaks=[] release={cyclesRun:200,routesAfterClose:0,effectsDisposed:all}`、`load requests=315 concurrency=32 rounds=5 statuses={200:65,400:50,404:65,405:135} races=[] closedHang=[]`（315 = 63 × 5）。三档是同一套断言，只是 soak 轮数与并发压力不同，都是 fail-closed：环境证明不了就 exit 2，不会带着没验证的隔离继续跑。
+- 隔离三判据：沙箱根必须在系统临时目录下、`DSH_HOME`/`HOME`/`USERPROFILE`/`os.homedir()` 必须都指向沙箱（字面值与 `realpath` 两种形态都比）、沙箱不得是真 `~/.dsh` 或其子目录/父目录。真 `~/.dsh` 零改动是硬判据：跑前只读快照路径集合与每个文件的 `size`/`mtime`，跑完逐项比对，`ok:true` 才算过。唯一例外是活的 DSH 实例每约 5 秒重写的 `state.json`——它被排除后要**重新严格比对**其余全部文件与路径集合，且报告里必须显式出现 `ignored`/`jitter`；名单外的任何变化、或同时改了别的文件，一律判失败。
+
+### 工程
+
+- 新门禁 `check-fire-and-forget`（`npm run check:fire`，并已接进 `npm run verify`）：扫宿主每个出货模块里 `void asyncCall()` 与游离 `.then(` 语句链，缺 `.catch`（或 `.then(ok, err)` 第二参）就失败。实测 `74 file(s) scanned, 41 void handled, 0 void unhandled, 4 then-chains handled, 0 then unhandled, 11 reasoned exemption(s), 0 unhandled`（exit 0）。值得单独立门禁：Node 15+ 把未处理 rejection 当致命错误，**一条**游离调用就能杀掉整个 DSH 进程，不是只坏一个功能。回归 `test/0.6.0-fire-and-forget.test.mjs` 23 例（实测 23/23），含两条真子进程对照——同样的游离调用有 `.catch` 退出 0、无 `.catch` 退出 1。
+- 客户端全局未处理守卫：`apply()` 最早期挂 `unhandledrejection` 与 `window.error` 两个监听，reason 脱敏（盘符与绝对路径、`Bearer`、`token=`/`password=`、URL userinfo）并截到 200 字符，落一条 30 秒节流的通知；**从不 `preventDefault`**（只观不吞），计数挂 `window.__dshSshUnhandled` 供诊断，`ctx.effect` 释放时摘除两个监听。
+- 后台轮询失败降级：五处后台轮询（设备健康、端口转发、传输、远程编辑状态、行装饰）的游离调用各自吞下 rejection——只记一次脱敏 `console.warn`（同 label 30 秒节流）、只加一个 `window.__dshSshPollFailures` 计数，**不弹用户通知**，因为下一个 tick 通常自愈；这些计入独立计数器，不污染 `__dshSshUnhandled`「真出事了」的语义。
+- `test/0.6.0-sandbox-harness.test.mjs` 28 例（实测 28/28）锁住两个底座：一次性沙箱、隔离断言与真环境快照比对，以及假宿主的 loopback 与进程内 connection 载体。
+
+### 明写不证明
+
+- 上面这些绿灯**不证明**客户端渲染（浏览器半、DOM、样式、i18n 一律没跑）、**不证明**真机 SSH 与真 DSH 运行时（除 loopback 无出站连接，`agents`/`llm`/`sessions` 为 `null`，跑的是降级路径）、**不证明** DSH 真实事件顺序与服务就绪顺序，也**不是** OS 级沙箱（同用户其它进程、`ssh`/`git` 等外部命令与网络仍是真实环境）。真机验收仍按 `docs/0.5.0-spec.md` §W 执行。
+
 ## 0.5.0-beta.2 — 2026-11-26
 
 0.5.0 候选版本：功能已封版，本版只修稳定性、可访问性与术语。
