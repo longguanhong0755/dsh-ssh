@@ -57,6 +57,9 @@
 | 编号 | 项目 | 现状 | 要做什么 | 风险 | 优先级 |
 | --- | --- | --- | --- | --- | --- |
 | B-39 | 断点续传只在假后端上验证 | W4c-1 的续传路径没在真实 sshd/SFTP 上跑过：上传用 `flags:'a'` 追加 `.part`、下载用 `createReadStream({ start })` 从偏移续读，`.part` 残留与 size 校验都只靠 fake sftp 覆盖 | M7 真机冒烟：中断后重试同一文件，确认远端 `.part` 是追加而不是截断、下载偏移从正确字节开始、续传完成后的 size/sha 与源一致；补一条真机 e2e 或留可复核的手动证据 | 假后端不暴露真实 SFTP server 的 flags/offset 语义差异（如 `a` vs `a+`、偏移边界、权限）；真机验证前不得对外宣称「断点续传可用」 | P1（证据可信度） |
+| B-40 | 插件缺少 drain 钩子 | 假宿主 `close()` 只能给固定 settle 窗口（默认 100 ms），不知道插件内部 detached 工作（`store.load()` 首次落盘、warm runner 收尾）；`close({settleMs:0})` 允许留残骸，测试 C8 把这条记成「已记录边界」，驱动额外等 150 ms 兜底 | 插件暴露 `drain()`/`pending()` 让调用方真的等到工作结束；在此之前 `close({settleMs})` 的默认 100 ms 只是经验值，不能当因果等待 | 改产品 API，要评估对 DSH 宿主生命周期与 dispose 顺序的影响 | P2 |
+| B-41 | `redactText` 不覆盖任意 POSIX 绝对路径 | 只抹已知根（store root/paths/workspaces/home）与盘符/UNC 形态；`/etc/x` 这类既不在已知根也不是 Windows 形态的路径会原样通过（W7-3 的测试把这条锁成已知行为） | 评估是否扩展到「任何以 `/` 开头且路径段 ≥2 的串」以及误伤风险（URL path、远端路径也会被抹掉） | 高误伤：可能把用户需要读的远端路径也抹成 `[local path]` | P2 |
+| B-42 | 虚拟环境测试的覆盖缺口 | `npm run sandbox` 不覆盖客户端渲染、真机 SSH、DSH 真实事件顺序与服务就绪；非 GET 路由的写语义被跳过（当前 9 条 POST-only），`sweep` 只断言「没有 5xx」 | 为 POST 路由设计**可逆的**假后端探针（造一个假 host + 假 device，跑完删掉）；客户端侧另建 DOM 级冒烟 | 假后端的写语义可能与真机不同；DOM 冒烟需要额外依赖与维护成本 | P2 |
 
 ## 三、已否决（记录原因，不再重复评估）
 
