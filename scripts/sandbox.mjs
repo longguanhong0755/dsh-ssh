@@ -11,16 +11,23 @@
 //   node scripts/sandbox.mjs --keep           # 保留沙箱目录，路径回在结果 keptAt 里
 //   node scripts/sandbox.mjs --only=boot,sweep
 //   node scripts/sandbox.mjs --soak=30        # soak 轮数（默认 10，允许 1..200）
+//   node scripts/sandbox.mjs --mem-every=5    # soak 内存采样间隔（默认 max(1, floor(soak/20))）
 //   node scripts/sandbox.mjs --load-concurrency=16 --load-rounds=5   # load 加压
 //
 // 退出码：0 全过 / 1 有断言失败 / 2 环境或前置失败（fail-closed：assertIsolated() 抛错必须 2，
 // 不许「先跑跑看」）。
 //
+// soak 除了数活动句柄，还采 `process.memoryUsage()` 的 heapUsed/RSS 并做「前 1/4 中位数 vs
+// 后 1/4 中位数」的趋势判定（`memoryVerdict()`，纯函数、可单测，阈值见 MEMSOAK_ABS/MEMSOAK_REL）。
+// 阈值刻意宽：V8 的 GC 时机不确定，宁可漏报也不让压测结果「看心情变红」；它**不**是泄漏的
+// 精确定量（见 docs/sandbox-testing.md「soak 的内存基线」）。
+//
 // 红线（本文件自己遵守）：只读真 `~/.dsh`（snapshotRealState / verifyRealStateUnchanged
 // 快照比对）；除 127.0.0.1 loopback 外不建任何网络；插件只经真 `apply()` 进来，不 import
 // `lib/ssh.js`；不碰 `scripts/sandbox-env.mjs` / `scripts/sandbox-host.mjs` 的语义。
-import { existsSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, realpathSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import {
   createSandbox,
@@ -58,6 +65,19 @@ const REQUEST_TIMEOUT_MS = 5000
 const SETTLE_MS = 150
 /** soak 每轮 close() 之后的 settle 窗口（同上，给每轮的 detached 工作留出落盘时间）。 */
 const SOAK_SETTLE_MS = 120
+/**
+ * soak 内存基线的失败阈值：**两条同时满足**才判泄漏。
+ *   - `MEMSOAK_ABS`（24 MiB）：heapUsed 尾部中位数比头部中位数涨了这么多以上；
+ *   - `MEMSOAK_REL`（0.5，即 50%）：相对头部中位数的增长比例也超过它。
+ * 为什么必须这么宽：V8 的 GC 时机不确定，同一段代码不同次跑 heapUsed 能差十几 MiB；
+ * 阈值宽到常规运行永不误红，宁可漏报也不制造「压测绿不绿看心情」。这不是泄漏的精确定量。
+ */
+export const MEMSOAK_ABS = 24 * 1024 * 1024
+export const MEMSOAK_REL = 0.5
+/** 取「前 1/4 采样 / 后 1/4 采样」做中位数比较：单点噪声不参与判定。 */
+const MEM_QUARTERS = 4
+/** `--mem-every` 默认值 = max(1, floor(soak 轮数 / 20))：10 轮 → 每轮；200 轮 → 每 10 轮 20 个点。 */
+const DEFAULT_MEM_EVERY_DIVISOR = 20
 /** dwell：静置观察窗。 */
 const DWELL_MS = 1500
 /**
@@ -68,7 +88,7 @@ const DWELL_MS = 1500
 const KNOWN_STATE_JITTER = /^~ state\.json \((?:mtime|size \d+ → \d+)\)$/u
 
 const USAGE = `用法: node scripts/sandbox.mjs [--json] [--keep] [--only=<phase,...>] [--soak=<N>]
-       [--load-concurrency=<N>] [--load-rounds=<N>]
+       [--load-concurrency=<N>] [--load-rounds=<N>] [--mem-every=<N>]
 
 phase（按顺序）: ${PHASE_NAMES.join(', ')}
   env       一次性临时沙箱 + env 隔离判定 + 真环境只读快照
@@ -76,9 +96,13 @@ phase（按顺序）: ${PHASE_NAMES.join(', ')}
   sweep     枚举 web 载体 GET 路由逐条 fetch，断言没有 5xx
   parity    同一路由再用 connection 载体发一次，断言状态码相同
   load      并发 GET 洪泛 + 双载体并发一致 + 注册/注销竞态，断言无 5xx/无 fatal/无竞态
-  soak      反复 apply → 请求 → close，断言资源计数回到基线 ±1
+  soak      反复 apply → 请求 → close，断言资源计数回到基线 ±1，且内存无趋势性增长
   dwell     静置 ${DWELL_MS}ms 后 fatal / transportErrors 仍为空
   teardown  close → restore → dispose → 真环境零改动（核心证据）
+
+  --soak=<N>         soak 轮数，1..${MAX_SOAK_CYCLES}（默认 ${DEFAULT_SOAK_CYCLES}）
+  --mem-every=<N>    soak 内存采样间隔（每 N 轮采一次 heapUsed/RSS），
+                     默认 max(1, floor(soak/${DEFAULT_MEM_EVERY_DIVISOR}))
 
 退出码: 0 全过 / 1 断言失败 / 2 环境或前置失败（fail-closed）`
 
@@ -145,6 +169,7 @@ function parseArgs(argv) {
     keep: false,
     only: null,
     soak: DEFAULT_SOAK_CYCLES,
+    memEvery: null, // null = 按 soak 轮数自动取（见 resolveMemEvery）
     loadConcurrency: DEFAULT_LOAD_CONCURRENCY,
     loadRounds: DEFAULT_LOAD_ROUNDS,
     help: false
@@ -171,6 +196,13 @@ function parseArgs(argv) {
         throw new UsageError(`--soak 需要 1..${MAX_SOAK_CYCLES} 的整数，收到 ${JSON.stringify(text)}`)
       }
       opts.soak = cycles
+    } else if (raw.startsWith('--mem-every=')) {
+      const text = raw.slice('--mem-every='.length)
+      const value = Number(text)
+      if (!Number.isInteger(value) || value < 1 || value > MAX_SOAK_CYCLES) {
+        throw new UsageError(`--mem-every 需要 1..${MAX_SOAK_CYCLES} 的整数，收到 ${JSON.stringify(text)}`)
+      }
+      opts.memEvery = value
     } else if (raw.startsWith('--load-concurrency=')) {
       const text = raw.slice('--load-concurrency='.length)
       const value = Number(text)
@@ -235,6 +267,85 @@ function resourceDelta(before, after) {
     if (change !== 0) delta[kind] = change
   }
   return delta
+}
+
+// ---------------------------------------------------------------------------
+// soak 的内存基线判定（纯函数；单测直接 import，不要复制这里的逻辑）
+// ---------------------------------------------------------------------------
+
+/** 中位数：空数组返回 0（调用方先用 samples 数量判断有没有可比的数据）。偶数个取中间两个均值。 */
+export function median(values) {
+  const list = Array.isArray(values) ? values.filter((value) => Number.isFinite(value)) : []
+  if (list.length === 0) return 0
+  const sorted = [...list].sort((a, b) => a - b)
+  const middle = Math.floor(sorted.length / 2)
+  return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
+/** `--mem-every` 的生效值：显式给了就用它，否则 max(1, floor(cycles/20))。 */
+export function resolveMemEvery(cycles, requested) {
+  if (Number.isInteger(requested) && requested > 0) return requested
+  const total = Number.isInteger(cycles) && cycles > 0 ? cycles : 1
+  return Math.max(1, Math.floor(total / DEFAULT_MEM_EVERY_DIVISOR))
+}
+
+/**
+ * 采样点（1-based 的 cycle 序号）：每 `memEvery` 轮采一次 —— 第 N 个 cycle 结束后采。
+ * `--soak=8 --mem-every=4` → [4, 8]，即 2 个采样点（判定至少要 2 个点才有趋势可言）。
+ */
+export function memSampleCycles(cycles, memEvery) {
+  const total = Number.isInteger(cycles) && cycles > 0 ? cycles : 0
+  const step = resolveMemEvery(total, memEvery)
+  const points = []
+  for (let cycle = 1; cycle <= total; cycle += 1) {
+    if (cycle % step === 0) points.push(cycle)
+  }
+  return points
+}
+
+/**
+ * 内存趋势判定（纯函数，单测喂合成采样）。
+ *
+ * `samples`：`[{heapUsed, rss}, ...]`，按 cycle 升序（只留数字，不持有 memoryUsage() 返回对象）。
+ * 取**前 1/4 采样**与**后 1/4 采样**（各至少 1 个点）的 heapUsed 中位数比较，避开单点噪声；
+ * 两条阈值**同时**满足才判泄漏：
+ *   1. `growthBytes > MEMSOAK_ABS`（24 MiB 绝对量）；
+ *   2. `growthRatio > MEMSOAK_REL`（相对头部中位数 50%）。
+ * 采样点 < 2 时没有趋势可言（`samples` 会报出来），一律不判泄漏。
+ */
+export function memoryVerdict(samples) {
+  const heap = []
+  const rss = []
+  for (const sample of Array.isArray(samples) ? samples : []) {
+    if (Number.isFinite(sample?.heapUsed) && Number.isFinite(sample?.rss)) {
+      heap.push(sample.heapUsed)
+      rss.push(sample.rss)
+    }
+  }
+  const count = heap.length
+  const quarter = Math.max(1, Math.ceil(count / MEM_QUARTERS))
+  // 取整到字节：中位数在偶数窗口下是 x.5，取整后 base/tail/growth 才自洽（growth = tail - base）。
+  const base = count > 0 ? Math.round(median(heap.slice(0, quarter))) : 0
+  const tail = count > 0 ? Math.round(median(heap.slice(-quarter))) : 0
+  const rssBase = count > 0 ? Math.round(median(rss.slice(0, quarter))) : 0
+  const rssTail = count > 0 ? Math.round(median(rss.slice(-quarter))) : 0
+  const growthBytes = tail - base
+  const growthRatio = base > 0 ? growthBytes / base : 0
+  const leak = count >= 2 && growthBytes > MEMSOAK_ABS && growthRatio > MEMSOAK_REL
+  return { samples: count, base, tail, growthBytes, growthRatio, rssBase, rssTail, leak }
+}
+
+/** `memoryVerdict()` 结果 → `--json` 的 `soak.memory`（全是数字，字段名按文档 §2）。 */
+export function memoryReport(verdict) {
+  return {
+    base: verdict.base,
+    tail: verdict.tail,
+    growthBytes: verdict.growthBytes,
+    growthRatio: verdict.growthRatio,
+    rssBase: verdict.rssBase,
+    rssTail: verdict.rssTail,
+    samples: verdict.samples
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -746,11 +857,23 @@ async function runLoad(state) {
 async function runSoak(state) {
   const host = requireHost(state)
   const cycles = state.opts.soak
+  // 内存采样间隔：默认 max(1, floor(cycles/20))；采样点序列与判定都是可导出的纯函数
+  // （memSampleCycles / memoryVerdict），单测直接喂合成数据，不复制逻辑。
+  const memEvery = resolveMemEvery(cycles, state.opts.memEvery)
   // 基线在 soak 开始时取：sweep/parity 用 connection:close 收干净了，boot 宿主还剩
   // 自己的 TCPServerWrap，属于「稳态」，不该被算成泄漏。
   await sleep(SOAK_SETTLE_MS)
   const baseline = countResources()
-  const soak = { cycles, baseline, leaks: [], release: null, sequence: [] }
+  const soak = {
+    cycles,
+    memEvery,
+    baseline,
+    leaks: [],
+    release: null,
+    sequence: [],
+    // 只留数字：绝不把 memoryUsage() 返回的对象留在数组里（那本身就是一块常驻内存）。
+    memSamples: []
+  }
   state.soak = soak
   let completed = 0
 
@@ -771,6 +894,11 @@ async function runSoak(state) {
       await sleep(SOAK_SETTLE_MS)
     }
     completed += 1
+    // 采样点放在 settle 之后：本轮 detached 的落盘/回收都发生过了，数字才代表「稳态」。
+    if ((index + 1) % memEvery === 0) {
+      const usage = process.memoryUsage()
+      soak.memSamples.push({ cycle: index + 1, heapUsed: usage.heapUsed, rss: usage.rss })
+    }
     const after = countResources()
     const delta = resourceDelta(before, after)
     soak.sequence.push({ cycle: index + 1, before, after })
@@ -799,13 +927,35 @@ async function runSoak(state) {
     routesAfterClose: 0,
     effectsDisposed: 'all'
   }
+  // 内存趋势判定：中位数 + 双阈值（见 memoryVerdict 注释与 docs/sandbox-testing.md）。
+  // `soak.memory` 无论 pass/fail 都进 --json 与 detail，人可以直接看绝对值和趋势。
+  const verdict = memoryVerdict(soak.memSamples)
+  soak.memory = memoryReport(verdict)
+  const memText = `mem=${JSON.stringify(soak.memory)}`
   if (soak.leaks.length > 0) {
     throw new PhaseError(
       `soak 有 ${soak.leaks.length} 轮超出基线 ±1 或释放不全: ${JSON.stringify(soak.leaks)}；` +
-        `计数序列: ${JSON.stringify(soak.sequence)}`
+        `计数序列: ${JSON.stringify(soak.sequence)}；${memText}`
     )
   }
-  return `cycles=${completed} baseline=${JSON.stringify(baseline)} leaks=0 release=clean`
+  if (verdict.leak) {
+    // 只在「绝对量 + 相对量」两条同时满足时红：V8 的 GC 时机不确定，宽阈值宁可漏报。
+    const memLeak = {
+      baseMedian: verdict.base,
+      tailMedian: verdict.tail,
+      growthBytes: verdict.growthBytes,
+      growthRatio: verdict.growthRatio
+    }
+    throw new PhaseError(
+      `soak 内存趋势疑似泄漏（前 1/4 中位数 vs 后 1/4 中位数，双阈值 MEMSOAK_ABS=` +
+        `${MEMSOAK_ABS} bytes（${MEMSOAK_ABS / 1024 / 1024} MiB）且 MEMSOAK_REL=${MEMSOAK_REL} 同时超限）: ` +
+        `${memText} memLeak=${JSON.stringify(memLeak)}`
+    )
+  }
+  return (
+    `cycles=${completed} baseline=${JSON.stringify(baseline)} leaks=0 release=clean ` +
+    `memEvery=${memEvery} ${memText}`
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,9 +1203,10 @@ function formatHuman(report) {
     )
   }
   if (report.soak) {
+    const mem = report.soak.memory ? ` mem=${JSON.stringify(report.soak.memory)}` : ''
     lines.push(
       `soak    : cycles=${report.soak.cycles} baseline=${JSON.stringify(report.soak.baseline)} ` +
-        `leaks=${report.soak.leaks?.length ?? 0}`
+        `leaks=${report.soak.leaks?.length ?? 0}${mem}`
     )
   }
   if (report.realState) {
@@ -1097,7 +1248,7 @@ function publicReport(state, startedAt, exitCode, phases = []) {
           closedHang: [],
           races: []
         },
-    soak: state.soak ?? { cycles: 0, baseline: {}, leaks: [] },
+    soak: state.soak ?? { cycles: 0, baseline: {}, leaks: [], memEvery: null, memSamples: [], memory: null },
     realState: state.realState
   }
   if (state.opts?.keep && state.sandbox?.root) report.keptAt = state.sandbox.root
@@ -1156,6 +1307,38 @@ async function main() {
   return exitCode
 }
 
-const exitCode = await main()
-// 显式 exit：所有句柄都已在 teardown/兜底里收掉；用退出码而不是自然退出来保证 CI 语义。
-process.exit(exitCode)
+/**
+ * 本文件既是入口脚本，又被单测 import 取纯函数（`memoryVerdict`/`memSampleCycles` 等）。
+ * 只有「真的作为入口被执行」时才跑 main()。比较同时用字面路径与 realpath，Windows 上再
+ * 归一大小写 —— 否则短名/大小写差异会把入口误判成「被 import」而**静默跳过整套 phase**，
+ * 那会变成一条假绿（比什么都糟）。
+ */
+function isMainModule() {
+  const entry = process.argv[1]
+  if (!entry) return false
+  const forms = (target) => {
+    const list = []
+    for (const candidate of [target]) {
+      try {
+        list.push(resolve(candidate))
+      } catch {
+        // 不可解析的形态跳过，其余形态继续参与比较。
+      }
+      try {
+        list.push(resolve(realpathSync.native(candidate)))
+      } catch {
+        // 路径不存在时只保留字面形态。
+      }
+    }
+    return list.map((item) => (process.platform === 'win32' ? item.toLowerCase() : item))
+  }
+  const self = forms(fileURLToPath(import.meta.url))
+  const argv = forms(entry)
+  return self.some((item) => argv.includes(item))
+}
+
+if (isMainModule()) {
+  const exitCode = await main()
+  // 显式 exit：所有句柄都已在 teardown/兜底里收掉；用退出码而不是自然退出来保证 CI 语义。
+  process.exit(exitCode)
+}

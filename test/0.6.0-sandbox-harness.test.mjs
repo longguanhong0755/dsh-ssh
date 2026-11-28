@@ -26,6 +26,7 @@
 // Run: node --test --test-reporter=tap test/0.6.0-sandbox-harness.test.mjs
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
@@ -40,6 +41,13 @@ import {
   snapshotRealState,
   verifyRealStateUnchanged
 } from '../scripts/sandbox-env.mjs'
+import {
+  MEMSOAK_ABS,
+  MEMSOAK_REL,
+  memSampleCycles,
+  memoryVerdict,
+  resolveMemEvery
+} from '../scripts/sandbox.mjs'
 import { createFakeHost } from '../scripts/sandbox-host.mjs'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -827,4 +835,126 @@ test('D3 ctx.inject 拿不到服务时不回调，记录下来 resolved:false', 
       dispose()
     }
   })
+})
+
+// ---------------------------------------------------------------------------
+// E. soak 内存基线（W8-E）：慢漏检测。判定/采样点是 scripts/sandbox.mjs 导出的纯函数，
+//    这里直接 import 真实现，不复制逻辑；E3 起真 driver 验证 --json 形状与单行输出。
+// ---------------------------------------------------------------------------
+
+const MiB = 1024 * 1024
+
+/**
+ * 合成采样序列：入参是每个点期望的 heapUsed（MiB），rss 取 heap 的 3 倍 + 40 MiB 常数。
+ * 形状与 runSoak 里 push 的 `{cycle, heapUsed, rss}` 一致（只有数字，没有 memoryUsage 对象）。
+ */
+function syntheticSamples(heapMiB) {
+  return heapMiB.map((value, index) => ({
+    cycle: (index + 1) * 2,
+    heapUsed: Math.round(value * MiB),
+    rss: Math.round(value * MiB * 3 + 40 * MiB)
+  }))
+}
+
+test('E1 memoryVerdict：前 1/4 vs 后 1/4 中位数，双阈值同时满足才判泄漏', () => {
+  // ① 持平：12 个点都在 ~20 MiB 附近小幅波动 → 不泄漏。
+  const flatVerdict = memoryVerdict(syntheticSamples([20, 21, 19, 20, 22, 20, 19, 21, 20, 20, 21, 19]))
+  assert.equal(flatVerdict.samples, 12)
+  assert.equal(flatVerdict.leak, false, `持平时不该判泄漏: ${JSON.stringify(flatVerdict)}`)
+
+  // ② 抖动大但尾部中位数没长：中间有 90/88/85 MiB 的尖峰，前 1/4 与后 1/4 的中位数仍相近。
+  //    这条是「不许因为 Windows/GC 抖动就红」的直接锁。
+  const jitteryVerdict = memoryVerdict(syntheticSamples([20, 90, 21, 85, 70, 25, 22, 88, 20, 23, 21, 24]))
+  assert.equal(jitteryVerdict.leak, false, `单点尖峰不该判泄漏: ${JSON.stringify(jitteryVerdict)}`)
+  assert.ok(
+    jitteryVerdict.growthBytes < MEMSOAK_ABS,
+    `尾部中位数没长，growthBytes 应远小于绝对阈值: ${jitteryVerdict.growthBytes}`
+  )
+
+  // ③ 尾部大涨：50 MiB → 100 MiB（增长 50 MiB = 1.0 倍），两条阈值都超 → 泄漏。
+  const risingVerdict = memoryVerdict(syntheticSamples([50, 50, 51, 50, 60, 70, 80, 90, 99, 100, 100, 100]))
+  assert.equal(risingVerdict.leak, true, `尾部 1.0 倍 / 50 MiB 增长必须判泄漏: ${JSON.stringify(risingVerdict)}`)
+  assert.equal(risingVerdict.base, 50 * MiB)
+  assert.equal(risingVerdict.tail, 100 * MiB)
+  assert.equal(risingVerdict.growthBytes, 50 * MiB)
+  assert.equal(risingVerdict.growthRatio, 1)
+
+  // ④ 只满足绝对阈值：涨 40 MiB，但基线 200 MiB → 比例 0.2 < 0.5 → 不泄漏。
+  const absoluteOnly = memoryVerdict(syntheticSamples([200, 200, 201, 200, 210, 220, 230, 235, 239, 240, 240, 240]))
+  assert.ok(absoluteOnly.growthBytes > MEMSOAK_ABS, `本例绝对量应超阈值: ${absoluteOnly.growthBytes}`)
+  assert.ok(absoluteOnly.growthRatio < MEMSOAK_REL)
+  assert.equal(absoluteOnly.leak, false, '只超绝对阈值、比例不够 → 不泄漏（两条同时满足才算）')
+
+  // ⑤ 只满足相对阈值：10 MiB → 30 MiB（2.0 倍）但只涨 20 MiB < 24 MiB → 不泄漏。
+  const relativeOnly = memoryVerdict(syntheticSamples([10, 10, 10, 11, 15, 20, 25, 28, 29, 30, 30, 30]))
+  assert.ok(relativeOnly.growthRatio > MEMSOAK_REL, `本例比例应超阈值: ${relativeOnly.growthRatio}`)
+  assert.ok(relativeOnly.growthBytes < MEMSOAK_ABS)
+  assert.equal(relativeOnly.leak, false, '只超相对阈值、绝对量不够 → 不泄漏（两条同时满足才算）')
+
+  // ⑥ 边界：没有采样 / 只有 1 个采样点时没有趋势可言，一律不判泄漏，且 growthBytes 是数字 0。
+  const emptyVerdict = memoryVerdict([])
+  assert.deepEqual(
+    { samples: emptyVerdict.samples, leak: emptyVerdict.leak, growthBytes: emptyVerdict.growthBytes },
+    { samples: 0, leak: false, growthBytes: 0 }
+  )
+  const singleVerdict = memoryVerdict(syntheticSamples([20]))
+  assert.equal(singleVerdict.samples, 1)
+  assert.equal(singleVerdict.leak, false, '只有 1 个采样点不许判泄漏')
+  assert.equal(singleVerdict.growthBytes, 0)
+
+  // RSS 与 heap 各自取中位数（只做记录，不参与泄漏判定）。
+  assert.equal(flatVerdict.rssBase, 20 * MiB * 3 + 40 * MiB)
+  assert.ok(Number.isFinite(flatVerdict.rssTail))
+})
+
+test('E2 采样点：--soak=8 --mem-every=4 → 2 个点；默认间隔 = max(1, floor(cycles/20))', () => {
+  // 显式 --mem-every 原样生效。
+  assert.equal(resolveMemEvery(8, 4), 4)
+  assert.deepEqual(memSampleCycles(8, 4), [4, 8], '--soak=8 --mem-every=4 应在第 4、8 轮各采一次')
+  assert.ok(memSampleCycles(8, 4).length >= 2, '判定至少要 2 个采样点')
+
+  // 默认值：10 轮 → 每轮（10 个点）；200 轮 → 每 10 轮（20 个点）。
+  assert.equal(resolveMemEvery(10, null), 1)
+  assert.equal(memSampleCycles(10, null).length, 10)
+  assert.equal(resolveMemEvery(200, null), 10)
+  assert.equal(memSampleCycles(200, null).length, 20)
+  assert.equal(memSampleCycles(200, 10).at(-1), 200, '最后一个采样点应落在末轮')
+
+  // 非法/缺失的显式间隔回退到默认公式，不抛错、不产生 0 或 NaN 个点。
+  assert.equal(resolveMemEvery(40, undefined), 2)
+  assert.equal(resolveMemEvery(40, 0), 2)
+  assert.equal(resolveMemEvery(40, -3), 2)
+  assert.deepEqual(memSampleCycles(0, 5), [])
+})
+
+test('E3 真 driver --soak=8 --mem-every=4 --json：stdout 单行、soak.memory 全是数字、samples=2', () => {
+  const run = spawnSync(
+    process.execPath,
+    ['scripts/sandbox.mjs', '--only=soak', '--soak=8', '--mem-every=4', '--json'],
+    { cwd: REPO_ROOT, encoding: 'utf8', timeout: 120000 }
+  )
+  assert.equal(
+    run.status,
+    0,
+    `driver 应 exit 0，实际 ${run.status}；stderr 末尾: ${String(run.stderr ?? '').slice(-2000)}`
+  )
+  const lines = String(run.stdout ?? '').trim().split('\n')
+  assert.equal(lines.length, 1, `--json 时 stdout 必须恰好一行，实际 ${lines.length} 行`)
+  const report = JSON.parse(lines[0])
+  assert.equal(report.ok, true)
+
+  const memory = report.soak?.memory
+  assert.ok(memory && typeof memory === 'object', `--json 必须有 soak.memory: ${JSON.stringify(report.soak)}`)
+  for (const key of ['base', 'tail', 'growthBytes', 'growthRatio', 'rssBase', 'rssTail', 'samples']) {
+    assert.equal(typeof memory[key], 'number', `soak.memory.${key} 必须是数字，实际 ${JSON.stringify(memory[key])}`)
+    assert.equal(Number.isFinite(memory[key]), true, `soak.memory.${key} 必须是有限数字`)
+  }
+  assert.equal(memory.samples, 2, '--soak=8 --mem-every=4 应采到 2 个点')
+  assert.equal(report.soak.memSamples.length, 2, '原始采样点也应进 --json（诊断用）')
+  assert.equal(report.soak.memEvery, 4)
+
+  const soakPhase = report.phases.find((phase) => phase.name === 'soak')
+  assert.equal(soakPhase?.status, 'pass', `soak phase 应 pass: ${JSON.stringify(soakPhase)}`)
+  assert.match(soakPhase.detail, /mem=\{/u, 'detail 里必须始终打印 mem= 绝对值（无论 pass/fail）')
+  assert.match(soakPhase.detail, /samples/u)
 })

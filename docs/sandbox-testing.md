@@ -2,8 +2,9 @@
 
 > 一句话：`node scripts/sandbox.mjs` 证明「插件在**完全虚拟的 dsh home** 里，能被假 DSH 宿主
 > 用真 `apply()` 启动、72 条路由真的走 loopback 应答、并发洪泛下无 5xx / 无 fatal / 无竞态、
-> 反复 Apply/Close 不泄漏、跑完开发机的真 `~/.dsh` 一个字节没变」；它**不证明**客户端渲染、
-> 真机 SSH、DSH 真实事件顺序，也**不是** OS 级沙箱。
+> 反复 Apply/Close 不泄漏（活动句柄回到基线 + 内存无趋势性增长）、跑完开发机的真 `~/.dsh` 一个
+> 字节没变」；它**不证明**客户端渲染、真机 SSH、DSH 真实事件顺序、内存的精确走势，也**不是**
+> OS 级沙箱。
 
 ## 1. 证明什么 / 不证明什么
 
@@ -24,6 +25,10 @@
 - 反复 `apply()` → 发请求 → `close()`（默认 10 轮，`--soak=30` 可加压）之后，活动句柄
   （`process.getActiveResourcesInfo()` 里的 `Timeout`/`TCPServerWrap`/`TCPSocketWrap` 等）
   回到基线 **±1**，且注册数 == 释放数（`close()` 后路由镜像归零、`ctx.effect` 全部 disposed）。
+- soak 期间每 N 轮（`--mem-every`）采一次 `process.memoryUsage()` 的 **heapUsed / RSS**，用
+  「前 1/4 采样中位数 vs 后 1/4 采样中位数」判趋势：只有**绝对量（24 MiB）与相对量（50%）
+  两条阈值同时超限**才判泄漏（见 §5.1）。无论 pass/fail，`detail` 与 `--json` 都带
+  `mem={base,tail,growthBytes,growthRatio,rssBase,rssTail,samples}` 绝对值，阈值没触发也能看趋势。
 - 静置 1.5s 后没有任何进程级 `fatal`（`unhandledRejection`/`uncaughtException`/监听器抛错）
   与 `transportErrors`。
 - 跑完真 `~/.dsh/ssh-remote` 零改动（见 §4），失败就红，不会 skip。
@@ -37,7 +42,10 @@
   真 DSH 的 service 就绪顺序、compose 生命周期都比假宿主复杂。
 - **不是 OS 级沙箱**：没有容器/虚拟机/ACL 隔离。同用户下的其它进程、`ssh`/`git` 等外部命令
   看到的仍是真文件系统；网络也不隔离。
-- 不覆盖非 GET 路由的写语义（当前 9 条 POST-only 路由被跳过，见 §6）。
+- **不覆盖非 GET 路由的写语义**（当前 9 条 POST-only 路由被跳过，见 §6）。
+- **不证明内存不涨**：soak 的内存判定刻意很宽（见 §5.1），只能抓住「每轮都在涨、涨到 24 MiB
+  以上且相对基线超过 50%」的明显慢漏，**不是**泄漏的精确定量。浏览器端、真机 SSH、真 DSH
+  运行时的内存都不在这个进程里，本命令一概不覆盖。
 
 ## 2. 怎么跑
 
@@ -49,6 +57,7 @@
 | `node scripts/sandbox.mjs --keep` | 保留沙箱目录，路径回在结果 `keptAt`，排查完手动删 |
 | `node scripts/sandbox.mjs --only=boot,sweep` | 只跑选中的 phase（env/teardown 会自动带上） |
 | `node scripts/sandbox.mjs --soak=30` | soak 轮数，1..200，默认 10 |
+| `node scripts/sandbox.mjs --mem-every=8` | soak 内存采样间隔：每 8 轮采一次 heapUsed/RSS；默认 `max(1, floor(soak/20))`，范围 1..200 |
 | `node scripts/sandbox.mjs --load-concurrency=16 --load-rounds=5` | load 加压：16 并发 × 5 轮（并发 1..32，轮数 1..200） |
 | `npm run sandbox:stress` | 压力档：`--soak=200 --load-concurrency=32 --load-rounds=5 --json`（见 §2.1） |
 
@@ -59,8 +68,15 @@
 `--json` 顶层字段：`ok`、`exitCode`、`durationMs`、`sandboxRoot`、`phases[{name,status,ms,detail}]`、
 `sweep{total,requests,ok,fail,statuses,results,skipped}`、`parity{checked,mismatched}`、
 `load{requests,concurrency,rounds,statuses,mixedParityMismatched,closedHang,races}`、
-`soak{cycles,baseline,leaks,release,sequence}`、`realState{ok,diffs,target,ignored,jitter}`；
-`--keep` 时另加 `keptAt`。`phases[].status` 只有 `pass`/`fail`/`skip` 三种。
+`soak{cycles,memEvery,baseline,leaks,release,sequence,memSamples,memory}`、
+`realState{ok,diffs,target,ignored,jitter}`；`--keep` 时另加 `keptAt`。`phases[].status` 只有
+`pass`/`fail`/`skip` 三种。
+
+`soak.memory` 全是数字：`base`/`tail`（前 1/4 与后 1/4 采样的 heapUsed 中位数，字节）、
+`growthBytes`（`tail - base`）、`growthRatio`（`growthBytes / base`）、`rssBase`/`rssTail`
+（同样口径的 RSS 中位数）、`samples`（采样点数）。`soak.memSamples` 是原始采样点
+（`[{cycle,heapUsed,rss}]`，只留数字），`soak.memEvery` 是实际生效的采样间隔；soak 没跑时
+`soak.memory` 为 `null`。语义见 §5.1。
 
 ### 2.1 三档测试档位（快 / 中 / 压）
 
@@ -76,13 +92,25 @@
 - **快速档**：`boot routes=72`；`sweep requests=63 ok=63 fail=0 statuses=200:13,400:10,404:13,405:27 skipped=9`；
   `parity checked=63 mismatched=0`；`load requests=189 concurrency=8 rounds=3
   statuses={200:39,400:30,404:39,405:81} races=0`；`soak cycles=10 baseline={"PipeWrap":1,"TCPServerWrap":1}
-  leaks=0 release=clean`；`realState ok=true`。
-- **中等档**：`soak cycles=30 leaks=0 release={cyclesRun:30,routesAfterClose:0,effectsDisposed:"all"}`；
-  `realState ok=true ignored=["state.json"] jitter=true`。
+  leaks=0 release=clean memEvery=1 mem={base:33434088,tail:24223304,growthBytes:-9210784,
+  growthRatio:-0.275,rssBase:106647552,rssTail:109731840,samples:10}`；`realState ok=true`。
+- **中等档**：`soak cycles=30 leaks=0 release={cyclesRun:30,routesAfterClose:0,effectsDisposed:"all"}
+  memEvery=1 mem={base:32888676,tail:27329316,growthBytes:-5559360,growthRatio:-0.169,
+  rssBase:107249664,rssTail:111151104,samples:30}`；`realState ok=true ignored=["state.json"] jitter=true`。
 - **压力档**：`load requests=315 concurrency=32 rounds=5 statuses={200:65,400:50,404:65,405:135}
   races=[] closedHang=[] mixedParityMismatched=[]`（315 = 63 × 5，状态码正好是 sweep 基线各 × 5）；
-  `soak cycles=200 ms=50439 leaks=[] release={cyclesRun:200,routesAfterClose:0,effectsDisposed:"all"}`；
+  `soak cycles=200 ms=50439 leaks=[] release={cyclesRun:200,routesAfterClose:0,effectsDisposed:"all"}
+  memEvery=8 mem={base:25387824,tail:43315280,growthBytes:17927456,growthRatio:0.706,
+  rssBase:110776320,rssTail:120958976,samples:25}`；
   `realState ok=true ignored=["state.json"] jitter=true attempts=2 firstAttemptDiffs=["~ state.json (mtime)"]`。
+
+三档的 `memEvery` 默认都按 `max(1, floor(soak/20))` 算（10/30 轮 → 每轮；200 轮 → 每 10 轮），
+所以采样点数不同：快速档 10 点、中等档 30 点、压力档默认 20 点。表里压力档的 `mem=` 数字来自
+本机实测的 `node scripts/sandbox.mjs --soak=200 --mem-every=8 --json`（25 个点），不传
+`--mem-every` 的 `npm run sandbox:stress` 是每 10 轮一次（20 点），数字会略有不同。注意压力档
+那次 **heap 尾部中位数比头部涨了 17,927,456 字节（17.1 MiB、0.706 倍）**：比例超了 0.5 但绝对量
+没到 24 MiB，**双阈值不同时满足 → 判 pass**。这正是刻意的取舍（见 §5.1），原始绝对值照样打印
+出来供人判断。
 
 选档规则：**默认跑快速档**；动过共享状态/生命周期代码再跑中等档；动过连接池、定时器、并发路径，
 或准备合并/发布时跑压力档。压力档只是把同一批断言跑得更久、并发更高——它不替代快速档，也不替代真机验收。
@@ -164,11 +192,55 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
    `host.transportErrors` 为空、每轮状态码与基线一致。任一不满足即 fail，不因 Windows 抖动放宽。
 6. `soak` —— 每轮建新假宿主 → `apply` → health/未知路径/connection health → `close`，比对轮前轮后
    活动句柄计数（任一 kind 超过 ±1 即泄漏）；同时断言 `close()` 后路由镜像归零、effect 全部
-   disposed、无 fatal。任一轮失败打出该轮 delta 与整串计数序列。
+   disposed、无 fatal。每 N 轮还采一次 `heapUsed`/`RSS` 做趋势判定（见 §5.1）。任一轮失败打出
+   该轮 delta 与整串计数序列，内存失败另打 `mem=`/`memLeak=` 绝对值。
 7. `dwell` —— 静置 1.5s（给 detached 定时器/落盘机会）后，假宿主 `fatal` 与 `transportErrors`
    必须仍为空。
 8. `teardown` —— `close()` → settle → `restore()` → `dispose()` → 真环境零改动比对；额外检查
    `%TEMP%` 无 `dsh-ssh-sandbox-*` 残骸（`--keep` 除外）、进程级监听回到基线。**失败必须 fail**。
+
+### 5.1 soak 的内存基线（慢漏检测）
+
+soak 除了数句柄，还看**内存趋势**。这是单测抓不到、而「跑几小时开始报错/OOM」最典型的那类问题；
+它也是本命令里**唯一一条带容差**的断言，所以口径必须写死在这里。
+
+**测什么**：每个采样点（第 N 轮 `close()` + settle 之后）读一次 `process.memoryUsage()` 的
+`heapUsed` 与 `rss`，**只留数字**（不保留 `memoryUsage()` 返回对象，那本身就是一块常驻内存）。
+采样间隔 `--mem-every`，默认 `max(1, floor(soak 轮数 / 20))`：10 轮 → 每轮（10 个点），200 轮
+→ 每 10 轮（20 个点）。**不加 `--expose-gc`**：驱动保持 `node scripts/sandbox.mjs` 直接可跑，
+只看原始数字，不主动干扰 V8。
+
+**怎么判**（`scripts/sandbox.mjs` 导出的纯函数 `memoryVerdict(samples)`，单测直接 import 真实现）：
+
+1. 取采样序列**前 1/4** 与**后 1/4**（各至少 1 个点）的 `heapUsed` **中位数**：`base` / `tail`。
+   用中位数 + 两端分位而不是首尾单点，单个尖峰（GC 没跑、临时缓冲）不会直接判红。
+2. `growthBytes = tail - base`，`growthRatio = growthBytes / base`。
+3. **只有两条同时满足才判泄漏**：`growthBytes > 24 MiB`（`MEMSOAK_ABS`）**且**
+   `growthRatio > 0.5`（`MEMSOAK_REL`）。泄漏时 soak phase **fail**，`detail` 里带
+   `memLeak={baseMedian,tailMedian,growthBytes,growthRatio}`；不泄漏时带 `mem={...}` 且 pass。
+4. 采样点 < 2（例如句柄泄漏提前中断）没有趋势可言：`samples` 会报出来，**不判泄漏**。
+5. RSS 的 `rssBase`/`rssTail` **只记录、不判定**：RSS 受分配器与页面回收影响更大，拿来判定更
+   容易误红；它是给人看的复核值。
+
+**为什么阈值必须这么宽**：V8 的 GC 时机不确定，同一段代码不同次跑 heapUsed 能差十几 MiB；
+阈值必须宽到常规运行**永不误红**。宁可漏报，也不要制造「压测绿不绿看心情」——那比不测更糟
+（人开始忽略红灯之后，所有断言都等于没有）。所以 24 MiB / 50% 是一条**下限报警线**，不是
+精度承诺。
+
+**字段**（`detail` 与 `--json` 都有）：`base`/`tail`（heapUsed 中位数，字节）、`growthBytes`、
+`growthRatio`、`rssBase`/`rssTail`（RSS 中位数）、`samples`（采样点数）；`--json` 里还有原始
+`soak.memSamples=[{cycle,heapUsed,rss}]` 与实际生效的 `soak.memEvery`。**无论 pass/fail 都打印
+绝对值**——阈值没触发时，「基数在涨但还没到线」这种信息只有绝对值看得出来（压力档实测就是
+heap 涨 17.1 MiB / 0.706 倍、绝对量没过 24 MiB，判 pass，见 §2.1）。
+
+**不证明什么**：
+
+- **不证明浏览器端内存**：`lib/client/**` 在另一个进程里跑，本命令一次都没执行客户端代码。
+- **不证明真机/真 DSH 运行时的内存**：没有真 SSH 连接、没有真 DSH 服务生命周期、没有长轮询。
+- **不是泄漏的精确定量**：阈值宽 → **会漏报**小慢漏；它只能回答「有没有明显到 24 MiB + 50%
+  的趋势」。要更细的定量得靠 `--soak=200` 长跑 + 人工看 `soak.memSamples` 趋势，或用专门的
+  堆快照工具。
+- **不证明「跑几小时不会 OOM」**：一次 soak 最多 200 轮、约 50s，长时间漂移不在覆盖范围内。
 
 ## 6. 已知边界 / 残余
 
@@ -188,6 +260,14 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
 - `soak` 的活动句柄基线取自 soak 开始时（sweep/parity 用 `connection: close` 收干净，不留下
   keep-alive 空闲 socket 污染基线）。若本机有别的进程抖动，计数可能 ±1，属于允许范围的上限；
   连续多轮单向增长才算泄漏。
+- `soak` 的内存判定是**宽阈值防抖**，不是泄漏定量（§5.1）：存在真实但缓慢的堆增长时它会
+  **漏报**。本机 200 轮实测 heap 尾部中位数涨了 17.1 MiB（0.706 倍）照样判 pass，因为绝对量没到
+  24 MiB；看到 `mem=` 里 `growthBytes`/`growthRatio` 持续为正且 `rssTail` 单调上行时，应手工跑
+  更长 soak（`--soak=200 --mem-every=5`）复看趋势，不要因为「判 pass」就当作内存没问题。
+- 内存采样点的数量取决于 `--mem-every` 与 `--soak`：soak 因句柄泄漏提前中断时可能一个点都
+  没采到，此时 `soak.memory.samples=0`（不判泄漏，因为无从判断），不当成「内存通过」的证明。
+- 内存数字受**同时运行的其它进程**影响（本机并行跑测试/构建会抬高 heap 与 RSS）；同一台机器
+  上新旧两次绝对值不可直接对比，趋势判定只用同一次运行内的前/后分位。
 - `load` 的并发全部在**假宿主进程内**：web 侧走 `127.0.0.1` loopback，桌面侧走进程内
   `Request`/`Response`，**没有任何 SSH 连接、没有真设备**。它证明「路由与共享状态在并发下不炸、
   两个载体并发一致、关闭即拒」，**不证明**真机并发下的 SSH 连接池行为。关闭后的探测也只在
@@ -208,5 +288,6 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
 - `scripts/sandbox.mjs` —— 本命令的驱动（八个 phase + 退出码 + JSON 报告）。
 - `scripts/sandbox-env.mjs` —— 环境隔离层（一次性沙箱、`assertIsolated()`、真环境快照比对）。
 - `scripts/sandbox-host.mjs` —— 假 DSH 宿主（真 loopback + 进程内 connection 载体 + `ctx` 动词）。
-- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（28 例）。
+- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（31 例；含 W8-E 的 3 例 soak 内存基线：
+  `memoryVerdict` 双阈值判定、采样点公式、真 driver 的 `--json` 形状）。
 - `package.json` —— `sandbox` / `sandbox:soak` / `sandbox:stress` / `check:fire` 四个脚本行。
