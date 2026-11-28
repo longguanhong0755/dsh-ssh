@@ -1,9 +1,9 @@
 # 虚拟环境测试（一条命令跑完）
 
 > 一句话：`node scripts/sandbox.mjs` 证明「插件在**完全虚拟的 dsh home** 里，能被假 DSH 宿主
-> 用真 `apply()` 启动、72 条路由真的走 loopback 应答、反复 Apply/Close 不泄漏、跑完开发机的
-> 真 `~/.dsh` 一个字节没变」；它**不证明**客户端渲染、真机 SSH、DSH 真实事件顺序，也**不是**
-> OS 级沙箱。
+> 用真 `apply()` 启动、72 条路由真的走 loopback 应答、并发洪泛下无 5xx / 无 fatal / 无竞态、
+> 反复 Apply/Close 不泄漏、跑完开发机的真 `~/.dsh` 一个字节没变」；它**不证明**客户端渲染、
+> 真机 SSH、DSH 真实事件顺序，也**不是** OS 级沙箱。
 
 ## 1. 证明什么 / 不证明什么
 
@@ -14,6 +14,13 @@
 - web 载体登记了 **72** 条路由，其中 **63** 条可 GET 的走真 `http`（`127.0.0.1`，系统分配端口）
   应答，**没有 5xx**。
 - 同一批路由再用桌面载体（`connection.fetch`，进程内 `Request`/`Response`）打一遍，状态码相同。
+- **并发洪泛无 5xx / 无 fatal / 无竞态**：把 63 条 GET 路由按 `--load-concurrency`（默认 8，
+  上限 32）连打 `--load-rounds`（默认 3）轮（默认 189 次路由命中），每轮每条路由的状态码与
+  `sweep` 基线**逐条一致**（同一路由不同轮给不同答案就是竞态证据）；其中最后一轮**同时**用
+  web（`fetch`）与桌面（`connection.fetch`）两个载体并发打同一批路由，断言两侧状态码一致。
+- **注册/注销竞态**：5 轮 `apply` → 立刻并发打 5 条 → `close` → 再打同 5 条；断言无 fatal、
+  无 `transportErrors`，关闭后只接受**连接被拒/404**（500 或挂起都算失败，挂起由 2s 超时兜底
+  并标 `closed-hang`）。
 - 反复 `apply()` → 发请求 → `close()`（默认 10 轮，`--soak=30` 可加压）之后，活动句柄
   （`process.getActiveResourcesInfo()` 里的 `Timeout`/`TCPServerWrap`/`TCPSocketWrap` 等）
   回到基线 **±1**，且注册数 == 释放数（`close()` 后路由镜像归零、`ctx.effect` 全部 disposed）。
@@ -36,12 +43,13 @@
 
 | 命令 | 用途 |
 | --- | --- |
-| `node scripts/sandbox.mjs` / `npm run sandbox` | 全套 7 个 phase，人读输出（stdout 是报告） |
+| `node scripts/sandbox.mjs` / `npm run sandbox` | 全套八个 phase，人读输出（stdout 是报告） |
 | `node scripts/sandbox.mjs --json` | stdout **恰好一行** JSON，给 CI 解析；诊断信息全走 stderr |
 | `npm run sandbox:soak` | `--soak=30 --json`，加压版 |
 | `node scripts/sandbox.mjs --keep` | 保留沙箱目录，路径回在结果 `keptAt`，排查完手动删 |
 | `node scripts/sandbox.mjs --only=boot,sweep` | 只跑选中的 phase（env/teardown 会自动带上） |
 | `node scripts/sandbox.mjs --soak=30` | soak 轮数，1..200，默认 10 |
+| `node scripts/sandbox.mjs --load-concurrency=16 --load-rounds=5` | load 加压：16 并发 × 5 轮（并发 1..32，轮数 1..200） |
 
 退出码：**0** 全过；**1** 有断言失败（5xx、双载体不一致、泄漏、fatal、真环境被改）；
 **2** 环境或前置失败 —— fail-closed：`createSandbox`/`installEnv`/`assertIsolated()` 抛错、
@@ -49,6 +57,7 @@
 
 `--json` 顶层字段：`ok`、`exitCode`、`durationMs`、`sandboxRoot`、`phases[{name,status,ms,detail}]`、
 `sweep{total,requests,ok,fail,statuses,results,skipped}`、`parity{checked,mismatched}`、
+`load{requests,concurrency,rounds,statuses,mixedParityMismatched,closedHang,races}`、
 `soak{cycles,baseline,leaks,release,sequence}`、`realState{ok,diffs,target,ignored,jitter}`；
 `--keep` 时另加 `keptAt`。`phases[].status` 只有 `pass`/`fail`/`skip` 三种。
 
@@ -109,12 +118,22 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
    400/404/405 是预期拒绝，非 GET 路由跳过并记 `skipped` 原因。
 4. `parity` —— 每条 sweep 成功的路由再用 `host.connectionFetch('/api' + path)` 发一次，
    断言**状态码相同**，不一致就列出两侧码。
-5. `soak` —— 每轮建新假宿主 → `apply` → health/未知路径/connection health → `close`，比对轮前轮后
+5. `load` —— 三条一起：
+   - **并发洪泛**：63 条 GET 路由按 `--load-concurrency`（默认 8）并发跑 `--load-rounds`
+     轮（默认 3），每条带 `AbortSignal.timeout(5000)` + `connection: close`；每轮每条路由的
+     状态码与 `sweep` 基线逐条比对（不同轮给不同答案 → `races`，即竞态证据）。
+   - **双载体并发一致**：最后一轮同一条路由**同时**用 web `fetch` 与
+     `host.connectionFetch('/api' + path)` 打，两侧状态码必须相同（`mixedParityMismatched`）。
+   - **注册/注销竞态**：5 轮 `apply` → 立刻并发打 5 条 → `close` → 再打同 5 条；关闭后只能是
+     连接被拒/404，`500`/`200`/挂起都记进 `closedHang`（挂起由 2s 超时兜底）。
+   四条硬断言：**无 5xx**（打印 `path + status + body 前 200 字符`）、`host.fatal` 为空、
+   `host.transportErrors` 为空、每轮状态码与基线一致。任一不满足即 fail，不因 Windows 抖动放宽。
+6. `soak` —— 每轮建新假宿主 → `apply` → health/未知路径/connection health → `close`，比对轮前轮后
    活动句柄计数（任一 kind 超过 ±1 即泄漏）；同时断言 `close()` 后路由镜像归零、effect 全部
    disposed、无 fatal。任一轮失败打出该轮 delta 与整串计数序列。
-6. `dwell` —— 静置 1.5s（给 detached 定时器/落盘机会）后，假宿主 `fatal` 与 `transportErrors`
+7. `dwell` —— 静置 1.5s（给 detached 定时器/落盘机会）后，假宿主 `fatal` 与 `transportErrors`
    必须仍为空。
-7. `teardown` —— `close()` → settle → `restore()` → `dispose()` → 真环境零改动比对；额外检查
+8. `teardown` —— `close()` → settle → `restore()` → `dispose()` → 真环境零改动比对；额外检查
    `%TEMP%` 无 `dsh-ssh-sandbox-*` 残骸（`--keep` 除外）、进程级监听回到基线。**失败必须 fail**。
 
 ## 6. 已知边界 / 残余
@@ -135,6 +154,10 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
 - `soak` 的活动句柄基线取自 soak 开始时（sweep/parity 用 `connection: close` 收干净，不留下
   keep-alive 空闲 socket 污染基线）。若本机有别的进程抖动，计数可能 ±1，属于允许范围的上限；
   连续多轮单向增长才算泄漏。
+- `load` 的并发全部在**假宿主进程内**：web 侧走 `127.0.0.1` loopback，桌面侧走进程内
+  `Request`/`Response`，**没有任何 SSH 连接、没有真设备**。它证明「路由与共享状态在并发下不炸、
+  两个载体并发一致、关闭即拒」，**不证明**真机并发下的 SSH 连接池行为。关闭后的探测也只在
+  `127.0.0.1` 上做，连接被拒本身就是预期结果之一。
 
 ## 7. 加新 phase / 新断言的规矩
 
@@ -148,8 +171,8 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
 
 ## 8. 相关文件
 
-- `scripts/sandbox.mjs` —— 本命令的驱动（7 个 phase + 退出码 + JSON 报告）。
+- `scripts/sandbox.mjs` —— 本命令的驱动（八个 phase + 退出码 + JSON 报告）。
 - `scripts/sandbox-env.mjs` —— 环境隔离层（一次性沙箱、`assertIsolated()`、真环境快照比对）。
 - `scripts/sandbox-host.mjs` —— 假 DSH 宿主（真 loopback + 进程内 connection 载体 + `ctx` 动词）。
-- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（25 例）。
+- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（28 例）。
 - `package.json` —— `sandbox` / `sandbox:soak` / `check:fire` 三个脚本行。

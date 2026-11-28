@@ -1,5 +1,5 @@
 // 一条命令的「完全虚拟环境」测试驱动：把 sandbox-env（环境隔离层）与 sandbox-host
-// （假 DSH 宿主 + 真 loopback）串成 7 个 phase，退出码给 CI 用。
+// （假 DSH 宿主 + 真 loopback）串成八个 phase，退出码给 CI 用。
 //
 // 这个命令**证明什么 / 不证明什么**见 `docs/sandbox-testing.md` —— 先读文档再改这里。
 // 任何新 phase、新断言都要先在文档里写清「证明什么」；**不允许**为了让 Windows 上的
@@ -11,6 +11,7 @@
 //   node scripts/sandbox.mjs --keep           # 保留沙箱目录，路径回在结果 keptAt 里
 //   node scripts/sandbox.mjs --only=boot,sweep
 //   node scripts/sandbox.mjs --soak=30        # soak 轮数（默认 10，允许 1..200）
+//   node scripts/sandbox.mjs --load-concurrency=16 --load-rounds=5   # load 加压
 //
 // 退出码：0 全过 / 1 有断言失败 / 2 环境或前置失败（fail-closed：assertIsolated() 抛错必须 2，
 // 不许「先跑跑看」）。
@@ -33,9 +34,18 @@ import { createFakeHost } from './sandbox-host.mjs'
 // 常量
 // ---------------------------------------------------------------------------
 
-const PHASE_NAMES = ['env', 'boot', 'sweep', 'parity', 'soak', 'dwell', 'teardown']
+const PHASE_NAMES = ['env', 'boot', 'sweep', 'parity', 'load', 'soak', 'dwell', 'teardown']
 const DEFAULT_SOAK_CYCLES = 10
 const MAX_SOAK_CYCLES = 200
+/** load 并发 GET 洪泛：默认 8 并发、3 轮（63 条 GET 路由 × 3 = 189 次路由命中）。 */
+const DEFAULT_LOAD_CONCURRENCY = 8
+const MAX_LOAD_CONCURRENCY = 32
+const DEFAULT_LOAD_ROUNDS = 3
+const MAX_LOAD_ROUNDS = 200
+/** load 的注册/注销竞态组：apply → 立刻打 → close → 再打，重复轮数。 */
+const LOAD_CHURN_CYCLES = 5
+/** 关闭后再打请求的硬超时：挂起必须可观测（标 closed-hang），不能把驱动挂死。 */
+const CLOSED_REQUEST_TIMEOUT_MS = 2000
 /** 单条 http 请求的硬超时：路由挂住必须是可观测的失败，而不是把驱动一起挂死。 */
 const REQUEST_TIMEOUT_MS = 5000
 /**
@@ -58,12 +68,14 @@ const DWELL_MS = 1500
 const KNOWN_STATE_JITTER = /^~ state\.json \((?:mtime|size \d+ → \d+)\)$/u
 
 const USAGE = `用法: node scripts/sandbox.mjs [--json] [--keep] [--only=<phase,...>] [--soak=<N>]
+       [--load-concurrency=<N>] [--load-rounds=<N>]
 
 phase（按顺序）: ${PHASE_NAMES.join(', ')}
   env       一次性临时沙箱 + env 隔离判定 + 真环境只读快照
   boot      真 apply() 进假宿主（import 必须在 installEnv 之后）
   sweep     枚举 web 载体 GET 路由逐条 fetch，断言没有 5xx
   parity    同一路由再用 connection 载体发一次，断言状态码相同
+  load      并发 GET 洪泛 + 双载体并发一致 + 注册/注销竞态，断言无 5xx/无 fatal/无竞态
   soak      反复 apply → 请求 → close，断言资源计数回到基线 ±1
   dwell     静置 ${DWELL_MS}ms 后 fatal / transportErrors 仍为空
   teardown  close → restore → dispose → 真环境零改动（核心证据）
@@ -128,7 +140,15 @@ class PhaseError extends Error {}
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  const opts = { json: false, keep: false, only: null, soak: DEFAULT_SOAK_CYCLES, help: false }
+  const opts = {
+    json: false,
+    keep: false,
+    only: null,
+    soak: DEFAULT_SOAK_CYCLES,
+    loadConcurrency: DEFAULT_LOAD_CONCURRENCY,
+    loadRounds: DEFAULT_LOAD_ROUNDS,
+    help: false
+  }
   for (const raw of argv) {
     if (raw === '--json') {
       opts.json = true
@@ -151,6 +171,20 @@ function parseArgs(argv) {
         throw new UsageError(`--soak 需要 1..${MAX_SOAK_CYCLES} 的整数，收到 ${JSON.stringify(text)}`)
       }
       opts.soak = cycles
+    } else if (raw.startsWith('--load-concurrency=')) {
+      const text = raw.slice('--load-concurrency='.length)
+      const value = Number(text)
+      if (!Number.isInteger(value) || value < 1 || value > MAX_LOAD_CONCURRENCY) {
+        throw new UsageError(`--load-concurrency 需要 1..${MAX_LOAD_CONCURRENCY} 的整数，收到 ${JSON.stringify(text)}`)
+      }
+      opts.loadConcurrency = value
+    } else if (raw.startsWith('--load-rounds=')) {
+      const text = raw.slice('--load-rounds='.length)
+      const value = Number(text)
+      if (!Number.isInteger(value) || value < 1 || value > MAX_LOAD_ROUNDS) {
+        throw new UsageError(`--load-rounds 需要 1..${MAX_LOAD_ROUNDS} 的整数，收到 ${JSON.stringify(text)}`)
+      }
+      opts.loadRounds = value
     } else {
       throw new UsageError(`未知参数: ${raw}`)
     }
@@ -213,19 +247,41 @@ function resourceDelta(before, after) {
  * 中途按 4s keep-alive 自己关掉，资源计数出现无意义的 -1/-2）。
  */
 async function httpGet(host, path) {
+  const { status } = await httpGetDetailed(host, path)
+  return status
+}
+
+/** 同 httpGet，但连 body 一起读回来（load 的 5xx 证据要 `path + status + body 前 200 字符`）。 */
+async function httpGetDetailed(host, path) {
   const response = await fetch(`http://127.0.0.1:${host.port}${path}`, {
     headers: { connection: 'close' },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   })
   // 必须把 body 读完：不读的话 socket 不算释放，计数会飘。
-  await response.arrayBuffer().catch(() => {})
-  return response.status
+  let body = ''
+  try {
+    body = await response.text()
+  } catch {
+    body = ''
+  }
+  return { status: response.status, body }
 }
 
 async function connectionGet(host, path) {
+  const { status } = await connectionGetDetailed(host, path)
+  return status
+}
+
+/** 同 connectionGet，但连 body 一起读回来（双载体并发混合里桌面侧也要能记 5xx 证据）。 */
+async function connectionGetDetailed(host, path) {
   const response = await host.connectionFetch(path.startsWith('/api/') ? path : `/api${path}`)
-  await response.arrayBuffer().catch(() => {})
-  return response.status
+  let body = ''
+  try {
+    body = await response.text()
+  } catch {
+    body = ''
+  }
+  return { status: response.status, body }
 }
 
 function methodList(methods) {
@@ -241,6 +297,48 @@ function isGetAllowed(methods) {
 function requireHost(state) {
   if (!state.host) throw new PhaseError('假宿主未建立（boot 没跑或没跑成）')
   return state.host
+}
+
+/**
+ * 固定宽度并发池：`width` 个 worker 从共享游标里取下一个下标，直到取完。
+ * 纯 async、不建 timer 或句柄；worker 抛错会让 Promise.all reject，由 phase 捕获成 fail。
+ */
+async function runPool(items, width, worker) {
+  let cursor = 0
+  const size = Math.max(1, Math.min(width, items.length))
+  const runners = []
+  for (let slot = 0; slot < size; slot += 1) {
+    runners.push(
+      (async () => {
+        while (true) {
+          const index = cursor
+          cursor += 1
+          if (index >= items.length) return
+          await worker(items[index], index)
+        }
+      })()
+    )
+  }
+  await Promise.all(runners)
+}
+
+/**
+ * `close()` 之后再打一条请求：只接受「连接被拒」或 404。
+ * 2s 硬超时兜底挂起（`kind:'timeout'`），由 load 标成 closed-hang。
+ */
+async function probeAfterClose(port, path) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      headers: { connection: 'close' },
+      signal: AbortSignal.timeout(CLOSED_REQUEST_TIMEOUT_MS)
+    })
+    const status = response.status
+    await response.arrayBuffer().catch(() => {})
+    return { kind: 'status', status }
+  } catch (error) {
+    if (error.name === 'TimeoutError') return { kind: 'timeout' }
+    return { kind: 'refused', error: stringify(error) }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +557,190 @@ async function runParity(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 5: soak —— 反复 apply → 请求 → close，资源计数回到基线 ±1
+// phase 5: load —— 并发 GET 洪泛 / 双载体并发一致 / 注册注销竞态
+// ---------------------------------------------------------------------------
+
+async function runLoad(state) {
+  const host = requireHost(state)
+  if (!state.sweep) throw new PhaseError('没有 sweep 基线，load 无法逐条比对状态码')
+
+  // 基线就是 sweep 里每条真 GET 路由的状态码；load 每轮逐条比对，漂移即竞态证据。
+  const baseline = new Map()
+  for (const row of state.sweep.results) {
+    if (typeof row.status === 'number' && row.status > 0) baseline.set(row.path, row.status)
+  }
+  if (baseline.size === 0) throw new PhaseError('sweep 基线为空，load 没有可打的路由')
+
+  const concurrency = state.opts.loadConcurrency
+  const rounds = state.opts.loadRounds
+  const routes = [...baseline.keys()]
+
+  const load = {
+    requests: 0,
+    concurrency,
+    rounds,
+    statuses: {},
+    mixedParityMismatched: [],
+    closedHang: [],
+    races: [],
+    // 以下仅用于失败诊断，不进 --json 的 load 形状。
+    fiveHundreds: [],
+    requestErrors: [],
+    churnErrors: [],
+    churnCycles: 0
+  }
+  state.load = load
+
+  const recordStatus = (status) => {
+    load.statuses[status] = (load.statuses[status] ?? 0) + 1
+  }
+  const recordFiveHundred = (carrier, path, status, body) => {
+    load.fiveHundreds.push({ carrier, path, status, body: String(body ?? '').slice(0, 200) })
+  }
+  const checkBaseline = (path, status, where) => {
+    const expected = baseline.get(path)
+    if (status !== expected) load.races.push({ path, where, expected, actual: status })
+  }
+
+  // 1) 并发 GET 洪泛：rounds 轮，每轮覆盖全部基线路由；最后一轮是双载体并发混合。
+  for (let round = 1; round <= rounds; round += 1) {
+    const mixed = round === rounds
+    await runPool(routes, concurrency, async (path) => {
+      if (!mixed) {
+        load.requests += 1
+        try {
+          const { status, body } = await httpGetDetailed(host, path)
+          recordStatus(status)
+          if (status >= 500) recordFiveHundred('web', path, status, body)
+          checkBaseline(path, status, `flood-round-${round}`)
+        } catch (error) {
+          const reason = error.name === 'TimeoutError' ? `timeout>${REQUEST_TIMEOUT_MS}ms` : stringify(error)
+          load.requestErrors.push({ path, round, carrier: 'web', error: reason })
+        }
+        return
+      }
+      // 混合轮：同一条路由同一时刻用 web fetch 与桌面 connection 各打一次。
+      load.requests += 1
+      try {
+        const [web, desktop] = await Promise.all([
+          httpGetDetailed(host, path),
+          connectionGetDetailed(host, path)
+        ])
+        recordStatus(web.status)
+        if (web.status >= 500) recordFiveHundred('web', path, web.status, web.body)
+        if (desktop.status >= 500) recordFiveHundred('connection', path, desktop.status, desktop.body)
+        checkBaseline(path, web.status, `mixed-round-${round}:web`)
+        checkBaseline(path, desktop.status, `mixed-round-${round}:connection`)
+        if (web.status !== desktop.status) {
+          load.mixedParityMismatched.push({ path, web: web.status, connection: desktop.status })
+        }
+      } catch (error) {
+        const reason = error.name === 'TimeoutError' ? `timeout>${REQUEST_TIMEOUT_MS}ms` : stringify(error)
+        load.requestErrors.push({ path, round, carrier: 'mixed', error: reason })
+      }
+    })
+  }
+
+  // 2) 注册/注销竞态：apply → 立刻并发打 5 条 → close → 再打同 5 条（只能 404/连接拒绝）。
+  const churnPaths = [...baseline.entries()]
+    .filter(([, status]) => status === 200)
+    .map(([path]) => path)
+    .slice(0, 5)
+  for (const [path] of baseline) {
+    if (churnPaths.length >= 5) break
+    if (!churnPaths.includes(path)) churnPaths.push(path)
+  }
+
+  for (let cycle = 1; cycle <= LOAD_CHURN_CYCLES; cycle += 1) {
+    let cycleHost = null
+    try {
+      cycleHost = await createFakeHost()
+      state.plugin.apply(cycleHost.ctx)
+      // 立刻并发打：就在 apply 返回、路由刚登记的那一刻。
+      await runPool(churnPaths, churnPaths.length, async (path) => {
+        try {
+          const { status, body } = await httpGetDetailed(cycleHost, path)
+          if (status >= 500) recordFiveHundred(`churn-${cycle}`, path, status, body)
+          checkBaseline(path, status, `churn-${cycle}:apply`)
+        } catch (error) {
+          const reason = error.name === 'TimeoutError' ? `timeout>${REQUEST_TIMEOUT_MS}ms` : stringify(error)
+          load.requestErrors.push({ path, round: `churn-${cycle}`, carrier: 'churn', error: reason })
+        }
+      })
+    } finally {
+      if (cycleHost) await cycleHost.close()
+    }
+    load.churnCycles += 1
+    // 关闭后：只能是连接拒绝或 404；500 / 200 / 挂起都算失败。
+    const port = cycleHost?.port
+    for (const path of churnPaths) {
+      if (typeof port !== 'number' || port <= 0) {
+        load.closedHang.push({ cycle, path, kind: 'no-port' })
+        continue
+      }
+      const outcome = await probeAfterClose(port, path)
+      if (outcome.kind === 'refused') continue
+      if (outcome.kind === 'timeout') {
+        load.closedHang.push({ cycle, path, kind: 'hang' })
+        continue
+      }
+      if (outcome.status === 404) continue
+      load.closedHang.push({ cycle, path, kind: 'status', status: outcome.status })
+    }
+    if (cycleHost && (cycleHost.fatal.length > 0 || cycleHost.transportErrors.length > 0)) {
+      load.churnErrors.push({
+        cycle,
+        fatal: cycleHost.fatal,
+        transportErrors: cycleHost.transportErrors
+      })
+    }
+  }
+
+  // 3) 四条断言的收口：任一不满足都 fail（不许「Windows 抖动」放宽）。
+  const problems = []
+  if (load.fiveHundreds.length > 0) {
+    problems.push(`出现 ${load.fiveHundreds.length} 条 5xx: ${JSON.stringify(load.fiveHundreds.slice(0, 5))}`)
+  }
+  if (load.requestErrors.length > 0) {
+    problems.push(`请求失败 ${load.requestErrors.length} 条: ${JSON.stringify(load.requestErrors.slice(0, 5))}`)
+  }
+  if (host.fatal.length > 0) problems.push(`主宿主进程级 fatal: ${JSON.stringify(host.fatal)}`)
+  if (host.transportErrors.length > 0) {
+    problems.push(`主宿主 transportErrors: ${JSON.stringify(host.transportErrors)}`)
+  }
+  if (load.races.length > 0) {
+    problems.push(`跨轮/跨载体状态码漂移 ${load.races.length} 条: ${JSON.stringify(load.races.slice(0, 8))}`)
+  }
+  if (load.mixedParityMismatched.length > 0) {
+    problems.push(
+      `双载体并发不一致 ${load.mixedParityMismatched.length} 条: ${JSON.stringify(load.mixedParityMismatched.slice(0, 8))}`
+    )
+  }
+  if (load.closedHang.length > 0) {
+    problems.push(
+      `关闭后异常 ${load.closedHang.length} 条（应为 404/连接拒绝）: ${JSON.stringify(load.closedHang.slice(0, 8))}`
+    )
+  }
+  if (load.churnErrors.length > 0) {
+    problems.push(`注册/注销组出现 fatal/transportErrors: ${JSON.stringify(load.churnErrors.slice(0, 5))}`)
+  }
+  if (problems.length > 0) throw new PhaseError(`load 断言失败: ${problems.join('；')}`)
+
+  const histogram = Object.entries(load.statuses).map(([code, count]) => `${code}:${count}`).join(',')
+  return [
+    `requests=${load.requests}`,
+    `concurrency=${concurrency}`,
+    `rounds=${rounds}`,
+    `statuses {${histogram}}`,
+    `races=${JSON.stringify(load.races)}`,
+    `closedHang=${JSON.stringify(load.closedHang)}`,
+    'fatal=0',
+    'transportErrors=0'
+  ].join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// phase 6: soak —— 反复 apply → 请求 → close，资源计数回到基线 ±1
 // ---------------------------------------------------------------------------
 
 async function runSoak(state) {
@@ -528,7 +809,7 @@ async function runSoak(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 6: dwell —— 静置后仍无进程级异常 / 传输层错误
+// phase 7: dwell —— 静置后仍无进程级异常 / 传输层错误
 // ---------------------------------------------------------------------------
 
 async function runDwell(state) {
@@ -544,7 +825,7 @@ async function runDwell(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 7: teardown —— close → restore → dispose → 真环境零改动
+// phase 8: teardown —— close → restore → dispose → 真环境零改动
 // ---------------------------------------------------------------------------
 
 async function runTeardown(state) {
@@ -621,6 +902,7 @@ const PHASES = [
   { name: 'boot', run: runBoot, requires: ['env'] },
   { name: 'sweep', run: runSweep, requires: ['boot'] },
   { name: 'parity', run: runParity, requires: ['sweep'] },
+  { name: 'load', run: runLoad, requires: ['sweep'] },
   { name: 'soak', run: runSoak, requires: ['boot'] },
   { name: 'dwell', run: runDwell, requires: ['boot'] },
   { name: 'teardown', run: runTeardown, requires: [] }
@@ -637,6 +919,7 @@ function createState(opts) {
     bootRan: false,
     sweep: null,
     parity: null,
+    load: null,
     soak: null,
     realState: {
       ok: false,
@@ -757,6 +1040,18 @@ function formatHuman(report) {
   if (report.parity) {
     lines.push(`parity  : checked=${report.parity.checked} mismatched=${report.parity.mismatched?.length ?? 0}`)
   }
+  if (report.load) {
+    const statuses = Object.entries(report.load.statuses ?? {})
+      .map(([code, count]) => `${code}:${count}`)
+      .join(',')
+    lines.push(
+      `load    : requests=${report.load.requests ?? 0} concurrency=${report.load.concurrency ?? 0} ` +
+        `rounds=${report.load.rounds ?? 0} statuses=${statuses} ` +
+        `races=${report.load.races?.length ?? 0} ` +
+        `mixedParityMismatched=${report.load.mixedParityMismatched?.length ?? 0} ` +
+        `closedHang=${report.load.closedHang?.length ?? 0}`
+    )
+  }
   if (report.soak) {
     lines.push(
       `soak    : cycles=${report.soak.cycles} baseline=${JSON.stringify(report.soak.baseline)} ` +
@@ -783,6 +1078,25 @@ function publicReport(state, startedAt, exitCode, phases = []) {
     phases,
     sweep: state.sweep ?? { total: 0, requests: 0, ok: 0, fail: 0, statuses: {}, results: [], skipped: [] },
     parity: state.parity ?? { checked: 0, mismatched: [] },
+    load: state.load
+      ? {
+          requests: state.load.requests,
+          concurrency: state.load.concurrency,
+          rounds: state.load.rounds,
+          statuses: state.load.statuses,
+          mixedParityMismatched: state.load.mixedParityMismatched,
+          closedHang: state.load.closedHang,
+          races: state.load.races
+        }
+      : {
+          requests: 0,
+          concurrency: 0,
+          rounds: 0,
+          statuses: {},
+          mixedParityMismatched: [],
+          closedHang: [],
+          races: []
+        },
     soak: state.soak ?? { cycles: 0, baseline: {}, leaks: [] },
     realState: state.realState
   }
