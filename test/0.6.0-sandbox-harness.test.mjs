@@ -26,7 +26,7 @@
 // Run: node --test --test-reporter=tap test/0.6.0-sandbox-harness.test.mjs
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -139,7 +139,22 @@ async function withHost(options, body) {
   }
 }
 
-/** 真插件集成助手：沙箱 env + 真 apply() + 假宿主，finally 里全部收回。 */
+/** `%TEMP%` 里当前所有假沙箱根目录名——用于「本次新建残骸」的差集断言。 */
+function sandboxDirs() {
+  return new Set(readdirSync(tmpdir()).filter((name) => name.startsWith(TMP_ROOT_PREFIX)))
+}
+
+/** 差集：`before` 之后新建、此刻仍存在的沙箱目录名（空数组 = 没留残骸）。 */
+function freshSandboxDirs(before) {
+  return [...sandboxDirs()].filter((name) => !before.has(name)).sort()
+}
+
+/**
+ * 真插件集成助手：沙箱 env + 真 apply() + 假宿主，finally 里全部收回。
+ * `await host.close()` 自带 settle（默认 100ms），在停 server 之前给 apply() 之后
+ * 插件 detached 的 store.load() 落盘窗口，所以这里不需要测试侧硬等（见
+ * scripts/sandbox-host.mjs 文件头「已知边界」）。
+ */
 let pluginModule = null
 async function loadPlugin() {
   // 首次 import 发生在已经装好沙箱 env 之后，与驱动脚本的用法一致。
@@ -147,42 +162,26 @@ async function loadPlugin() {
   return pluginModule
 }
 
-/**
- * `host.close()` 只释放插件登记过的东西；真 apply() 自己启动的 detached 异步
- * 工作（`store.load()` → 首次 `state.json` 落盘）不会被等待。如果立刻
- * `sandbox.dispose()`，那次写在 rmSync 之后仍可能 `mkdir` 并把沙箱根重新建出来，
- * 在系统临时目录留下 `dsh-ssh-sandbox-*` 残骸。这里给 in-flight 写一个很短的窗口，
- * 让它落进沙箱、再由 dispose() 统一删掉。
- *
- * 这是底座缺「settle 钩子」的已知限制（已汇报 root），不影响任何断言：所有用例
- * 的真环境零改动判据仍由 snapshot/verify 独立证明。
- */
-function settleDetachedWork() {
-  return new Promise((done) => setTimeout(done, 100))
-}
-
 async function inPluginSandbox(body, options = {}) {
   const sandbox = createSandbox()
   const restore = installEnv(sandbox)
   const realStateBefore = snapshotRealState(sandbox.realHome)
   let host = null
+  let capture = null
   try {
     sandbox.assertIsolated()
     const plugin = await loadPlugin()
     host = await createFakeHost(options)
-    const capture = captureConsole()
-    try {
-      assert.doesNotThrow(() => plugin.apply(host.ctx), '真 apply(ctx) 不应抛错')
-    } finally {
-      capture.restore()
-    }
+    // 控制台捕获必须覆盖到 close() 之后：插件 detached 的 ready.then(...) 日志在
+    // settle 窗口里才出现，若在此之前 restore，裸日志会插进 TAP 子进程的 stdout，
+    // 偶尔把 TAP 流打断（本文件偶发假红的真实原因）。
+    capture = captureConsole()
+    assert.doesNotThrow(() => plugin.apply(host.ctx), '真 apply(ctx) 不应抛错')
     return await body({ sandbox, host, plugin, realStateBefore, logs: capture.lines })
   } finally {
     try {
-      if (host) {
-        await host.close()
-        await settleDetachedWork()
-      }
+      if (host) await host.close() // 默认 settleMs:100：先等 detached 落盘，再拆载体
+      if (capture) capture.restore()
     } finally {
       try {
         restore()
@@ -364,11 +363,17 @@ test('A7 沙箱内写一批文件后 verifyRealStateUnchanged().ok === true（�
     writeFileSync(join(sandbox.home, '.ssh', 'known_hosts'), 'sandbox-only\n')
     writeFileSync(join(sandbox.work, 'note.txt'), 'x\n')
 
-    const check = verifyRealStateUnchanged(before)
+    // 真 DSH 实例每 ~5s 重写真 ~/.dsh/ssh-remote/state.json：允许它抖动，但其余文件仍严格
+    // 比对；只有 jitter:true（且 ignored 恰好是 state.json）才是那个例外，且必须看得见。
+    const check = verifyRealStateUnchanged(before, { jittery: ['state.json'] })
     assert.equal(check.ok, true, `真环境被改动: ${check.diffs.join(', ')}`)
-    assert.deepEqual(check.diffs, [])
     assert.equal(check.target, before.target)
-    assert.deepEqual(check.ignored, [])
+    if (check.jitter) {
+      assert.deepEqual(check.ignored, ['state.json'], '抖动例外生效时 ignored 必须恰好是 state.json')
+    } else {
+      assert.deepEqual(check.diffs, [], '严格通过时不允许有任何 diff')
+      assert.deepEqual(check.ignored, [], '严格通过时不允许有任何排除项')
+    }
   } finally {
     sandbox.dispose()
   }
@@ -576,17 +581,191 @@ test('C5 真 apply() 全流程 host.fatal 为空（进程级异常一条都没�
   })
 })
 
-test('C6 真 apply() 全流程后真 ~/.dsh 快照零改动', async () => {
+test('C6 真 apply() 全流程后真 ~/.dsh 快照零改动（仅 state.json 抖动例外，显式可见）', async () => {
   await inPluginSandbox(async ({ host, realStateBefore }) => {
     const health = await fetch(`http://127.0.0.1:${host.port}${HEALTH_PATH}`)
     assert.equal(health.status, 200)
     await health.json()
     await host.connectionFetch(HEALTH_PATH)
     await host.close()
-    const check = verifyRealStateUnchanged(realStateBefore)
+    // 真 DSH 实例（跑着这个 GUI 的进程）每 ~5s 重写 ~/.dsh/ssh-remote/state.json：那是共享
+    // 环境抖动，不是沙箱泄漏。严格比对优先进；只有差异**全部**是 state.json 时才排除该文件
+    // 重新严格比对其余全部文件与路径集合，且结果必须带 jitter:true + ignored（不许静默）。
+    const check = verifyRealStateUnchanged(realStateBefore, { jittery: ['state.json'] })
     assert.equal(check.ok, true, `真 ~/.dsh 被改动: ${check.diffs.join(', ')}`)
     assert.equal(check.target, realStateBefore.target)
+    if (check.jitter) {
+      assert.deepEqual(check.ignored, ['state.json'], '抖动例外生效时必须显式报出 ignored:["state.json"]')
+      assert.ok(
+        check.diffs.every((diff) => /state\.json/u.test(diff)),
+        `抖动例外只允许覆盖 state.json，实际被忽略的条目: ${check.diffs.join(', ')}`
+      )
+    } else {
+      assert.deepEqual(check.ignored, [], '严格通过时不允许有任何排除项')
+    }
   })
+})
+
+test('C6b 反证：jittery 例外不会掩盖真实改动（沙箱内写入仍 ok，合成 before 必红）', (t) => {
+  const sandbox = createSandbox()
+  try {
+    const before = snapshotRealState(sandbox.realHome)
+    if (before.missing || before.error) {
+      t.skip(`真 ~/.dsh/ssh-remote 不可读（missing=${before.missing} error=${before.error}），合成快照反证无从下手`)
+      return
+    }
+
+    // 1) 全部写在沙箱里（不该影响真环境）→ 带 jittery 参数也仍然通过。这条证明
+    //    「例外」没有把整条比对变成绿灯开关。
+    mkdirSync(join(sandbox.dshHome, 'ssh-remote'), { recursive: true })
+    writeFileSync(join(sandbox.dshHome, 'ssh-remote', 'state.json'), '{"version":3}\n')
+    writeFileSync(join(sandbox.home, '.ssh', 'known_hosts'), 'sandbox-only\n')
+    const clean = verifyRealStateUnchanged(before, { jittery: ['state.json'] })
+    assert.equal(clean.ok, true, `沙箱写入不该影响真环境: ${clean.diffs.join(', ')}`)
+    if (clean.jitter) assert.deepEqual(clean.ignored, ['state.json'])
+    else assert.deepEqual(clean.diffs, [])
+
+    // 2) 合成 before：同时制造「抖动形状」与「名单外的真实改动」。名单外的任何差异都
+    //    必须立即失败，且原始差异一条都不许被吞。
+    const synthetic = { ...before, entries: (before.entries ?? []).map((entry) => ({ ...entry })) }
+    const stateEntry = synthetic.entries.find((entry) => entry.path === 'state.json' && !entry.dir)
+    const otherEntry = synthetic.entries.find((entry) => entry.path !== 'state.json' && !entry.dir)
+    if (stateEntry) {
+      stateEntry.mtimeMs += 1234 // → `~ state.json (mtime)`，抖动形状
+    } else {
+      synthetic.entries.push({ path: 'state.json', dir: false, size: 0, mtimeMs: 1 }) // → `- state.json`
+    }
+    const otherPath = otherEntry ? otherEntry.path : 'synthetic-proof.json'
+    if (otherEntry) {
+      otherEntry.mtimeMs += 1234 // → `~ <其它文件> (mtime)`
+    } else {
+      synthetic.entries.push({ path: otherPath, dir: false, size: 0, mtimeMs: 1 }) // → `- <其它文件>`
+    }
+
+    const poisoned = verifyRealStateUnchanged(synthetic, { jittery: ['state.json'] })
+    assert.equal(
+      poisoned.ok,
+      false,
+      `名单外的真实改动必须判红，实际 ok=${poisoned.ok} diffs=${poisoned.diffs.join(', ')}`
+    )
+    assert.equal(poisoned.jitter, false, '存在名单外差异时不许把结果标成抖动例外')
+    assert.ok(
+      poisoned.diffs.some((diff) => diff.includes(otherPath)),
+      `diffs 必须保留名单外那条真实改动（${otherPath}），实际: ${poisoned.diffs.join(', ')}`
+    )
+    assert.ok(
+      poisoned.diffs.some((diff) => diff.includes('state.json')),
+      `即便同时抖了 state.json，原始差异也不许被吞，实际: ${poisoned.diffs.join(', ')}`
+    )
+    // 抖动参数不是「放行开关」：不带 jittery 的严格口径同样红。
+    assert.equal(verifyRealStateUnchanged(synthetic).ok, false, '严格口径必须同样判红')
+  } finally {
+    sandbox.dispose()
+  }
+})
+
+test('C7 默认 close() 的 settle 生效：apply → close → dispose 后 %TEMP% 无本次新建残骸', async () => {
+  const before = sandboxDirs()
+  const sandbox = createSandbox()
+  const restore = installEnv(sandbox)
+  // 捕获要一直盖到 dispose：插件 detached 的 ready.then(...) 日志在 settle 窗口后才
+  // 出现，提前 restore 会让裸日志插进 TAP 子进程 stdout，偶发打断 TAP 流。
+  const capture = captureConsole()
+  try {
+    sandbox.assertIsolated()
+    const plugin = await loadPlugin()
+    const host = await createFakeHost()
+    try {
+      assert.doesNotThrow(() => plugin.apply(host.ctx), '真 apply(ctx) 不应抛错')
+      // 真钩子：默认 close 先 settle 100ms，给插件 detached 的 store.load() 落盘，
+      // 然后才停 server、释放载体——不再需要测试侧硬等。
+      const closed = await host.close()
+      assert.equal(closed.settled, true, '默认 close() 必须真的等过 settle 窗口')
+      assert.equal(closed.settleMs, 100, '默认 settleMs 应为 100')
+      assert.equal(host.settled, true, 'host.settled 应反映 settle 已跑过')
+    } finally {
+      await host.close() // 幂等：复用同一个 close promise，不叠加等待
+    }
+    restore()
+    sandbox.dispose()
+  } finally {
+    try {
+      restore()
+    } finally {
+      try {
+        sandbox.dispose()
+      } finally {
+        capture.restore()
+      }
+    }
+  }
+  const fresh = freshSandboxDirs(before)
+  // `%TEMP%` 是共享的：本仓库别的测试进程（并行跑测试的 agent）会同时建自己的
+  // dsh-ssh-sandbox-*，把它们算进差集会制造假红。判据收窄到「本用例自己的沙箱根
+  // 有没有被 settle 之后晚到的写重建」——这正是要证明的那条残骸。
+  assert.equal(
+    fresh.includes(basename(sandbox.root)),
+    false,
+    `settle 之后本用例的沙箱根被重建（残骸）: ${basename(sandbox.root)}；本次差集=${fresh.join(', ') || '∅'}`
+  )
+  assert.equal(existsSync(sandbox.root), false, '本用例的沙箱根必须已删除')
+})
+
+test('C8 快速关闭允许遗留（已记录的边界）：close({settleMs:0}) 不 hang、不抛，残骸由本用例清理', async () => {
+  const before = sandboxDirs()
+  const sandbox = createSandbox()
+  const restore = installEnv(sandbox)
+  // 同 C7：捕获盖住 close 之后的 detached 日志（本用例还会刻意等它露出残骸）。
+  const capture = captureConsole()
+  try {
+    sandbox.assertIsolated()
+    const plugin = await loadPlugin()
+    const host = await createFakeHost()
+    const startedAt = Date.now()
+    let closed = null
+    try {
+      assert.doesNotThrow(() => plugin.apply(host.ctx), '真 apply(ctx) 不应抛错')
+      closed = await host.close({ settleMs: 0 }) // 显式不等：detached 落盘可能晚到
+    } finally {
+      await host.close() // 幂等：复用同一个 promise，也不会补 settle
+    }
+    const elapsedMs = Date.now() - startedAt
+    assert.equal(closed.settled, false, 'settleMs:0 是跳过，不应被记成「等过」')
+    assert.equal(closed.settleMs, 0, '调用方请求的窗口长度应原样返回')
+    assert.ok(elapsedMs < 2000, `快速关闭不应 hang：实际 ${elapsedMs}ms`)
+    restore()
+    sandbox.dispose()
+    // 边界说明：这里**不**断言「没有残骸」——settleMs:0 之后 detached 的 state.json
+    // 写在 dispose 之后才落盘，是已记录、已接受的边界（见 sandbox-host.mjs 文件头
+    // 「已知边界」；因果等待要插件 drain 钩子，0.6.x 才做、记入 docs/BACKLOG.md）。
+    // 本用例只等它露头，把本次自己的残骸清掉并断言清干净，不把一条已知缺陷伪装成绿灯。
+    await new Promise((done) => setTimeout(done, 250))
+    const observed = freshSandboxDirs(before)
+    for (const name of observed) {
+      // 只删本用例自己的沙箱根（同名复建），绝不清别的进程的沙箱。
+      if (name === basename(sandbox.root)) {
+        rmSync(join(tmpdir(), name), { recursive: true, force: true })
+      }
+    }
+    const leftover = freshSandboxDirs(before)
+    // 同 C7：只看本用例自己的沙箱根，别把并行测试进程的沙箱算成自己的残骸。
+    assert.equal(
+      leftover.includes(basename(sandbox.root)),
+      false,
+      `快速关闭的残骸未清干净: ${basename(sandbox.root)}；本次差集=${leftover.join(', ') || '∅'}`
+    )
+    assert.equal(existsSync(sandbox.root), false, '本用例的沙箱根必须已删除')
+  } finally {
+    try {
+      restore()
+    } finally {
+      try {
+        sandbox.dispose()
+      } finally {
+        capture.restore()
+      }
+    }
+  }
 })
 
 // ---------------------------------------------------------------------------

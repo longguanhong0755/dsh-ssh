@@ -14,8 +14,9 @@
 // 这个模块**不证明什么**（别拿它当安全边界）
 //   * 不隔离网络：沙箱里的代码照样能连真机、能访问 loopback 上的真 DSH。
 //   * 不隔离进程：同一个 OS 用户下的其它进程、已跑着的 DSH 实例仍可能写同一个
-//     `~/.dsh`（本机实测真 `state.json` 每约 5 秒被在跑的插件自己重写一次，
-//     与沙箱动作无关，比对时靠时间窗与 `ignore` 显式排除，见 `verifyRealStateUnchanged`）。
+//     `~/.dsh`（本机实测真 `state.json` 每约 5 秒被在跑的插件自己重写一次，与沙箱动作
+//     无关；比对时**先严格比**，只有差异全部落在 `jittery` 名单内才排除重比，且结果里
+//     必定带 `jitter:true` + `ignored`，见 `verifyRealStateUnchanged`）。
 //   * 不是 OS 级沙箱（不是容器/VM/ACL 隔离）：子进程、文件系统权限、注册表都和
 //     普通进程一样；`ssh`/`git` 一类外部命令看到的就是真文件系统。
 //   * 不保证插件代码不去读环境变量以外的全局配置（例如 DSH 之外的绝对路径）。
@@ -25,7 +26,8 @@
 //   const restore = installEnv(sandbox)      // 之后一律用 sandbox.assertIsolated()
 //   const before = snapshotRealState(sandbox.realHome)
 //   ... 跑插件 / 假宿主 / loopback 环路 ...
-//   const check = verifyRealStateUnchanged(before)
+//   const check = verifyRealStateUnchanged(before, { jittery: ['state.json'] })
+//   // ok:true 时若 jitter:true，报告里必须带上 ignored —— 抖动例外不许静默
 //   if (!check.ok) throw new Error(`真环境被改动: ${check.diffs.join(', ')}`)
 //   restore()                                // 或 sandbox.dispose() 代劳
 //   sandbox.dispose()                        // 删临时根；幂等
@@ -385,21 +387,24 @@ function isIgnored(path, ignore) {
 }
 
 /**
- * 用当前真家目录重取快照并比对（`before` 里带着创建沙箱时的 `realHome`，
- * 所以改过 `HOME`/`USERPROFILE` 之后依然读的是真家目录）。
- *
- * @param {object} before `snapshotRealState()` 的返回值
- * @param {{ ignore?: string[] }} [options] 显式排除的**相对路径**（前缀匹配）。
- *   仅用于排除与本测试无关的环境性写入（例如在跑的 DSH 实例自己重写 `state.json`）；
- *   排除项会原样回在 `ignored` 里，不允许静默。
- * @returns {{ ok: boolean, diffs: string[], realHome: string, target: string, ignored: string[] }}
- *   diffs 前缀：`+` 新增、`-` 消失、`~` 变化（大小或 mtime）、`!` 快照读取失败。
+ * 从一条 diff 里取出它涉及的**相对路径**（`+ path` / `- path` / `~ path (…)`）。
+ * 取不出路径的（`!` 快照读取失败、整个目录消失/被创建那类整体性 diff）→ `null`，
+ * 一律算「名单外」：抖动例外**永远不会**覆盖这类差异。diff 文本是本文件自己拼的，
+ * 格式固定（见 `compareRealState`）。
  */
-export function verifyRealStateUnchanged(before, options = {}) {
-  if (!before || typeof before !== 'object') {
-    fail('缺少真环境快照：先调用 snapshotRealState(realHome)', 'SANDBOX_SNAPSHOT_MISSING')
-  }
-  const ignore = normalizeIgnore(options.ignore)
+function diffPath(diff) {
+  if (typeof diff !== 'string') return null
+  const mark = diff.slice(0, 2)
+  if (mark !== '+ ' && mark !== '- ' && mark !== '~ ') return null
+  return diff.slice(2).replace(/ \((?:size \d+ → \d+|mtime)\)$/u, '')
+}
+
+/**
+ * 取一次新快照并**严格**比对（只应用 `ignore` 的永久排除）。
+ * 返回 `{ diffs, target }`；`diffs` 为空 = 通过。语义与旧版 `verifyRealStateUnchanged`
+ * 完全一致，抖动策略在调用方那层，绝不在这里偷偷放宽。
+ */
+function compareRealState(before, ignore) {
   const now = snapshotRealState(before.realHome)
   const diffs = []
 
@@ -407,7 +412,7 @@ export function verifyRealStateUnchanged(before, options = {}) {
   if (now.error) diffs.push(`! 跑后快照读取失败: ${now.error}`)
 
   if (before.missing && now.missing) {
-    return { ok: diffs.length === 0, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+    return { diffs, target: now.target }
   }
   if (before.missing) {
     for (const entry of now.entries ?? []) {
@@ -416,14 +421,14 @@ export function verifyRealStateUnchanged(before, options = {}) {
     // 原来整个目录不存在、现在出现了：这本身就是改动，哪怕里面的路径都被 ignore 掉了。
     // 不能因为 diffs 恰好为空就报 ok —— 那会悄悄吞掉「沙箱测试顺手建了真目录」这种事故。
     if (diffs.length === 0) diffs.push(`+ ${now.target}（原来不存在，现在被创建了）`)
-    return { ok: false, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+    return { diffs, target: now.target }
   }
   if (now.missing) {
     for (const entry of before.entries ?? []) {
       if (!isIgnored(entry.path, ignore)) diffs.push(`- ${entry.path}`)
     }
     if (diffs.length === 0 && !before.error) diffs.push('- 整个 .dsh/ssh-remote 目录消失了')
-    return { ok: false, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+    return { diffs, target: now.target }
   }
 
   const beforeMap = new Map((before.entries ?? []).map((entry) => [entry.path, entry]))
@@ -448,7 +453,106 @@ export function verifyRealStateUnchanged(before, options = {}) {
     if (!nowMap.has(path)) diffs.push(`- ${path}`)
   }
 
-  return { ok: diffs.length === 0, diffs, realHome: before.realHome, target: now.target, ignored: ignore }
+  return { diffs, target: now.target }
+}
+
+/**
+ * 用当前真家目录重取快照并比对（`before` 里带着创建沙箱时的 `realHome`，
+ * 所以改过 `HOME`/`USERPROFILE` 之后依然读的是真家目录）。
+ *
+ * ## 严格优先 + 已知抖动的**显式例外**（不是通用白名单）
+ *
+ * 1. 先按最严口径比对：任何新增/消失/大小/mtime 差异都是 diff。
+ * 2. `ok:true` 就立刻返回（`jitter:false`；`ignored` 只含调用方显式给的 `ignore`）。
+ * 3. 严格失败且给了 `jittery` 时，把 diff **逐条**归属到路径：只要还有**任何一条**落在
+ *    名单外的 diff（新增、消失、其它文件变化、快照读取失败、整体性 diff），立即
+ *    `ok:false`，并且 `diffs` 保留**全部**原始差异 —— 不许只报一部分。
+ * 4. 只有当**全部** diff 都落在 `jittery` 名单内时，才重新取一次快照，并在排除这些
+ *    文件的前提下**重新严格比对**（路径集合与其余每个文件的 size/mtime 都要对）。
+ *    这次通过才 `ok:true`，且结果里**必定**带 `jitter:true` + `ignored`（实际生效的
+ *    排除名单）+ 被忽略的原始 diff（`diffs`）与首次差异（`firstAttemptDiffs`）。
+ *    第二次仍不过 → `ok:false`（`diffs` 是排除后的真实剩余差异，`jitter:true` 仍可见）。
+ *
+ * 为什么要有 3/4：这台开发机上有一个**活的 DSH 实例**每约 5 秒重写真
+ * `~/.dsh/ssh-remote/state.json`（内容是连接健康计数），它和沙箱动作无关，物理上没
+ * 办法让本进程看不见这次重写。但「共享环境抖动」是**唯一**允许的例外，而且每次生效都
+ * 必须在结果里显式出现 —— 调用方**必须**把 `jitter`/`ignored` 打进报告，不许吞掉。
+ * 名单外的任何变化都是真失败（沙箱泄漏的第一现场），立即红。
+ *
+ * @param {object} before `snapshotRealState()` 的返回值
+ * @param {{ ignore?: string|string[], jittery?: string|string[] }} [options]
+ *   `ignore`：**永久**排除的**相对路径**（前缀匹配），沿用旧语义（与本测试无关的环境性
+ *   写入），不参与下面的抖动流程。
+ *   `jittery`：**已知会抖**的**相对路径**（前缀匹配）。不会一上来就忽略：只有「差异
+ *   全部落在名单内」才排除重比。名字刻意不叫 `ignore`，避免和「永久忽略」混淆。
+ * @returns {{ ok: boolean, diffs: string[], realHome: string, target: string,
+ *   ignored: string[], jitter: boolean, firstAttemptDiffs?: string[], jitterDiffs?: string[] }}
+ *   diffs 前缀：`+` 新增、`-` 消失、`~` 变化（大小或 mtime）、`!` 快照读取失败。
+ *   `jitter:true` 且 `ok:true` 时 `diffs` 是**被忽略的原始条目**（供诊断，不是失败原因）；
+ *   `jitter:false` 且 `ok:false` 时 `diffs` 就是失败原因。
+ */
+export function verifyRealStateUnchanged(before, options = {}) {
+  if (!before || typeof before !== 'object') {
+    fail('缺少真环境快照：先调用 snapshotRealState(realHome)', 'SANDBOX_SNAPSHOT_MISSING')
+  }
+  const ignore = normalizeIgnore(options.ignore)
+  const jittery = normalizeIgnore(options.jittery)
+
+  // 1) 严格优先：一律先按最严口径比。过了就是过了，连 jittery 都不看。
+  const first = compareRealState(before, ignore)
+  if (first.diffs.length === 0) {
+    return {
+      ok: true,
+      diffs: [],
+      realHome: before.realHome,
+      target: first.target,
+      ignored: ignore,
+      jitter: false
+    }
+  }
+  const failed = {
+    ok: false,
+    diffs: first.diffs,
+    realHome: before.realHome,
+    target: first.target,
+    ignored: ignore,
+    jitter: false
+  }
+  if (jittery.length === 0) return failed
+
+  // 3) 逐条归属。名单外只要有一条，就保留**全部**原始 diff 失败。
+  const jitterDiffs = []
+  const otherDiffs = []
+  for (const diff of first.diffs) {
+    const path = diffPath(diff)
+    if (path !== null && isIgnored(path, jittery)) jitterDiffs.push(diff)
+    else otherDiffs.push(diff)
+  }
+  if (otherDiffs.length > 0) return { ...failed, jitterDiffs }
+
+  // 4) 差异全部落在名单内：排除它们，重新取快照，其余全部严格重比。
+  const effective = [...new Set([...ignore, ...jittery])]
+  const second = compareRealState(before, effective)
+  if (second.diffs.length === 0) {
+    return {
+      ok: true,
+      diffs: jitterDiffs,
+      realHome: before.realHome,
+      target: second.target,
+      ignored: effective,
+      jitter: true,
+      firstAttemptDiffs: first.diffs
+    }
+  }
+  return {
+    ok: false,
+    diffs: second.diffs,
+    realHome: before.realHome,
+    target: second.target,
+    ignored: effective,
+    jitter: true,
+    firstAttemptDiffs: first.diffs
+  }
 }
 
 /**

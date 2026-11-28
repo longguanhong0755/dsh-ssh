@@ -23,13 +23,27 @@
 //   * DSH 真实的事件顺序、真实服务实现（`agents`/`llm`/`sessions` 等默认就是
 //     `null`，用来验证降级路径；需要时用 `services` 覆盖成桩）。
 //
+// 已知边界：detached 落盘只能给窗口，不能因果等待
+//   * 真 `apply(ctx)` 之后，插件自己会 detached 地跑 `store.load()`（首次会写
+//     `dsh-home/ssh-remote/state.json`，见 `lib/index.js:44` 的 `void ready.then(...)`）。
+//     假宿主**不知道**这些游离工作，也不具备等待它们结束的因果钩子。
+//   * 所以 `settle()` 只是给它们**固定长度的落盘窗口**（默认 100ms），不是「等它们
+//     全部结束」。正确用法是 `await host.close()`（默认 `settleMs: 100`）之后再
+//     `dispose()` 沙箱；`await host.close({ settleMs: 0 })` 是显式的**快速关闭**，
+//     允许留下 `%TEMP%/dsh-ssh-sandbox-*` 残骸，由调用方自己清理。
+//   * 真正的因果等待需要插件暴露 drain 钩子（`lib/index.js` 的 `ready` 之外再给一个
+//     drain 接口）；0.6.x 可做，应在 `docs/BACKLOG.md` 记一条待办（本任务不改 docs，
+//     本文件先不做，也不假装有）。
+//
 // 用法（驱动脚本按这个形状写）：
 //   import { createFakeHost } from '../scripts/sandbox-host.mjs'
 //   const host = await createFakeHost()          // 异步：listen 完成后才 resolve
 //   const res = await fetch(`http://127.0.0.1:${host.port}/ssh-remote/x`)
 //   host.ctx.inject(['webServer'], (inner) => { ... })
 //   const res2 = await host.connectionFetch('/api/ssh-remote/x', { method: 'GET' })
-//   await host.close()
+//   await host.close()                          // 默认先 settle 100ms 再拆载体（推荐）
+//   await host.close({ settleMs: 0 })           // 快速关闭：不等 detached 落盘（允许残骸）
+//   await host.settle({ ms: 100 })              // 单独要一个落盘窗口；幂等，close 后也不抛
 //
 // 可选 `options.services`：按服务名覆盖 `ctx.get` 的结果，值是 `null` 表示「服务缺失」
 //   `await createFakeHost({ services: { webServer: null } })`   // 验证载体缺失降级
@@ -41,6 +55,8 @@
 import { createServer } from 'node:http'
 
 const LOOPBACK = '127.0.0.1'
+/** 默认 settle 窗口：给插件 detached 的 store.load() 落盘的时间（见文件头「已知边界」）。 */
+const DEFAULT_SETTLE_MS = 100
 
 function messageOf(value) {
   if (value instanceof Error) return value.message || String(value)
@@ -390,15 +406,55 @@ export async function createFakeHost(options = {}) {
 
   syncRoutes()
 
+  // ---- settle -------------------------------------------------------------
+  // 给插件 detached 的落盘工作一个固定窗口（见文件头「已知边界」）。语义：
+  //   * 幂等：第一次调用真正开始窗口，之后同一窗口内/窗口后的调用复用同一个
+  //     promise（不会叠加等待）。
+  //   * `ms` 缺省 100；`ms: 0` 表示「跳过等待」，**不算** settle 跑过——这样
+  //     `await host.close({ settleMs: 0 })` 之后仍可 `await host.settle()` 补一个
+  //     窗口，`host.settled` 也能区分「真等过」与「没等」。
+  //   * close 之后调用也不抛：窗口已跑过就立刻 resolve，否则照常开窗口（此时
+  //     server 已停、插件已释放，但 detached 工作仍可能没落完）。
+  let settled = false
+  let settlePromise = null
+
+  /** undefined/null → 默认 100；非有限数/负数 → 0（宽容，不抛）。 */
+  function settleDelayOf(value) {
+    if (value === undefined || value === null) return DEFAULT_SETTLE_MS
+    const ms = Number(value)
+    if (!Number.isFinite(ms) || ms < 0) return 0
+    return ms
+  }
+
+  function settle(options = {}) {
+    const requested = options && typeof options === 'object' ? options.ms : undefined
+    const ms = settleDelayOf(requested)
+    if (ms === 0) return Promise.resolve() // 显式 skip：不开窗口，也不算已 settle
+    if (settled) return Promise.resolve()
+    if (!settlePromise) {
+      settlePromise = new Promise((resolve) => setTimeout(resolve, ms)).then(() => {
+        settled = true
+      })
+    }
+    return settlePromise
+  }
+
   // ---- close --------------------------------------------------------------
   let closing = null
-  function close() {
-    if (!closing) closing = closeOnce()
+  function close(options = {}) {
+    if (!closing) {
+      const requested = options && typeof options === 'object' ? options.settleMs : undefined
+      closing = closeOnce(settleDelayOf(requested))
+    }
     return closing
   }
 
-  async function closeOnce() {
-    // 1) 先停止接收并断开所有连接（含长轮询），再释放插件注册的东西。
+  async function closeOnce(settleMs) {
+    // 0) 先给插件 detached 的落盘一个窗口，再拆载体——顺序很重要：server 一停、
+    //    effect 一释放，调用方紧接着 dispose() 沙箱，晚到的写会在 rmSync 之后
+    //    把沙箱根重新建出来。`settleMs: 0` 跳过这一步（显式快速关闭）。
+    await settle({ ms: settleMs })
+    // 1) 停止接收并断开所有连接（含长轮询），再释放插件注册的东西。
     if (server.listening) {
       await new Promise((resolve) => {
         server.close(() => resolve())
@@ -419,6 +475,10 @@ export async function createFakeHost(options = {}) {
     server.off('error', onServerError)
     listeners.clear()
     closed = true
+    // 返回对象带 `settled`：这次 close 是否真的等过落盘窗口。`settleMs: 0` 是
+    // 显式跳过，`settled` 为 false（残骸由调用方负责）；`settleMs` 保留调用方
+    // 请求的窗口长度，便于在断言里把「没等」与「等了多久」分开说。
+    return { settled, settleMs }
   }
 
   return {
@@ -432,7 +492,11 @@ export async function createFakeHost(options = {}) {
     effects,
     injections,
     connectionFetch,
-    close
+    close,
+    settle,
+    get settled() {
+      return settled
+    }
   }
 }
 

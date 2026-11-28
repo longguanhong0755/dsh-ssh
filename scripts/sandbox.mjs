@@ -1,0 +1,847 @@
+// 一条命令的「完全虚拟环境」测试驱动：把 sandbox-env（环境隔离层）与 sandbox-host
+// （假 DSH 宿主 + 真 loopback）串成 7 个 phase，退出码给 CI 用。
+//
+// 这个命令**证明什么 / 不证明什么**见 `docs/sandbox-testing.md` —— 先读文档再改这里。
+// 任何新 phase、新断言都要先在文档里写清「证明什么」；**不允许**为了让 Windows 上的
+// 抖动过去而静默放宽阈值（抖动要上报，不能悄悄吞掉）。
+//
+// 用法：
+//   node scripts/sandbox.mjs                  # 全套 phase，人读输出（stdout 是报告）
+//   node scripts/sandbox.mjs --json           # stdout 恰好一行 JSON，诊断信息走 stderr
+//   node scripts/sandbox.mjs --keep           # 保留沙箱目录，路径回在结果 keptAt 里
+//   node scripts/sandbox.mjs --only=boot,sweep
+//   node scripts/sandbox.mjs --soak=30        # soak 轮数（默认 10，允许 1..200）
+//
+// 退出码：0 全过 / 1 有断言失败 / 2 环境或前置失败（fail-closed：assertIsolated() 抛错必须 2，
+// 不许「先跑跑看」）。
+//
+// 红线（本文件自己遵守）：只读真 `~/.dsh`（snapshotRealState / verifyRealStateUnchanged
+// 快照比对）；除 127.0.0.1 loopback 外不建任何网络；插件只经真 `apply()` 进来，不 import
+// `lib/ssh.js`；不碰 `scripts/sandbox-env.mjs` / `scripts/sandbox-host.mjs` 的语义。
+import { existsSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+
+import {
+  createSandbox,
+  installEnv,
+  snapshotRealState,
+  verifyRealStateUnchanged
+} from './sandbox-env.mjs'
+import { createFakeHost } from './sandbox-host.mjs'
+
+// ---------------------------------------------------------------------------
+// 常量
+// ---------------------------------------------------------------------------
+
+const PHASE_NAMES = ['env', 'boot', 'sweep', 'parity', 'soak', 'dwell', 'teardown']
+const DEFAULT_SOAK_CYCLES = 10
+const MAX_SOAK_CYCLES = 200
+/** 单条 http 请求的硬超时：路由挂住必须是可观测的失败，而不是把驱动一起挂死。 */
+const REQUEST_TIMEOUT_MS = 5000
+/**
+ * `host.close()` 只能给插件 detached 工作一个**固定长度的落盘窗口**（假宿主默认自带
+ * 100ms settle），不是「因果等待它们结束」。真 `apply()` 里的 `store.load()` 首次写
+ * `dsh-home/ssh-remote/state.json` 就是这种游离工作：关闭后立刻 `sandbox.dispose()`
+ * 会让那次写在 rmSync 之后把沙箱根重建出来，在 %TEMP% 留下 `dsh-ssh-sandbox-*` 残骸。
+ * 驱动自己再留一道 > 任务书要求的 100ms 窗口兜底（不依赖底座是否带 settle 钩子）。
+ */
+const SETTLE_MS = 150
+/** soak 每轮 close() 之后的 settle 窗口（同上，给每轮的 detached 工作留出落盘时间）。 */
+const SOAK_SETTLE_MS = 120
+/** dwell：静置观察窗。 */
+const DWELL_MS = 1500
+/**
+ * 真 DSH 实例每约 5s 重写自己的 `~/.dsh/ssh-remote/state.json`（mtime/大小变）。
+ * 只有**恰好**是 state.json 的 stat 抖动才走「显式排除 + 重新严格比对」的已知路径；
+ * 新增/消失文件一律按失败处理。见 docs/sandbox-testing.md。
+ */
+const KNOWN_STATE_JITTER = /^~ state\.json \((?:mtime|size \d+ → \d+)\)$/u
+
+const USAGE = `用法: node scripts/sandbox.mjs [--json] [--keep] [--only=<phase,...>] [--soak=<N>]
+
+phase（按顺序）: ${PHASE_NAMES.join(', ')}
+  env       一次性临时沙箱 + env 隔离判定 + 真环境只读快照
+  boot      真 apply() 进假宿主（import 必须在 installEnv 之后）
+  sweep     枚举 web 载体 GET 路由逐条 fetch，断言没有 5xx
+  parity    同一路由再用 connection 载体发一次，断言状态码相同
+  soak      反复 apply → 请求 → close，断言资源计数回到基线 ±1
+  dwell     静置 ${DWELL_MS}ms 后 fatal / transportErrors 仍为空
+  teardown  close → restore → dispose → 真环境零改动（核心证据）
+
+退出码: 0 全过 / 1 断言失败 / 2 环境或前置失败（fail-closed）`
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+/** 诊断/进度一律走 stderr：stdout 只留给最终报告（--json 时就是那一行）。 */
+function err(line) {
+  process.stderr.write(`${line}\n`)
+}
+
+function stringify(value) {
+  if (typeof value === 'string') return value
+  if (value instanceof Error) return value.stack || value.message
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function sleep(ms) {
+  // 结构性豁免：句柄在调用方 await 的 Promise 里 fire-and-forget，没有可清理的 timer。
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** console.* → stderr，并留一份最近日志尾巴给断言用（插件 apply() 的启动行要能查）。 */
+const LOG_TAIL = []
+const LOG_TAIL_LIMIT = 400
+function redirectConsoleToStderr() {
+  const write = (args) => {
+    const line = args.map(stringify).join(' ')
+    LOG_TAIL.push(line)
+    if (LOG_TAIL.length > LOG_TAIL_LIMIT) LOG_TAIL.shift()
+    process.stderr.write(`${line}\n`)
+  }
+  console.log = (...args) => write(args)
+  console.warn = (...args) => write(args)
+  console.error = (...args) => write(args)
+  console.debug = (...args) => write(args)
+}
+
+/** 带回调的整段写入：确保 --json 那一行在 process.exit 之前真的落到 stdout。 */
+function writeAll(stream, text) {
+  return new Promise((resolve, reject) => {
+    stream.write(text, (error) => (error ? reject(error) : resolve()))
+  })
+}
+
+class UsageError extends Error {}
+/** 环境/前置失败 → 退出码 2（fail-closed，不再继续跑）。 */
+class PreconditionError extends Error {}
+/** 断言失败 → 退出码 1。 */
+class PhaseError extends Error {}
+
+// ---------------------------------------------------------------------------
+// 参数与 phase 依赖
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const opts = { json: false, keep: false, only: null, soak: DEFAULT_SOAK_CYCLES, help: false }
+  for (const raw of argv) {
+    if (raw === '--json') {
+      opts.json = true
+    } else if (raw === '--keep') {
+      opts.keep = true
+    } else if (raw === '--help' || raw === '-h') {
+      opts.help = true
+    } else if (raw.startsWith('--only=')) {
+      const names = raw.slice('--only='.length).split(',').map((name) => name.trim()).filter(Boolean)
+      if (names.length === 0) throw new UsageError('--only= 需要至少一个 phase 名')
+      const unknown = names.filter((name) => !PHASE_NAMES.includes(name))
+      if (unknown.length > 0) {
+        throw new UsageError(`--only 里有未知 phase: ${unknown.join(',')}（可选: ${PHASE_NAMES.join(',')}）`)
+      }
+      opts.only = [...new Set(names)]
+    } else if (raw.startsWith('--soak=')) {
+      const text = raw.slice('--soak='.length)
+      const cycles = Number(text)
+      if (!Number.isInteger(cycles) || cycles < 1 || cycles > MAX_SOAK_CYCLES) {
+        throw new UsageError(`--soak 需要 1..${MAX_SOAK_CYCLES} 的整数，收到 ${JSON.stringify(text)}`)
+      }
+      opts.soak = cycles
+    } else {
+      throw new UsageError(`未知参数: ${raw}`)
+    }
+  }
+  return opts
+}
+
+/**
+ * 展开「实际要跑」的 phase：选中的 phase + 它的前置（env 永远是前置；teardown 也永远跑，
+ * 因为它是「完全虚拟」的核心证据，不能因为 --only 就跳过；boot 是 sweep/parity/soak/dwell
+ * 的前置，因为 import 必须发生在 installEnv 之后）。
+ */
+function expandNeeded(selected) {
+  const needed = new Set(selected)
+  needed.add('env')
+  needed.add('teardown')
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const phase of PHASES) {
+      if (!needed.has(phase.name)) continue
+      for (const requirement of phase.requires ?? []) {
+        if (!needed.has(requirement)) {
+          needed.add(requirement)
+          grew = true
+        }
+      }
+    }
+  }
+  return needed
+}
+
+// ---------------------------------------------------------------------------
+// 资源计数（soak 的泄漏判据）
+// ---------------------------------------------------------------------------
+
+/** `process.getActiveResourcesInfo()` → `{Kind: count}`（只含还在活动句柄里的种类）。 */
+function countResources() {
+  const counts = {}
+  for (const kind of process.getActiveResourcesInfo()) counts[kind] = (counts[kind] ?? 0) + 1
+  return counts
+}
+
+function resourceDelta(before, after) {
+  const delta = {}
+  for (const kind of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const change = (after[kind] ?? 0) - (before[kind] ?? 0)
+    if (change !== 0) delta[kind] = change
+  }
+  return delta
+}
+
+// ---------------------------------------------------------------------------
+// http / 载体小工具
+// ---------------------------------------------------------------------------
+
+/**
+ * 走真 loopback 取一条路由。带 `connection: close`：不留下 undici keep-alive 的空闲
+ * 连接，soak 的基线才不会被前一个 phase 的池化连接干扰（否则那些 socket 会在 soak
+ * 中途按 4s keep-alive 自己关掉，资源计数出现无意义的 -1/-2）。
+ */
+async function httpGet(host, path) {
+  const response = await fetch(`http://127.0.0.1:${host.port}${path}`, {
+    headers: { connection: 'close' },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  })
+  // 必须把 body 读完：不读的话 socket 不算释放，计数会飘。
+  await response.arrayBuffer().catch(() => {})
+  return response.status
+}
+
+async function connectionGet(host, path) {
+  const response = await host.connectionFetch(path.startsWith('/api/') ? path : `/api${path}`)
+  await response.arrayBuffer().catch(() => {})
+  return response.status
+}
+
+function methodList(methods) {
+  return Array.isArray(methods) ? methods.map((method) => String(method).toUpperCase()) : []
+}
+
+/** `methods` 缺省（ANY）或包含 GET 才主动发 GET；其余算「非 GET 路由」。 */
+function isGetAllowed(methods) {
+  const list = methodList(methods)
+  return list.length === 0 || list.includes('GET')
+}
+
+function requireHost(state) {
+  if (!state.host) throw new PhaseError('假宿主未建立（boot 没跑或没跑成）')
+  return state.host
+}
+
+// ---------------------------------------------------------------------------
+// 真环境零改动：strict 一次，已知 state.json 抖动才走显式排除
+// ---------------------------------------------------------------------------
+
+function checkRealState(before) {
+  const first = verifyRealStateUnchanged(before)
+  if (first.ok) {
+    return { ok: true, diffs: [], target: first.target, ignored: first.ignored, jitter: false, attempts: 1 }
+  }
+  const knownJitter = first.diffs.length > 0 && first.diffs.every((diff) => KNOWN_STATE_JITTER.test(diff))
+  if (!knownJitter) {
+    return { ok: false, diffs: first.diffs, target: first.target, ignored: first.ignored, jitter: false, attempts: 1 }
+  }
+  // 已知来源：开发机上**正在跑的真 DSH 实例**每约 5s 重写自己的 state.json（内容里是
+  // 连接健康计数），mtime/大小会变，和本沙箱动作无关。这里不是「放宽阈值」：把
+  // state.json 显式排除后，**其余全部文件与整个路径集合**重新严格比对一遍；排除项、
+  // 首次 diff 都写进结果和报告（docs/sandbox-testing.md「已知边界 / 残余」）。
+  const second = verifyRealStateUnchanged(before, { ignore: ['state.json'] })
+  return {
+    ok: second.ok,
+    diffs: second.diffs,
+    target: second.target,
+    ignored: second.ignored,
+    jitter: true,
+    attempts: 2,
+    firstAttemptDiffs: first.diffs,
+    diagnostic:
+      '真 DSH 实例每约 5s 重写 ~/.dsh/ssh-remote/state.json（mtime/size 抖动，与沙箱无关）；' +
+      '已显式排除该文件的 stat 比对，其余文件与路径集合仍严格比对。'
+  }
+}
+
+// ---------------------------------------------------------------------------
+// phase 1: env
+// ---------------------------------------------------------------------------
+
+function runEnv(state) {
+  try {
+    state.sandbox = createSandbox({ keep: state.opts.keep })
+    state.restore = installEnv(state.sandbox)
+    // fail-closed 的关键一跳：三条隔离判据（root 在 tmpdir 下、env 指向沙箱、
+    // homedir() 解析到沙箱家目录）任何一条不满足都在这里抛错 → 退出码 2，不再往下跑。
+    state.sandbox.assertIsolated()
+    state.before = snapshotRealState(state.sandbox.realHome)
+  } catch (error) {
+    throw new PreconditionError(
+      `${error.code ? `[${error.code}] ` : ''}${error.message}`
+    )
+  }
+  if (state.before.error) {
+    throw new PreconditionError(`真环境快照读取失败（跑前就无法证明零改动）: ${state.before.error}`)
+  }
+  const snapshot = state.before.missing ? 'missing' : `${state.before.entries.length} entries`
+  return [
+    `root=${state.sandbox.root}`,
+    `dshHome=${state.sandbox.dshHome}`,
+    `realHome=${state.sandbox.realHome} (${state.sandbox.realHomeSource})`,
+    `snapshot=${snapshot}`
+  ].join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// phase 2: boot —— 真 apply() 进假宿主
+// ---------------------------------------------------------------------------
+
+async function runBoot(state) {
+  const mark = LOG_TAIL.length
+  let plugin
+  try {
+    // 必须在 installEnv 之后：`lib/index.js:27` 的 resolveDshHome() 在 import 时
+    // 就把 process.env.DSH_HOME 读成了常量，import 早了会指向真 ~/.dsh。
+    plugin = await import(new URL('../lib/index.js', import.meta.url).href)
+  } catch (error) {
+    throw new PreconditionError(`插件 import 失败: ${error.message}`)
+  }
+  state.plugin = plugin
+  try {
+    state.host = await createFakeHost()
+  } catch (error) {
+    throw new PreconditionError(`假宿主无法 listen 127.0.0.1: ${error.message}`)
+  }
+  const host = state.host
+  try {
+    plugin.apply(host.ctx)
+  } catch (error) {
+    throw new PhaseError(`真 apply(ctx) 抛错: ${error.message}`)
+  }
+
+  const carrier = (name) => host.injections.find((entry) => entry.names.includes(name))
+  const unresolved = ['webServer', 'connection'].filter((name) => carrier(name)?.resolved !== true)
+  if (unresolved.length > 0) {
+    throw new PhaseError(
+      `注入载体未 resolved: ${unresolved.join(',')}（injections=${JSON.stringify(host.injections)}）`
+    )
+  }
+  if (!(host.routes.length > 0)) throw new PhaseError('apply() 之后 web 载体没有登记任何路由')
+  if (host.effects.length === 0) {
+    throw new PhaseError('apply() 没有注册 ctx.effect：close() 时插件资源不会被释放')
+  }
+  if (host.fatal.length > 0) {
+    throw new PhaseError(`apply() 期间出现进程级 fatal: ${JSON.stringify(host.fatal)}`)
+  }
+  // 直接证据：插件自己打印的 dsh home 必须是沙箱里的那个（证明 import 时读的是沙箱 env）。
+  const startLine = LOG_TAIL.slice(mark).find((line) => line.includes('starting (dsh home: '))
+  if (!startLine) {
+    throw new PhaseError(
+      `apply() 没有输出 dsh home 启动行，无法证明 import 时读了沙箱 env（日志: ${LOG_TAIL.slice(mark, mark + 3).join(' | ') || '空'}）`
+    )
+  }
+  if (!startLine.includes(state.sandbox.dshHome)) {
+    throw new PhaseError(`插件解析出的 dsh home 不是沙箱: ${startLine}`)
+  }
+  state.bootRan = true
+  const resolvedNames = host.injections
+    .filter((entry) => entry.resolved)
+    .map((entry) => entry.names.join(','))
+    .join(' ')
+  return [
+    `routes=${host.routes.length}`,
+    `effects=${host.effects.length}`,
+    `carriers=webServer:true,connection:true`,
+    `resolvedSet=[${resolvedNames}]`,
+    `dshHome=sandbox`
+  ].join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// phase 3: sweep —— 每条 GET 路由真 http 打一遍，断言没有 5xx
+// ---------------------------------------------------------------------------
+
+async function runSweep(state) {
+  const host = requireHost(state)
+  const sweep = { total: host.routes.length, requests: 0, ok: 0, fail: 0, statuses: {}, results: [], skipped: [] }
+  state.sweep = sweep
+  const getRoutes = []
+  for (const route of host.routes) {
+    if (isGetAllowed(route.methods)) {
+      getRoutes.push(route)
+    } else {
+      sweep.skipped.push({
+        path: route.path,
+        methods: methodList(route.methods),
+        reason: '非 GET 路由：不主动发写请求，方法语义由降级用例覆盖'
+      })
+    }
+  }
+  if (getRoutes.length === 0) {
+    throw new PhaseError(`没有可 GET 的路由（routes=${host.routes.length}）`)
+  }
+
+  for (const route of getRoutes) {
+    const startedAt = Date.now()
+    sweep.requests += 1
+    try {
+      const status = await httpGet(host, route.path)
+      sweep.results.push({ path: route.path, method: 'GET', status, ms: Date.now() - startedAt })
+      sweep.statuses[status] = (sweep.statuses[status] ?? 0) + 1
+      // 断言只有「没有 5xx」：400/404/405 是缺参数、未知 id、方法不符的预期拒绝。
+      if (status >= 500) sweep.fail += 1
+      else sweep.ok += 1
+    } catch (error) {
+      const reason = error.name === 'TimeoutError' ? `timeout>${REQUEST_TIMEOUT_MS}ms` : stringify(error)
+      sweep.results.push({ path: route.path, method: 'GET', status: 0, error: reason, ms: Date.now() - startedAt })
+      sweep.fail += 1
+    }
+  }
+
+  const http2xx = Object.keys(sweep.statuses).some((code) => Number(code) >= 200 && Number(code) < 300)
+  if (sweep.fail > 0) {
+    const bad = sweep.results.filter((row) => row.status === 0 || row.status >= 500).slice(0, 5)
+    throw new PhaseError(`sweep 有 ${sweep.fail} 条 5xx/请求失败: ${JSON.stringify(bad)}`)
+  }
+  if (!http2xx) throw new PhaseError('sweep 一条 2xx 都没有：所有路由都不可用')
+  const histogram = Object.entries(sweep.statuses).map(([code, count]) => `${code}:${count}`).join(',')
+  return [
+    `total=${sweep.total}`,
+    `requests=${sweep.requests}`,
+    `ok=${sweep.ok}`,
+    `fail=0`,
+    `skipped=${sweep.skipped.length}`,
+    `statuses=${histogram}`
+  ].join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// phase 4: parity —— 双载体对同一路由给同一状态码
+// ---------------------------------------------------------------------------
+
+async function runParity(state) {
+  const host = requireHost(state)
+  if (!state.sweep) throw new PhaseError('没有 sweep 结果可比对')
+  const parity = { checked: 0, mismatched: [] }
+  state.parity = parity
+  const swept = state.sweep.results.filter((row) => typeof row.status === 'number' && row.status > 0)
+  for (const row of swept) {
+    try {
+      const status = await connectionGet(host, `/api${row.path}`)
+      parity.checked += 1
+      if (status !== row.status) {
+        parity.mismatched.push({ path: row.path, web: row.status, connection: status })
+      }
+    } catch (error) {
+      parity.mismatched.push({ path: row.path, web: row.status, connection: null, error: stringify(error) })
+    }
+  }
+  if (parity.checked === 0) throw new PhaseError('parity 没有可比对的成功请求')
+  if (parity.mismatched.length > 0) {
+    throw new PhaseError(
+      `双载体状态码不一致 ${parity.mismatched.length} 条（web vs connection）: ` +
+        `${JSON.stringify(parity.mismatched.slice(0, 8))}`
+    )
+  }
+  return `checked=${parity.checked} mismatched=0`
+}
+
+// ---------------------------------------------------------------------------
+// phase 5: soak —— 反复 apply → 请求 → close，资源计数回到基线 ±1
+// ---------------------------------------------------------------------------
+
+async function runSoak(state) {
+  const host = requireHost(state)
+  const cycles = state.opts.soak
+  // 基线在 soak 开始时取：sweep/parity 用 connection:close 收干净了，boot 宿主还剩
+  // 自己的 TCPServerWrap，属于「稳态」，不该被算成泄漏。
+  await sleep(SOAK_SETTLE_MS)
+  const baseline = countResources()
+  const soak = { cycles, baseline, leaks: [], release: null, sequence: [] }
+  state.soak = soak
+  let completed = 0
+
+  for (let index = 0; index < cycles; index += 1) {
+    const before = countResources()
+    let cycleHost = null
+    try {
+      cycleHost = await createFakeHost()
+      state.plugin.apply(cycleHost.ctx)
+      const health = await httpGet(cycleHost, '/ssh-remote/health')
+      if (health !== 200) throw new PhaseError(`soak 第 ${index + 1} 轮 health 不是 200: ${health}`)
+      const missing = await httpGet(cycleHost, `/ssh-remote/__sandbox_missing_${index}`)
+      if (missing !== 404) throw new PhaseError(`soak 第 ${index + 1} 轮未知路径不是 404: ${missing}`)
+      const bridged = await connectionGet(cycleHost, '/api/ssh-remote/health')
+      if (bridged !== 200) throw new PhaseError(`soak 第 ${index + 1} 轮 connection 载体 health 不是 200: ${bridged}`)
+    } finally {
+      if (cycleHost) await cycleHost.close()
+      await sleep(SOAK_SETTLE_MS)
+    }
+    completed += 1
+    const after = countResources()
+    const delta = resourceDelta(before, after)
+    soak.sequence.push({ cycle: index + 1, before, after })
+    const overThreshold = Object.entries(delta).filter(([, change]) => Math.abs(change) > 1)
+    // 注册数 == 释放数：close() 之后路由镜像必须归零、ctx.effect 必须全部 disposed。
+    const released = cycleHost.routes.length === 0 && cycleHost.effects.length > 0 &&
+      cycleHost.effects.every((record) => record.disposed)
+    const cycleFatal = cycleHost.fatal.length > 0 || cycleHost.transportErrors.length > 0
+    if (overThreshold.length > 0 || !released || cycleFatal) {
+      soak.leaks.push({
+        cycle: index + 1,
+        delta,
+        routesAfterClose: cycleHost.routes.length,
+        effectsTotal: cycleHost.effects.length,
+        effectsDisposed: cycleHost.effects.filter((record) => record.disposed).length,
+        fatal: cycleHost.fatal,
+        transportErrors: cycleHost.transportErrors
+      })
+      // 前 3 个泄漏点足够定位；--soak=30 时没必要把剩余轮次跑完。
+      if (soak.leaks.length >= 3) break
+    }
+  }
+
+  soak.release = {
+    cyclesRun: completed,
+    routesAfterClose: 0,
+    effectsDisposed: 'all'
+  }
+  if (soak.leaks.length > 0) {
+    throw new PhaseError(
+      `soak 有 ${soak.leaks.length} 轮超出基线 ±1 或释放不全: ${JSON.stringify(soak.leaks)}；` +
+        `计数序列: ${JSON.stringify(soak.sequence)}`
+    )
+  }
+  return `cycles=${completed} baseline=${JSON.stringify(baseline)} leaks=0 release=clean`
+}
+
+// ---------------------------------------------------------------------------
+// phase 6: dwell —— 静置后仍无进程级异常 / 传输层错误
+// ---------------------------------------------------------------------------
+
+async function runDwell(state) {
+  const host = requireHost(state)
+  await sleep(DWELL_MS)
+  if (host.fatal.length > 0) {
+    throw new PhaseError(`静置 ${DWELL_MS}ms 后发现进程级 fatal: ${JSON.stringify(host.fatal)}`)
+  }
+  if (host.transportErrors.length > 0) {
+    throw new PhaseError(`静置 ${DWELL_MS}ms 后发现 transportErrors: ${JSON.stringify(host.transportErrors)}`)
+  }
+  return `idle=${DWELL_MS}ms fatal=0 transportErrors=0`
+}
+
+// ---------------------------------------------------------------------------
+// phase 7: teardown —— close → restore → dispose → 真环境零改动
+// ---------------------------------------------------------------------------
+
+async function runTeardown(state) {
+  const sandbox = state.sandbox
+  const notes = []
+
+  // 1) close()：释放插件在假宿主上登记的一切。
+  if (state.host) await state.host.close()
+
+  // 2) settle：close() 不等插件 detached 的 store.load() 首次写盘（见 SETTLE_MS 注释）。
+  await sleep(SETTLE_MS)
+
+  // 3) 沙箱里那份 state.json 必须存在：证明插件确实把 DSH_HOME 解析到了沙箱。
+  if (state.bootRan) {
+    const sandboxState = join(sandbox.dshHome, 'ssh-remote', 'state.json')
+    if (!existsSync(sandboxState)) {
+      throw new PhaseError(`插件没有把 state.json 写进沙箱 dshHome（${sandboxState}），DSH_HOME 解析可疑`)
+    }
+    notes.push('sandboxState=true')
+  }
+
+  // 4) restore() → dispose()：先显式收回 env，再删临时根（dispose 自己也会兜底 restore）。
+  if (state.restore) {
+    state.restore()
+    state.restore = null
+  }
+  if (sandbox) sandbox.dispose()
+
+  // 5) 残骸检查：settle 之后还冒出来的写属于已知的 detached 竞争，再清一次并明确报出来。
+  let lateWrite = false
+  if (sandbox && !sandbox.keep) {
+    await sleep(60)
+    if (existsSync(sandbox.root)) {
+      lateWrite = true
+      err(`[sandbox] 警告: dispose 之后沙箱根又被重建（detached 写晚于 settle），已再次清理: ${sandbox.root}`)
+      rmSync(sandbox.root, { recursive: true, force: true })
+    }
+    if (existsSync(sandbox.root)) throw new PhaseError(`沙箱根清理失败，%TEMP% 有残骸: ${sandbox.root}`)
+    notes.push(`sandboxRemoved=true${lateWrite ? ' (lateWrite)' : ''}`)
+  } else if (sandbox) {
+    notes.push(`kept=${sandbox.root}`)
+  }
+
+  // 6) 核心证据：真 ~/.dsh/ssh-remote 零改动。失败必须 fail，不许 skip。
+  const realState = checkRealState(state.before)
+  state.realState = realState
+  if (!realState.ok) {
+    const diagnostic = !realState.jitter
+      ? '；诊断：若真 DSH 实例正在运行，它每约 5s 重写 state.json；本驱动只对「恰好是 state.json 的 stat 抖动」走显式排除，新增/消失文件一律失败。请停止该实例后重跑。'
+      : ''
+    throw new PhaseError(`真环境被改动: ${realState.diffs.join(', ') || '(ok=false 但没有 diffs)'}${diagnostic}`)
+  }
+  notes.push(
+    `realState=ok ignored=${JSON.stringify(realState.ignored)} jitter=${realState.jitter} attempts=${realState.attempts}`
+  )
+
+  // 7) 进程级监听回到基线：假宿主 close() 必须摘掉 unhandledRejection/uncaughtException。
+  const listenerLeaks = ['uncaughtException', 'unhandledRejection'].filter(
+    (event) => process.listenerCount(event) !== state.listenerBaseline[event]
+  )
+  if (listenerLeaks.length > 0) {
+    throw new PhaseError(`进程级监听未回到基线: ${listenerLeaks.join(',')}`)
+  }
+  notes.push('listeners=restored')
+  return notes.join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// phase 表 / 执行器
+// ---------------------------------------------------------------------------
+
+const PHASES = [
+  { name: 'env', run: runEnv, requires: [] },
+  { name: 'boot', run: runBoot, requires: ['env'] },
+  { name: 'sweep', run: runSweep, requires: ['boot'] },
+  { name: 'parity', run: runParity, requires: ['sweep'] },
+  { name: 'soak', run: runSoak, requires: ['boot'] },
+  { name: 'dwell', run: runDwell, requires: ['boot'] },
+  { name: 'teardown', run: runTeardown, requires: [] }
+]
+
+function createState(opts) {
+  return {
+    opts,
+    sandbox: null,
+    host: null,
+    plugin: null,
+    restore: null,
+    before: null,
+    bootRan: false,
+    sweep: null,
+    parity: null,
+    soak: null,
+    realState: {
+      ok: false,
+      diffs: [],
+      target: null,
+      ignored: [],
+      jitter: false,
+      skipped: true
+    },
+    listenerBaseline: {
+      uncaughtException: process.listenerCount('uncaughtException'),
+      unhandledRejection: process.listenerCount('unhandledRejection')
+    }
+  }
+}
+
+/**
+ * 按顺序跑 phase。返回退出码：0 / 1 / 2。
+ * 失败语义：env（隔离判定）抛错 → 2 并立刻停（fail-closed）；其余断言失败 → 1 并继续跑
+ * 不依赖它的 phase；被依赖的 phase 失败 → 后继 skip（不会把 skip 当 pass）。
+ */
+async function runPhases(state, report) {
+  const selected = state.opts.only ? new Set(state.opts.only) : new Set(PHASE_NAMES)
+  const needed = expandNeeded(selected)
+  const failed = new Set()
+  const blocked = new Set()
+  let exitCode = 0
+
+  for (const phase of PHASES) {
+    const startedAt = Date.now()
+    const record = { name: phase.name, status: 'skip', ms: 0, detail: '' }
+
+    if (!needed.has(phase.name)) {
+      record.detail = '未选中（--only）'
+      report.phases.push(record)
+      continue
+    }
+    const blocker = (phase.requires ?? []).find(
+      (requirement) => failed.has(requirement) || blocked.has(requirement)
+    )
+    if (blocker) {
+      // 前置没通过：这条 phase 的断言一条都没验证，必须标 skip（不能算 pass）。
+      record.detail = `前置 phase 未通过: ${blocker}`
+      report.phases.push(record)
+      blocked.add(phase.name)
+      continue
+    }
+    const prerequisite = !selected.has(phase.name) && phase.name !== 'env' && phase.name !== 'teardown'
+    try {
+      const detail = await phase.run(state)
+      record.status = 'pass'
+      record.ms = Date.now() - startedAt
+      record.detail = [prerequisite ? '前置（被选中的 phase 需要）' : '', detail].filter(Boolean).join('；')
+      err(`[sandbox] pass ${phase.name} (${record.ms}ms) ${detail}`)
+    } catch (error) {
+      record.status = 'fail'
+      record.ms = Date.now() - startedAt
+      const isPrecondition = error instanceof PreconditionError
+      record.detail = isPrecondition ? `前置失败: ${error.message}` : stringify(error.message)
+      report.phases.push(record)
+      failed.add(phase.name)
+      err(`[sandbox] FAIL ${phase.name} (${record.ms}ms) ${record.detail}`)
+      if (isPrecondition) {
+        exitCode = 2
+        break // fail-closed：环境都证明不了，后面的断言没有意义。
+      }
+      if (exitCode === 0) exitCode = 1
+      continue
+    }
+    report.phases.push(record)
+  }
+  return exitCode
+}
+
+/** 兜底清理：任何提前退出都把 env 收回、把沙箱（按 keep）处理掉。幂等。 */
+async function settleAndDispose(state) {
+  try {
+    if (state.host) await state.host.close()
+  } catch (error) {
+    err(`[sandbox] 兜底 close 失败: ${stringify(error)}`)
+  }
+  if (state.host) await sleep(SETTLE_MS)
+  try {
+    if (state.restore) state.restore()
+    state.restore = null
+  } catch (error) {
+    err(`[sandbox] 兜底 restore 失败: ${stringify(error)}`)
+  }
+  try {
+    if (state.sandbox) state.sandbox.dispose()
+  } catch (error) {
+    err(`[sandbox] 兜底 dispose 失败: ${stringify(error)}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 报告
+// ---------------------------------------------------------------------------
+
+function formatHuman(report) {
+  const lines = []
+  const root = report.sandboxRoot ?? '-'
+  lines.push(`dsh-ssh 虚拟环境测试  ${report.durationMs}ms  root=${root}`)
+  if (report.error) lines.push(`error: ${report.error}`)
+  for (const phase of report.phases) {
+    const tag = phase.status === 'pass' ? '[pass]' : phase.status === 'fail' ? '[FAIL]' : '[skip]'
+    lines.push(`${tag} ${phase.name.padEnd(8)} ${String(phase.ms).padStart(5)}ms  ${phase.detail}`)
+  }
+  if (report.sweep) {
+    const statuses = Object.entries(report.sweep.statuses ?? {})
+      .map(([code, count]) => `${code}:${count}`)
+      .join(',')
+    lines.push(
+      `sweep   : total=${report.sweep.total} requests=${report.sweep.requests} ok=${report.sweep.ok} ` +
+        `fail=${report.sweep.fail} skipped=${report.sweep.skipped?.length ?? 0} statuses=${statuses}`
+    )
+  }
+  if (report.parity) {
+    lines.push(`parity  : checked=${report.parity.checked} mismatched=${report.parity.mismatched?.length ?? 0}`)
+  }
+  if (report.soak) {
+    lines.push(
+      `soak    : cycles=${report.soak.cycles} baseline=${JSON.stringify(report.soak.baseline)} ` +
+        `leaks=${report.soak.leaks?.length ?? 0}`
+    )
+  }
+  if (report.realState) {
+    const ignored = report.realState.ignored?.length ? JSON.stringify(report.realState.ignored) : '[]'
+    lines.push(`realState: ok=${report.realState.ok} diffs=${report.realState.diffs?.length ?? 0} ignored=${ignored}`)
+    if (report.realState.jitter) lines.push(`  诊断: ${report.realState.diagnostic}`)
+    for (const diff of report.realState.diffs ?? []) lines.push(`  ${diff}`)
+  }
+  if (report.keptAt) lines.push(`keptAt  : ${report.keptAt}（沙箱保留，排查后手动删）`)
+  lines.push(report.ok ? 'RESULT: PASS (exit 0)' : `RESULT: FAIL (exit ${report.exitCode})`)
+  return lines.join('\n')
+}
+
+function publicReport(state, startedAt, exitCode, phases = []) {
+  const report = {
+    ok: exitCode === 0,
+    exitCode,
+    durationMs: Date.now() - startedAt,
+    sandboxRoot: state.sandbox?.root ?? null,
+    phases,
+    sweep: state.sweep ?? { total: 0, requests: 0, ok: 0, fail: 0, statuses: {}, results: [], skipped: [] },
+    parity: state.parity ?? { checked: 0, mismatched: [] },
+    soak: state.soak ?? { cycles: 0, baseline: {}, leaks: [] },
+    realState: state.realState
+  }
+  if (state.opts?.keep && state.sandbox?.root) report.keptAt = state.sandbox.root
+  return report
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const startedAt = Date.now()
+  redirectConsoleToStderr()
+  const argv = process.argv.slice(2)
+  const jsonWanted = argv.includes('--json')
+
+  let opts = null
+  let exitCode = 2
+  let state = createState({ keep: false, soak: DEFAULT_SOAK_CYCLES, only: null })
+  let report = publicReport(state, startedAt, exitCode)
+
+  try {
+    opts = parseArgs(argv)
+  } catch (error) {
+    if (!(error instanceof UsageError)) throw error
+    err(`参数错误: ${error.message}`)
+    err(USAGE)
+    state = createState({ keep: false, soak: DEFAULT_SOAK_CYCLES, only: null })
+    report = publicReport(state, startedAt, 2)
+    report.error = error.message
+    if (!jsonWanted) await writeAll(process.stdout, `${formatHuman(report)}\n`)
+    else await writeAll(process.stdout, `${JSON.stringify(report)}\n`)
+    return 2
+  }
+
+  if (opts.help) {
+    await writeAll(process.stdout, `${USAGE}\n`)
+    return 0
+  }
+
+  state = createState(opts)
+  try {
+    exitCode = await runPhases(state, report)
+  } catch (error) {
+    // 驱动自身崩了：把栈打到 stderr，退出码算断言失败（1），绝不把崩溃当通过。
+    err(`[sandbox] 驱动内部错误: ${stringify(error)}`)
+    report.error = `驱动内部错误: ${stringify(error)}`
+    exitCode = 1
+  } finally {
+    await settleAndDispose(state)
+  }
+
+  report = publicReport(state, startedAt, exitCode, report.phases)
+  if (jsonWanted) await writeAll(process.stdout, `${JSON.stringify(report)}\n`)
+  else await writeAll(process.stdout, `${formatHuman(report)}\n`)
+  return exitCode
+}
+
+const exitCode = await main()
+// 显式 exit：所有句柄都已在 teardown/兜底里收掉；用退出码而不是自然退出来保证 CI 语义。
+process.exit(exitCode)
