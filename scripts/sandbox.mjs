@@ -39,6 +39,7 @@
 // 快照比对）；除 127.0.0.1 loopback 外不建任何网络；插件只经真 `apply()` 进来，不 import
 // `lib/ssh.js`；不碰 `scripts/sandbox-env.mjs` / `scripts/sandbox-host.mjs` 的语义。
 import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -508,32 +509,69 @@ async function connectionGetDetailed(host, path) {
 }
 
 /**
- * write phase 的请求器：GET / POST(JSON) 都走真 loopback，并且**自己清掉超时 timer**。
- * `httpGetDetailed` 用的 `AbortSignal.timeout()` 会把 timer 留到 5s 后才回收，而 write
- * phase 结尾要拿「活动句柄无新增」当残留证据——留着几十个 Timeout 就永远对不上基线。
- * 所以这里用 AbortController + clearTimeout，body 必须读完（不读 socket 不算释放）。
- * 失败原样抛出（phase 收口成「哪条路由、发了什么、期望什么、实际什么」）。
+ * write phase 的请求器：GET / POST(JSON) 都走真 loopback，并且**返回前把 socket 真的关掉**。
+ *
+ * 之前用全局 `fetch`（undici）：即使发 `connection: close`，undici 仍把连接放进 keep-alive
+ * 池，socket 和它的超时计时器要等事件循环稍后异步释放——write 结尾只 sleep(50) 单次采样时，
+ * 负载下就会抓到孤零零的 `TCPSocketWrap:1`/`Timeout:N`，把「写没回基线」误判成产品 bug
+ * （实测复现，见 docs/sandbox-testing.md §5.3）。这里改用 `node:http` + 一次性 agent
+ * （keepAlive:false）+ `Connection: close`，response 结束后显式 `socket.destroy()` 并等
+ * socket 的 `close` 事件再 resolve：请求器返回时连接**已经关了**，而不是「还在关」。
+ * body 必须读完（不读 socket 不算释放）。失败原样抛出（phase 收口成「哪条路由、发了什么、
+ * 期望什么、实际什么」）。
  */
 async function writeRequest(host, path, { method = 'GET', body } = {}) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const payload = method === 'POST' ? JSON.stringify(body ?? {}) : null
+  const headers =
+    method === 'POST'
+      ? { connection: 'close', 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }
+      : { connection: 'close' }
+  // 一次请求一个 agent（keepAlive:false）：不复用连接；finally 里 destroy 兜底。
+  const agent = new http.Agent({ keepAlive: false, maxSockets: 1 })
+  let timer = null
   try {
-    const response = await fetch(`http://127.0.0.1:${host.port}${path}`, {
-      method,
-      headers: method === 'POST' ? { connection: 'close', 'content-type': 'application/json' } : { connection: 'close' },
-      body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
-      signal: controller.signal
+    return await new Promise((resolve, reject) => {
+      let settled = false
+      const settle = (fn, value) => {
+        if (settled) return
+        settled = true
+        fn(value)
+      }
+      const req = http.request({ host: '127.0.0.1', port: host.port, path, method, headers, agent }, (res) => {
+        let text = ''
+        res.setEncoding('utf8')
+        res.on('data', (chunk) => {
+          text += chunk
+        })
+        res.on('error', (error) => settle(reject, error))
+        res.on('end', () => {
+          const status = res.statusCode ?? 0
+          let json = null
+          try {
+            json = JSON.parse(text)
+          } catch {
+            json = null
+          }
+          const result = { status, text, json }
+          const socket = res.socket
+          if (!socket || socket.destroyed) {
+            settle(resolve, result)
+            return
+          }
+          // 显式等 socket 真的 close 再返回（Connection: close 下服务端会关；本端 destroy 幂等兜底）。
+          socket.once('close', () => settle(resolve, result))
+          socket.destroy()
+        })
+      })
+      req.on('error', (error) => settle(reject, error))
+      timer = setTimeout(() => {
+        req.destroy(new Error(`write 请求超时 > ${REQUEST_TIMEOUT_MS}ms`))
+      }, REQUEST_TIMEOUT_MS)
+      req.end(payload ?? undefined)
     })
-    const text = await response.text()
-    let json = null
-    try {
-      json = JSON.parse(text)
-    } catch {
-      json = null
-    }
-    return { status: response.status, text, json }
   } finally {
-    clearTimeout(timer)
+    if (timer) clearTimeout(timer)
+    agent.destroy()
   }
 }
 
@@ -886,6 +924,15 @@ async function runParity(state) {
 // 不证明什么：真实 SSH 下的写、并发写、不可逆操作、客户端表单。做不了可逆闭环的写路由
 // 不硬做，列进 `skippedWrites`（宁少测，不许写脏）。
 const WRITE_SETTLE_MS = 50
+/**
+ * write 结束残留判定：句柄/临时根要「回基线」可能是 OS 异步释放（负载下 socket 关得慢），
+ * 所以不是 sleep 一次就下结论，而是**有界等待**——最长 2s、每 25ms 采样一次。超时仍判失败：
+ * 判定标准一点没放宽，只是把「什么时候算最终结论」从「50ms 后」延到「最多 2s 内」。
+ */
+const WRITE_BASELINE_TIMEOUT_MS = 2000
+const WRITE_BASELINE_EVERY_MS = 25
+/** 残留快照里代表 %TEMP% 沙箱根数量的伪 key（不会与 getActiveResourcesInfo 的 kind 撞名）。 */
+const SANDBOX_ROOT_KEY = '%TEMP% 沙箱根'
 
 /** 写后回读的深比较：字段顺序无关；只用于 JSON 可表达的值（这里全是 GET 投影）。 */
 export function canonicalJson(value) {
@@ -1025,6 +1072,66 @@ function sandboxRootCount() {
     return readdirSync(tmpdir()).filter((name) => name.startsWith(TMP_ROOT_PREFIX)).length
   } catch {
     return 0
+  }
+}
+
+/**
+ * 两份 `{key: number}` 快照的差（只保留非零项）。纯函数。
+ * 语义与 `resourceDelta` 相同，只是不绑定「资源」概念——句柄计数和 %TEMP% 根计数都能用。
+ */
+export function numericDelta(baseline, snapshot) {
+  const base = baseline ?? {}
+  const next = snapshot ?? {}
+  const delta = {}
+  for (const key of new Set([...Object.keys(base), ...Object.keys(next)])) {
+    const change = (next[key] ?? 0) - (base[key] ?? 0)
+    if (change !== 0) delta[key] = change
+  }
+  return delta
+}
+
+/**
+ * 有界等待「快照回到基线」（纯函数，单测直接 import，不复制逻辑）。
+ *
+ * 每次 `sample()` 拿一份 `{key: number}` 快照，用 `numericDelta` 与 `baseline` 相减；
+ * **全部为 0 才算回基线**。为了不被负载下 OS 异步释放句柄骗成假红，这里不是「sleep 一次
+ * 再比」，而是**轮询**：最长 `timeoutMs`，每 `everyMs` 采样一次。
+ *
+ * 只有超时仍不干净才返回 `clean:false`——**判定标准不变**（超时仍然失败），只是把「什么
+ * 时候算最终结论」从单次采样延到有界窗口；真实泄漏在 2s 后仍未回基线一样会红。
+ *
+ * 返回 `{ clean, attempts, lastDelta, firstCleanAtMs, elapsedMs }`：
+ *   - `attempts`：采样了多少次；
+ *   - `lastDelta`：最后一次采样的 delta（超时时即「最后还差什么」，可诊断）；
+ *   - `firstCleanAtMs`：第一次采到干净的时刻（相对开始，毫秒）；从未干净则 `null`。
+ * 注入 `now`/`sleep` 便于单测不需要真等待。
+ */
+export async function waitForBaseline({
+  sample,
+  baseline,
+  timeoutMs = WRITE_BASELINE_TIMEOUT_MS,
+  everyMs = WRITE_BASELINE_EVERY_MS,
+  now = () => Date.now(),
+  sleep: sleepFn = sleep
+} = {}) {
+  if (typeof sample !== 'function') throw new TypeError('waitForBaseline 需要 sample 函数')
+  const startMs = now()
+  let attempts = 0
+  let lastDelta = {}
+  let firstCleanAtMs = null
+  for (;;) {
+    attempts += 1
+    const snapshot = (await sample()) ?? {}
+    lastDelta = numericDelta(baseline, snapshot)
+    const elapsedMs = now() - startMs
+    if (Object.keys(lastDelta).length === 0) {
+      if (firstCleanAtMs === null) firstCleanAtMs = elapsedMs
+      return { clean: true, attempts, lastDelta, firstCleanAtMs, elapsedMs }
+    }
+    if (elapsedMs >= timeoutMs) {
+      return { clean: false, attempts, lastDelta, firstCleanAtMs: null, elapsedMs }
+    }
+    await sleepFn(Math.min(everyMs, Math.max(0, timeoutMs - elapsedMs)))
   }
 }
 
@@ -1310,15 +1417,33 @@ async function runWrite(state) {
     const response = await writeRequest(host, path)
     finalStatuses.set(path, response.status)
   }
-  await sleep(WRITE_SETTLE_MS)
-  const resourcesAfter = countResources()
-  const handleDelta = resourceDelta(resourcesBefore, resourcesAfter)
-  const rootsAfter = sandboxRootCount()
+  // GET 状态分布是纯请求结果，直接比；句柄 / %TEMP% 沙箱根要「回基线」在负载下可能是 OS 异步
+  // 释放（socket 关得慢），所以用有界等待（最长 2s、每 25ms 采样），而不是 sleep 一次就下结论。
+  const baselineWait = await waitForBaseline({
+    sample: () => ({ ...countResources(), [SANDBOX_ROOT_KEY]: sandboxRootCount() }),
+    baseline: { ...resourcesBefore, [SANDBOX_ROOT_KEY]: rootsBefore }
+  })
   const drift = statusDrift(getBaseline, finalStatuses)
   const residueProblems = []
   if (drift.length > 0) residueProblems.push(`GET 状态码漂移 ${drift.length} 条: ${JSON.stringify(drift.slice(0, 8))}`)
-  if (Object.keys(handleDelta).length > 0) residueProblems.push(`活动句柄未回基线: ${JSON.stringify(handleDelta)}`)
-  if (rootsAfter !== rootsBefore) residueProblems.push(`%TEMP% 沙箱根数量变化: ${rootsBefore} → ${rootsAfter}`)
+  if (!baselineWait.clean) {
+    // 失败信息必须可诊断：采样了几次、最后一次还差什么、第一次采到干净是什么时候（超时时为从未）。
+    const lastDelta = { ...baselineWait.lastDelta }
+    const rootsChange = lastDelta[SANDBOX_ROOT_KEY]
+    delete lastDelta[SANDBOX_ROOT_KEY]
+    const diagnostics =
+      `有界等待 ${WRITE_BASELINE_TIMEOUT_MS}ms 未回基线（采样 ${baselineWait.attempts} 次，` +
+      `最后 delta=${JSON.stringify(baselineWait.lastDelta)}，` +
+      `首次干净=${baselineWait.firstCleanAtMs === null ? '从未' : `${baselineWait.firstCleanAtMs}ms`}）`
+    if (Object.keys(lastDelta).length > 0) residueProblems.push(`活动句柄未回基线: ${JSON.stringify(lastDelta)}；${diagnostics}`)
+    if (rootsChange !== undefined && rootsChange !== 0) {
+      residueProblems.push(`%TEMP% 沙箱根数量变化: ${rootsBefore} → ${rootsBefore + rootsChange}；${diagnostics}`)
+    }
+    if (residueProblems.length === 0) {
+      // 兜底：delta 非空却既不认句柄也不认临时根（理论上不会发生），仍然失败，绝不静默放过。
+      residueProblems.push(`残留未回基线: ${JSON.stringify(baselineWait.lastDelta)}；${diagnostics}`)
+    }
+  }
   if (residueProblems.length > 0) {
     write.residue = 'dirty'
     throw new PhaseError(`write 结束后状态不干净: ${residueProblems.join('；')}`)

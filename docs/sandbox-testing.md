@@ -400,11 +400,28 @@ deleted=3`）：
 
 1. **全量 GET 状态分布**：重打 `sweep` 基线里的每一条 GET（63 条），逐条状态码必须相同
    （`statusDrift` 纯函数；比的是进入 write 前 vs 结束后两张 map，不是只看总数对得上）。
-2. **活动句柄**：`process.getActiveResourcesInfo()` 的计数必须回到 phase 开始时；为此写请求用
-   自建 `AbortController` + `clearTimeout`，而不是 `AbortSignal.timeout()`（后者会把 timer 留到
-   5s 后才回收，污染句柄基线）。
+2. **活动句柄**：`process.getActiveResourcesInfo()` 的计数必须回到 phase 开始时；判定是**有界
+   等待**（最长 2s、每 25ms 采样一次），不是 sleep 一次就下结论——原因见下面「有界等待与
+   请求器」。
 3. **`%TEMP%` 沙箱根**：`dsh-ssh-sandbox-*` 目录数量不变（write 不新建任何磁盘沙箱；store 写的是
    `env` phase 已经建好的那个沙箱里的 `state.json`）。
+
+**有界等待（2s / 25ms）——判定标准没有放宽**：句柄与 `%TEMP%` 沙箱根合成为一份
+`{key: number}` 快照，交给 `waitForBaseline`：从阶段结束开始**最长等 2s、每 25ms 采样一次**，
+只有某次采样与基线的 delta 全为 0 才写 `residue=none`。为什么不是「sleep 后单次比较」：负载下
+OS 释放 socket / 计时器是异步的（连接关到一半时 `TCPSocketWrap`/`Timeout` 还在），单次采样会
+把「还在关」误判成「写没回基线」——这正是此前 write 在压测下偶发假红的原因。要说清楚的是：
+**2s 内始终没回到基线仍然判失败**，真实泄漏（没关的句柄、没删的临时根）一样会红；改的只是
+「什么时候算最终结论」，判定标准一点没放宽。单测 G4–G6 用注入的 `now`/`sleep` 钉死三种情形：
+第一次就干净、第 3 次才干净（证明不是单次采样）、一直不干净必 `clean:false`。
+
+**请求器为什么从 `fetch` 换成 `node:http`**：之前用全局 `fetch`（undici），即使发
+`connection: close`，undici 仍会把连接放进 keep-alive 池，socket 和它的超时计时器要等事件循环
+稍后异步释放——于是单次采样抓到孤零零的 `TCPSocketWrap:1`/`Timeout:N`（实测复现，就是误红
+来源）。现在 `writeRequest` 用 `node:http` + 一次性 `http.Agent({keepAlive:false})` +
+`Connection: close`，response 读完 body 后显式 `socket.destroy()` 并**等 socket 的 `close`
+事件**再 resolve，`finally` 里 `clearTimeout` + `agent.destroy()`：请求器返回时连接**已经关
+了**，而不是「还在关」。
 
 **做不了闭环的写路由**（从真实路由表推导，8 条，全部进 `skippedWrites=[{path,reason}]`，绝不
 静默忽略）：

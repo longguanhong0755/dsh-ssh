@@ -1238,3 +1238,109 @@ test('G3 残留判定：全量 GET 状态分布真跑一致、比较器能抓出
   assert.deepEqual(statusDrift(beforeMap, secondMap), [], '两次真跑的 GET 状态分布必须一致')
   assert.equal(second.report.write.residue, 'none')
 })
+
+// ---------------------------------------------------------------------------
+// G4–G8: 有界等待回基线（write flake 的正面回归锁）
+//
+// write phase 结尾的残留判定曾经是「sleep 后单次采样」：负载下 OS 释放 socket/计时器是
+// 异步的，单次采样会把「还在关」误判成「泄漏」（见 docs/sandbox-testing.md §5.3）。
+// 现在改成 `waitForBaseline` 有界轮询（最长 2s、每 25ms 一次）。下面用注入的 now/sleep
+// 把「第一次就干净 / 第三次才干净 / 一直不干净 / 零差形状」钉死，**不真等**；另一条静态
+// 断言防止实现被改回单次采样。
+//
+// 导入写在追加块里，是为了不动文件顶部既有的 import 块（本文件对既有 37 例是纯追加）。
+// ---------------------------------------------------------------------------
+
+import { readFileSync } from 'node:fs'
+
+import { numericDelta, waitForBaseline } from '../scripts/sandbox.mjs'
+
+test('G4 waitForBaseline：第一次采样就干净 → clean:true / attempts:1，且 firstCleanAtMs 有值', async () => {
+  const clock = { ms: 0 }
+  const sleeps = []
+  const result = await waitForBaseline({
+    baseline: { TCPSocketWrap: 1, Timeout: 2 },
+    sample: () => ({ TCPSocketWrap: 1, Timeout: 2 }),
+    now: () => clock.ms,
+    sleep: async (ms) => {
+      sleeps.push(ms)
+    }
+  })
+  assert.equal(result.clean, true)
+  assert.equal(result.attempts, 1, '第一次就干净不该多采')
+  assert.notEqual(result.firstCleanAtMs, null, 'firstCleanAtMs 必须是有值的数字，不是 null')
+  assert.equal(result.firstCleanAtMs, 0, '第一次采样即刻干净，相对开始时刻应为 0ms')
+  assert.deepEqual(result.lastDelta, {}, '干净时 delta 必须为空对象')
+  assert.deepEqual(sleeps, [], '第一次就干净不该 sleep —— 不允许靠「放慢」变绿')
+})
+
+test('G5 waitForBaseline：第 3 次采样才干净 → clean:true / attempts:3（证明不是单次采样）', async () => {
+  const clock = { ms: 0 }
+  let calls = 0
+  const result = await waitForBaseline({
+    baseline: { TCPSocketWrap: 1 },
+    timeoutMs: 2000,
+    everyMs: 25,
+    sample: () => {
+      calls += 1
+      return calls < 3 ? { TCPSocketWrap: 2 } : { TCPSocketWrap: 1 }
+    },
+    now: () => clock.ms,
+    sleep: async (ms) => {
+      clock.ms += ms
+    }
+  })
+  assert.equal(result.clean, true)
+  assert.equal(result.attempts, 3, '第 3 次才干净就必须采 3 次；attempts:1 说明退回了单次采样')
+  assert.equal(calls, 3)
+  assert.equal(result.firstCleanAtMs, 50, '前两次各等 25ms，第一次采到干净应记在 50ms')
+})
+
+test('G6 waitForBaseline：一直不干净 → clean:false、lastDelta 非空、firstCleanAtMs===null（判定没放宽）', async () => {
+  const clock = { ms: 0 }
+  const result = await waitForBaseline({
+    baseline: { TCPSocketWrap: 1, Timeout: 0 },
+    timeoutMs: 100,
+    everyMs: 25,
+    sample: () => ({ TCPSocketWrap: 2, Timeout: 0 }),
+    now: () => clock.ms,
+    sleep: async (ms) => {
+      clock.ms += ms
+    }
+  })
+  assert.equal(result.clean, false, '超时仍有差必须判失败，绝不能 clean:true')
+  assert.deepEqual(result.lastDelta, { TCPSocketWrap: 1 }, 'lastDelta 必须留下「最后还差什么」，供失败诊断')
+  assert.equal(result.firstCleanAtMs, null, '从未干净时 firstCleanAtMs 必须是 null')
+  assert.ok(result.attempts >= 2, `必须有界轮询多次再下结论: attempts=${result.attempts}`)
+  assert.ok(result.elapsedMs >= 100, `必须真的等满超时窗口: elapsedMs=${result.elapsedMs}`)
+})
+
+test('G7 numericDelta：多增/多减/两者为零时的 delta 形状（零项不出现）', () => {
+  assert.deepEqual(numericDelta({ A: 1, B: 2 }, { A: 4, B: 2 }), { A: 3 }, '只报变化项，零变化不出现')
+  assert.deepEqual(numericDelta({ A: 4 }, { A: 1 }), { A: -3 }, '减少要报负数')
+  assert.deepEqual(numericDelta({ A: 1, B: 2 }, { A: 1, B: 2 }), {}, '两边一致必须空对象 —— 这就是 clean 的判据')
+  assert.deepEqual(numericDelta({ A: 1, B: 2, C: 3 }, { A: 1, B: 5, C: 3 }), { B: 3 }, '多项时只留变动项')
+  assert.deepEqual(numericDelta({}, { A: 2 }), { A: 2 }, '新增 key 按 0 起算')
+  assert.deepEqual(numericDelta({ A: 2 }, {}), { A: -2 }, '消失 key 按 0 起算')
+  assert.deepEqual(numericDelta(null, undefined), {}, '空入参按空对象处理，不抛')
+})
+
+test('G8 静态断言：runWrite 残留判定必须用 waitForBaseline 且超时>=1000ms，且不允许 WF_DEBUG 脚手架回来', () => {
+  const source = readFileSync(resolve(REPO_ROOT, 'scripts', 'sandbox.mjs'), 'utf8')
+  const start = source.indexOf('async function runWrite(')
+  assert.ok(start >= 0, 'scripts/sandbox.mjs 必须仍有 async function runWrite(')
+  const end = source.indexOf('\n}\n', start)
+  assert.ok(end > start, 'runWrite 函数体必须能被定位（顶格 } 收尾）')
+  const runWriteBody = source.slice(start, end)
+  assert.match(
+    runWriteBody,
+    /waitForBaseline\(/u,
+    'runWrite 的残留判定必须调用 waitForBaseline，不许改回「sleep 后单次采样」'
+  )
+  const timeout = runWriteBody.match(/WRITE_BASELINE_TIMEOUT_MS\s*=\s*(\d+)/u) ?? source.match(/const WRITE_BASELINE_TIMEOUT_MS\s*=\s*(\d+)/u)
+  assert.ok(timeout, 'WRITE_BASELINE_TIMEOUT_MS 必须仍被定义（有界等待的窗口是契约的一部分）')
+  assert.ok(Number(timeout[1]) >= 1000, `有界等待窗口必须 >=1000ms，实际 ${timeout[1]}ms`)
+  assert.equal(source.includes('WF_DEBUG'), false, '调试脚手架 WF_DEBUG 不许回到 scripts/sandbox.mjs')
+  assert.equal(source.includes('[wfdbg]'), false, '调试脚手架 [wfdbg] 不许回到 scripts/sandbox.mjs')
+  assert.equal(source.includes('[wfhandles]'), false, '调试脚手架 [wfhandles] 不许回到 scripts/sandbox.mjs')
+})
