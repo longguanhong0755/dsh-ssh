@@ -3,9 +3,10 @@
 > 一句话：`node scripts/sandbox.mjs` 证明「插件在**完全虚拟的 dsh home** 里，能被假 DSH 宿主
 > 用真 `apply()` 启动、72 条路由真的走 loopback 应答、并发洪泛下无 5xx / 无 fatal / 无竞态、
 > **固定种子的故障注入（处理器抛错 / 传输被掐断 / 半截响应 / 并发混合）不把宿主搞崩、解除后能
-> 恢复基线**、反复 Apply/Close 不泄漏（活动句柄回到基线 + 内存无趋势性增长）、跑完开发机的真
-> `~/.dsh` 一个字节没变」；它**不证明**客户端渲染、真机 SSH、DSH 真实事件顺序、真实网络分区/
-> 远端崩溃语义、内存的精确走势，也**不是** OS 级沙箱。
+> 恢复基线**、**可逆写往返（写 → GET 回读副作用 → 反操作 → GET 回基线）不写脏状态**、反复
+> Apply/Close 不泄漏（活动句柄回到基线 + 内存无趋势性增长）、跑完开发机的真 `~/.dsh` 一个字节
+> 没变」；它**不证明**客户端渲染、真机 SSH、DSH 真实事件顺序、真实网络分区/远端崩溃语义、内存的
+> 精确走势，也**不是** OS 级沙箱。
 
 ## 1. 证明什么 / 不证明什么
 
@@ -16,6 +17,12 @@
 - web 载体登记了 **72** 条路由，其中 **63** 条可 GET 的走真 `http`（`127.0.0.1`，系统分配端口）
   应答，**没有 5xx**。
 - 同一批路由再用桌面载体（`connection.fetch`，进程内 `Request`/`Response`）打一遍，状态码相同。
+- **可逆写往返不写脏**：在假宿主 + 沙箱 store 上真发写请求，**每次都用 GET 回读验证副作用**（只
+  看 200 不算数），反操作后再 GET 与进入前的投影深比较一致；覆盖设备新建/删除、设置项改回、
+  端口转发规则 add/remove（9 条 POST-only 里唯一能闭环的 1 条）、设备线路 add/remove，外加
+  「重复删除同一个未知 id 两次都 404 + JSON `code`」的幂等路径与「缺字段 POST 400 + `code`」的
+  错误路径。结束时重打全量 GET，63 条状态码逐条与 `sweep` 基线一致，活动句柄与 `%TEMP%` 沙箱根
+  无新增。见 §5.3。
 - **并发洪泛无 5xx / 无 fatal / 无竞态**：把 63 条 GET 路由按 `--load-concurrency`（默认 8，
   上限 32）连打 `--load-rounds`（默认 3）轮（默认 189 次路由命中），每轮每条路由的状态码与
   `sweep` 基线**逐条一致**（同一路由不同轮给不同答案就是竞态证据）；其中最后一轮**同时**用
@@ -50,7 +57,9 @@
   真 DSH 的 service 就绪顺序、compose 生命周期都比假宿主复杂。
 - **不是 OS 级沙箱**：没有容器/虚拟机/ACL 隔离。同用户下的其它进程、`ssh`/`git` 等外部命令
   看到的仍是真文件系统；网络也不隔离。
-- **不覆盖非 GET 路由的写语义**（当前 9 条 POST-only 路由被跳过，见 §6）。
+- **不覆盖真实 SSH 下的写语义**：`write` phase 只在假宿主 + 沙箱 store 上证明「写→回读→还原」
+  的契约；真实 SSH 设备、真实 SFTP、远端文件系统、并发写、部分不可逆操作（如删除远端 workspace）
+  都不在这里。9 条 POST-only 路由里有 8 条因缺少真实远端通道而显式跳过（见 §5.3、§6）。
 - **不证明真实故障语义**：chaos 注入的是假宿主上的**进程内等价物**（handler 抛错 / socket
   destroy / 半截响应），不是真的网络分区、远端进程崩溃、内核丢包或 DSH 客户端在故障下的表现
   （见 §5.2「不证明什么」）。
@@ -62,11 +71,12 @@
 
 | 命令 | 用途 |
 | --- | --- |
-| `node scripts/sandbox.mjs` / `npm run sandbox` | 全套九个 phase，人读输出（stdout 是报告） |
+| `node scripts/sandbox.mjs` / `npm run sandbox` | 全套十个 phase，人读输出（stdout 是报告） |
 | `node scripts/sandbox.mjs --json` | stdout **恰好一行** JSON，给 CI 解析；诊断信息全走 stderr |
 | `npm run sandbox:soak` | `--soak=30 --json`，加压版 |
 | `node scripts/sandbox.mjs --keep` | 保留沙箱目录，路径回在结果 `keptAt`，排查完手动删 |
 | `node scripts/sandbox.mjs --only=boot,sweep` | 只跑选中的 phase（env/teardown 会自动带上） |
+| `node scripts/sandbox.mjs --only=write --json` | 只跑可逆写往返（自动带上 env/boot/sweep 前置） |
 | `node scripts/sandbox.mjs --only=chaos --json` | 只跑故障注入（自动带上 env/boot/sweep 前置） |
 | `node scripts/sandbox.mjs --soak=30` | soak 轮数，1..200，默认 10 |
 | `node scripts/sandbox.mjs --mem-every=8` | soak 内存采样间隔：每 8 轮采一次 heapUsed/RSS；默认 `max(1, floor(soak/20))`，范围 1..200 |
@@ -82,6 +92,7 @@
 
 `--json` 顶层字段：`ok`、`exitCode`、`durationMs`、`sandboxRoot`、`phases[{name,status,ms,detail}]`、
 `sweep{total,requests,ok,fail,statuses,results,skipped}`、`parity{checked,mismatched}`、
+`write{created,updated,deleted,roundTrips,skippedWrites,residue}`、
 `load{requests,concurrency,rounds,statuses,mixedParityMismatched,closedHang,races}`、
 `chaos{rounds,seed,concurrency,injected{throw,abort,half},escapes,timeouts,mismatched,processAlive,recovery}`、
 `soak{cycles,memEvery,baseline,leaks,release,sequence,memSamples,memory}`、
@@ -94,19 +105,26 @@
 （`[{cycle,heapUsed,rss}]`，只留数字），`soak.memEvery` 是实际生效的采样间隔；soak 没跑时
 `soak.memory` 为 `null`。语义见 §5.1。
 
+`write.created/updated/deleted` 是本 phase 实际写入并已反操作还原的对象数（设备/转发规则/线路
+各算一个 created + deleted，设置项算 updated）；`write.roundTrips` 是 `ok`/`skipped`（未选中）/
+失败时 phase 直接 fail（不会出现 `failed` 值）；`write.skippedWrites=[{path,reason}]` 列出**没有
+闭环**的写路由（不是静默忽略）；`write.residue` 是 `none`/`skipped`/`dirty`。语义见 §5.3。
+
 ### 2.1 三档测试档位（快 / 中 / 压）
 
-同一套九个 phase、同一套断言，只有 soak 轮数与 load 压力不同（chaos 默认 12 轮、6 并发混合，
-三档一样，约 +0.7–0.8s）。三档都是 fail-closed（见 §2 退出码），选档只看「现在要证明到哪一步」。
+同一套十个 phase、同一套断言，只有 soak 轮数与 load 压力不同（chaos 默认 12 轮、6 并发混合，
+三档一样，约 +0.7–0.8s；write 三档都跑同一组往返，约 +0.6s）。三档都是 fail-closed（见 §2 退出码），
+选档只看「现在要证明到哪一步」。
 
 | 档位 | 命令 | 本机实测耗时（2026-11-28，墙钟 / 报告 `durationMs`） | 什么时候跑 |
 | --- | --- | --- | --- |
-| 快速 | `npm run sandbox` | ~7.5s（7,580 ms；soak 10 轮、load 8 并发 × 3 轮、chaos 12 轮） | 每次改服务端 `lib/**` 或 `scripts/**` 之后 |
+| 快速 | `npm run sandbox` | ~8.4s（8,396 ms；soak 10 轮、load 8 并发 × 3 轮、chaos 12 轮、write 4 条可逆往返） | 每次改服务端 `lib/**` 或 `scripts/**` 之后 |
 | 中等 | `npm run sandbox:soak` | ~12.5s（12,617 ms；soak 30 轮、chaos 12 轮） | 每次提交前 |
 | 压力 | `npm run sandbox:stress` | ~56s（56,018 ms；soak 200 轮、load 32 并发 × 5 轮、chaos 12 轮） | 合并到主分支前 / 发布前 / 怀疑泄漏或竞态时 |
 
 - **快速档**：`boot routes=72`；`sweep requests=63 ok=63 fail=0 statuses=200:13,400:10,404:13,405:27 skipped=9`；
-  `parity checked=63 mismatched=0`；`load requests=189 concurrency=8 rounds=3
+  `parity checked=63 mismatched=0`；`write created=3 updated=1 deleted=3 roundTrips=ok
+  skippedWrites=8 residue=none`；`load requests=189 concurrency=8 rounds=3
   statuses={200:39,400:30,404:39,405:81} races=0`；`chaos rounds=12 seed=24301
   injected={throw:6,abort:5,half:4} escapes=0 timeouts=0 mismatched=0 processAlive=true
   recovery=ok`；`soak cycles=10 baseline={"TCPServerWrap":1}
@@ -201,7 +219,17 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
    400/404/405 是预期拒绝，非 GET 路由跳过并记 `skipped` 原因。
 4. `parity` —— 每条 sweep 成功的路由再用 `host.connectionFetch('/api' + path)` 发一次，
    断言**状态码相同**，不一致就列出两侧码。
-5. `load` —— 三条一起：
+5. `write` —— 四条可逆写往返 + 一条幂等路径 + 一条错误路径，**每条都要求 GET 回读**：
+   设备 `POST /ssh-remote/hosts/save` → `GET /ssh-remote/hosts` 可见新设备 →
+   `POST /ssh-remote/hosts/delete` → GET 回到进入前投影；设置
+   `POST /ssh-remote/settings {pollIntervalMs}` → GET 读回新值 → 改回原值 → GET 深比较回基线；
+   端口转发（POST-only）`POST /ssh-remote/forwards/action op=add`（不启动隧道）→ GET 可见 →
+   `op=remove` → GET 回基线；设备线路 `POST /ssh-remote/hosts/routes op=add` → GET 可见 →
+   `op=remove` → GET 回基线。幂等：同一个不存在的任务连续 `POST /ssh-remote/transfer/cancel`
+   两次都必须 `404` + `code=transfer-not-found`，且两次响应体一致；错误路径：缺 `hostId` 的
+   POST 必须 `400` + `code=missing-host-id`。结束时重打全量 GET，63 条状态码逐条与 sweep 基线
+   一致；活动句柄与 `%TEMP%` 沙箱根数量必须回到 phase 开始时。细节见 §5.3。
+6. `load` —— 三条一起：
    - **并发洪泛**：63 条 GET 路由按 `--load-concurrency`（默认 8）并发跑 `--load-rounds`
      轮（默认 3），每条带 `AbortSignal.timeout(5000)` + `connection: close`；每轮每条路由的
      状态码与 `sweep` 基线逐条比对（不同轮给不同答案 → `races`，即竞态证据）。
@@ -211,7 +239,7 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
      连接被拒/404，`500`/`200`/挂起都记进 `closedHang`（挂起由 2s 超时兜底）。
    四条硬断言：**无 5xx**（打印 `path + status + body 前 200 字符`）、`host.fatal` 为空、
    `host.transportErrors` 为空、每轮状态码与基线一致。任一不满足即 fail，不因 Windows 抖动放宽。
-6. `chaos` —— 在**独立的假宿主**上做固定种子故障注入（不动 boot 建的主宿主，避免把预期内的
+7. `chaos` —— 在**独立的假宿主**上做固定种子故障注入（不动 boot 建的主宿主，避免把预期内的
    注入错误留给 soak/dwell 当噪声）。四类注入 + 每类都验恢复：
    - **throw**：arm 一条真实 GET 路由，命中时宿主在分派层真抛再兜住 → 客户端必须拿到
      `500` + JSON 错误体且 `code` 非空；
@@ -225,13 +253,13 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
    为空、驱动收集的 `escapes`（`unhandledRejection`/`uncaughtException`）为空、宿主侧
    `transportErrors` 只允许注入自身的 `chaos:` 记录、chaos 宿主 close + settle 后活动句柄回到
    基线 ±1、health 仍 200。失败信息必须带注入类别、路径、期望/实际（不只印 `chaos failed`）。
-7. `soak` —— 每轮建新假宿主 → `apply` → health/未知路径/connection health → `close`，比对轮前轮后
+8. `soak` —— 每轮建新假宿主 → `apply` → health/未知路径/connection health → `close`，比对轮前轮后
    活动句柄计数（任一 kind 超过 ±1 即泄漏）；同时断言 `close()` 后路由镜像归零、effect 全部
    disposed、无 fatal。每 N 轮还采一次 `heapUsed`/`RSS` 做趋势判定（见 §5.1）。任一轮失败打出
    该轮 delta 与整串计数序列，内存失败另打 `mem=`/`memLeak=` 绝对值。
-8. `dwell` —— 静置 1.5s（给 detached 定时器/落盘机会）后，假宿主 `fatal` 与 `transportErrors`
+9. `dwell` —— 静置 1.5s（给 detached 定时器/落盘机会）后，假宿主 `fatal` 与 `transportErrors`
    必须仍为空。
-9. `teardown` —— `close()` → settle → `restore()` → `dispose()` → 真环境零改动比对；额外检查
+10. `teardown` —— `close()` → settle → `restore()` → `dispose()` → 真环境零改动比对；额外检查
    `%TEMP%` 无 `dsh-ssh-sandbox-*` 残骸（`--keep` 除外）、进程级监听回到基线。**失败必须 fail**。
 
 ### 5.1 soak 的内存基线（慢漏检测）
@@ -329,6 +357,76 @@ heap 涨 17.1 MiB / 0.706 倍、绝对量没过 24 MiB，判 pass，见 §2.1）
 ④ 注入 timer/socket 漏掉，被后面 phase 的句柄基线掩盖——chaos 在独立宿主上跑、finally 必关，
 并单独断言 close 后句柄回到基线 ±1。
 
+### 5.3 write 的可逆写往返（写→回读→还原）
+
+**为什么要有**：`sweep`/`parity`/`load` 只发 GET，非 GET 路由的写语义此前被整体跳过；而
+「写成功返回 200」本身**不能**证明写入生效（可能被静默丢弃）、更不能证明状态可还原。`write`
+phase 因此把「写请求 + GET 回读 + 反操作 + 再回读」当成一个不可拆的判定单元，位置在 `parity`
+之后、`load` 之前——先证写入正确，再拿并发去压。
+
+**四条闭环往返**（`--only=write` 时自动带 `env`/`boot`/`sweep` 前置；`created=3 updated=1
+deleted=3`）：
+
+1. **设备**：`POST /ssh-remote/hosts/save` 建一条临时设备（`127.0.0.1:2222`，假宿主上不存在
+   SSH）→ `GET /ssh-remote/hosts` 的稳定投影（id/name/kind/host/port/username）里必须出现它 →
+   `POST /ssh-remote/hosts/delete` → GET 投影必须回到进入前。这是 created+1/deleted+1。
+2. **设置**：`GET /ssh-remote/settings` 取 `pollIntervalMs` 基线 → 改成另一个值（7777/7778
+   交替，固定不随机）→ GET 必须读回新值且整体深比较与基线不同 → 改回原值 → GET 与基线深比较
+   一致。这是 updated+1。改完立刻还原，后台可见性轮询来不及按新间隔跑一轮。
+3. **端口转发（9 条 POST-only 里唯一能闭环的 1 条）**：`POST /ssh-remote/forwards/action`
+   `op=add`（`autoStart:false`，**从不启动隧道**，所以不需要真实 SSH）→ GET
+   `/ssh-remote/forwards?hostId=` 的稳定投影里必须出现新规则 → `op=remove` → GET 回到基线。
+   created+1/deleted+1。
+4. **设备线路**：`POST /ssh-remote/hosts/routes op=add` 加一条线路 → GET 的
+   `{activeRouteId,routes[]}` 投影里必须出现 → `op=remove` → GET 回到基线（设备默认线路不允许删，
+   所以只删自己加的那条）。created+1/deleted+1。
+
+**两条非闭环但必测的写路径**：
+
+- **幂等删除**：对同一个**不存在**的任务 `POST /ssh-remote/transfer/cancel` 连续两次，必须都是
+  `404` + JSON `code=transfer-not-found`，且两次响应体逐字段一致（不是 500、不是第一次 404
+  第二次崩、也不是偷偷创建任务）。
+- **错误路径**：缺 `hostId` 的 `POST /ssh-remote/hosts/routes` 必须 `400` + JSON
+  `code=missing-host-id`（不是 500、不是裸文本）。写路由的失败形状与成功形状一样是契约。
+
+**判定为什么不能只看 200**：驱动里导出的纯函数 `evaluateWriteRoundTrip(record)` 三条同时成立
+才 pass——① 写请求返回契约码（默认 200）；② **写后 GET 回读与基线不同**（相同即判「副作用不可
+见 / 只验 200 是假绿」）；③ 反操作后 GET 回读与基线**深比较一致**（`canonicalJson`，字段顺序
+无关）。任何一条不成立都直接 fail，并在错误里带路由、实际请求、期望/实际状态码、基线/写后/
+还原后三份投影。单测 G2 用合成数据证明「写 200 但回读没变」确实被判失败，防止判定器本身退化成
+只看 200。
+
+**结束残留断言**（`residue=none` 的三个条件，任一不满足即 fail）：
+
+1. **全量 GET 状态分布**：重打 `sweep` 基线里的每一条 GET（63 条），逐条状态码必须相同
+   （`statusDrift` 纯函数；比的是进入 write 前 vs 结束后两张 map，不是只看总数对得上）。
+2. **活动句柄**：`process.getActiveResourcesInfo()` 的计数必须回到 phase 开始时；为此写请求用
+   自建 `AbortController` + `clearTimeout`，而不是 `AbortSignal.timeout()`（后者会把 timer 留到
+   5s 后才回收，污染句柄基线）。
+3. **`%TEMP%` 沙箱根**：`dsh-ssh-sandbox-*` 目录数量不变（write 不新建任何磁盘沙箱；store 写的是
+   `env` phase 已经建好的那个沙箱里的 `state.json`）。
+
+**做不了闭环的写路由**（从真实路由表推导，8 条，全部进 `skippedWrites=[{path,reason}]`，绝不
+静默忽略）：
+
+| 路由 | 为什么跳过 |
+| --- | --- |
+| `/ssh-remote/terminal/open`、`input`、`resize`、`close` | 需要真实 SSH PTY 会话；沙箱没有远端通道，开不出可关闭的终端 |
+| `/ssh-remote/transfer/enqueue`、`retry` | 需要真实 SFTP 通道才能入队/重试；成功路径无法闭环（`cancel` 的未知 id 幂等路径已单独断言） |
+| `/ssh-remote/transfer/cancel` | 取消真实传输任务要先有 SFTP 任务；本 phase 只断言「同一个不存在 id 连续两次 404 + code」 |
+| `/ssh-remote/runtime/visibility` | 只改后台轮询可见性开关，没有可回读的 GET 投影；且会启动对假事件的 SSH 轮询，不写 |
+
+**不证明什么**：
+
+- 不证明**真实 SSH 下的写**：所有写都落在假宿主 + 沙箱 store，没有真实设备、真实 SFTP、
+  远端文件系统；`hosts/save` 也不会真的去连 `127.0.0.1:2222`。
+- 不证明**并发写**：4 条往返是串行的；并发写/交错写的竞态不在本 phase（`load` 只压 GET）。
+- 不证明**不可逆操作**：删除远端 workspace、清理远端数据这类无法还原的写，一律不做（宁少测，
+  不许写脏）。
+- 不证明**客户端表单**：浏览器半的提交、校验、乐观更新、错误提示都没有跑；这里只到 HTTP 契约。
+- 不证明**影子状态**：`write` 只比较 GET 投影与句柄/目录；内存增长、后台轮询的长期副作用不在
+  这里（soak 管内存，但那是另一套断言）。
+
 ---
 
 ## 6. 已知边界 / 残余
@@ -342,7 +440,9 @@ heap 涨 17.1 MiB / 0.706 倍、绝对量没过 24 MiB，判 pass，见 §2.1）
   的文件也在变，命令会失败并让你停掉实例后重跑 —— 抖动要上报，不许改阈值消化。
 - `sweep` 只断言「没有 5xx」：`400`（缺参数）、`404`（未知 id）、`405`（方法不符）是预期拒绝；
   目前实测 `200:13, 400:10, 404:13, 405:27`。
-- 非 GET 路由（当前 9 条 POST-only）**跳过**，本命令刻意不主动写；写路径由单测/其它 e2e 覆盖。
+- 非 GET 路由（当前 9 条 POST-only）：`/ssh-remote/forwards/action` 由 `write` phase 闭环
+  （add→remove），其余 8 条显式跳过并逐一给出原因（见 §5.3）；`write` 的写全部落在沙箱 store，
+  仍**不证明**真实 SSH/SFTP 下的写语义。
 - 假宿主只按 `kind: 'exact'` 精确分派，参数化路由在两条载体上都给 404 —— 双载体一致，但不代表
   真实 DSH 的参数路由行为。
 - 长轮询/流式路由若将来出现，会以 5s 超时暴露成 `sweep` 失败（当前没有这类路由）。
@@ -378,11 +478,12 @@ heap 涨 17.1 MiB / 0.706 倍、绝对量没过 24 MiB，判 pass，见 §2.1）
 
 ## 8. 相关文件
 
-- `scripts/sandbox.mjs` —— 本命令的驱动（九个 phase + 退出码 + JSON 报告）。
+- `scripts/sandbox.mjs` —— 本命令的驱动（十个 phase + 退出码 + JSON 报告）。
 - `scripts/sandbox-env.mjs` —— 环境隔离层（一次性沙箱、`assertIsolated()`、真环境快照比对）。
 - `scripts/sandbox-host.mjs` —— 假 DSH 宿主（真 loopback + 进程内 connection 载体 + `ctx` 动词
   + `host.chaos` 故障注入钩子）。
-- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（34 例；含 W8-E 的 3 例 soak 内存
+- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（37 例；含 W8-E 的 3 例 soak 内存
   基线：`memoryVerdict` 双阈值判定、采样点公式、真 driver 的 `--json` 形状；含 W8-F 的 3 例 chaos：
-  PRNG 确定性、`--only=chaos` 快速跑、注入非空跑 + 恢复）。
+  PRNG 确定性、`--only=chaos` 快速跑、注入非空跑 + 恢复；含 W8-G 的 3 例 write：真 driver 的
+  `--only=write` 形状、判定器拒绝「只验 200」、全量 GET 分布比较器与残留）。
 - `package.json` —— `sandbox` / `sandbox:soak` / `sandbox:stress` / `check:fire` 四个脚本行。

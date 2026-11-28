@@ -1,5 +1,5 @@
 // 一条命令的「完全虚拟环境」测试驱动：把 sandbox-env（环境隔离层）与 sandbox-host
-// （假 DSH 宿主 + 真 loopback）串成九个 phase，退出码给 CI 用。
+// （假 DSH 宿主 + 真 loopback）串成十个 phase，退出码给 CI 用。
 //
 // 这个命令**证明什么 / 不证明什么**见 `docs/sandbox-testing.md` —— 先读文档再改这里。
 // 任何新 phase、新断言都要先在文档里写清「证明什么」；**不允许**为了让 Windows 上的
@@ -10,6 +10,7 @@
 //   node scripts/sandbox.mjs --json           # stdout 恰好一行 JSON，诊断信息走 stderr
 //   node scripts/sandbox.mjs --keep           # 保留沙箱目录，路径回在结果 keptAt 里
 //   node scripts/sandbox.mjs --only=boot,sweep
+//   node scripts/sandbox.mjs --only=write --json     # 只跑可逆写往返（依赖 sweep 的 GET 基线）
 //   node scripts/sandbox.mjs --soak=30        # soak 轮数（默认 10，允许 1..200）
 //   node scripts/sandbox.mjs --mem-every=5    # soak 内存采样间隔（默认 max(1, floor(soak/20))）
 //   node scripts/sandbox.mjs --load-concurrency=16 --load-rounds=5   # load 加压
@@ -24,6 +25,11 @@
 // 退出码：0 全过 / 1 有断言失败 / 2 环境或前置失败（fail-closed：assertIsolated() 抛错必须 2，
 // 不许「先跑跑看」）。
 //
+// write phase（插在 parity 之后、load 之前）在**假宿主 + 沙箱 store** 上做可逆写往返：
+// 每写一次都用 GET 回读验证副作用、反操作后与基线深比较一致，最后重打全量 GET 断言状态码
+// 分布与进入前完全一致，并检查活动句柄与 %TEMP% 无新增。做不了可逆闭环的写路由列进
+// `skippedWrites`（宁少测，不许写脏；见 docs/sandbox-testing.md `write` 一节）。
+//
 // soak 除了数活动句柄，还采 `process.memoryUsage()` 的 heapUsed/RSS 并做「前 1/4 中位数 vs
 // 后 1/4 中位数」的趋势判定（`memoryVerdict()`，纯函数、可单测，阈值见 MEMSOAK_ABS/MEMSOAK_REL）。
 // 阈值刻意宽：V8 的 GC 时机不确定，宁可漏报也不让压测结果「看心情变红」；它**不**是泄漏的
@@ -32,11 +38,13 @@
 // 红线（本文件自己遵守）：只读真 `~/.dsh`（snapshotRealState / verifyRealStateUnchanged
 // 快照比对）；除 127.0.0.1 loopback 外不建任何网络；插件只经真 `apply()` 进来，不 import
 // `lib/ssh.js`；不碰 `scripts/sandbox-env.mjs` / `scripts/sandbox-host.mjs` 的语义。
-import { existsSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  TMP_ROOT_PREFIX,
   createSandbox,
   installEnv,
   snapshotRealState,
@@ -48,7 +56,7 @@ import { createFakeHost } from './sandbox-host.mjs'
 // 常量
 // ---------------------------------------------------------------------------
 
-const PHASE_NAMES = ['env', 'boot', 'sweep', 'parity', 'load', 'chaos', 'soak', 'dwell', 'teardown']
+const PHASE_NAMES = ['env', 'boot', 'sweep', 'parity', 'write', 'load', 'chaos', 'soak', 'dwell', 'teardown']
 const DEFAULT_SOAK_CYCLES = 10
 const MAX_SOAK_CYCLES = 200
 /** load 并发 GET 洪泛：默认 8 并发、3 轮（63 条 GET 路由 × 3 = 189 次路由命中）。 */
@@ -117,6 +125,7 @@ phase（按顺序）: ${PHASE_NAMES.join(', ')}
   boot      真 apply() 进假宿主（import 必须在 installEnv 之后）
   sweep     枚举 web 载体 GET 路由逐条 fetch，断言没有 5xx
   parity    同一路由再用 connection 载体发一次，断言状态码相同
+  write     可逆写往返：写→GET 回读副作用→反操作→GET 回基线；结束时全量 GET 状态分布不变
   load      并发 GET 洪泛 + 双载体并发一致 + 注册/注销竞态，断言无 5xx/无 fatal/无竞态
   chaos     固定种子故障注入（500 / 断连 / 半截响应 / 并发混合），断言不崩且解除后恢复基线
   soak      反复 apply → 请求 → close，断言资源计数回到基线 ±1，且内存无趋势性增长
@@ -498,6 +507,36 @@ async function connectionGetDetailed(host, path) {
   return { status: response.status, body }
 }
 
+/**
+ * write phase 的请求器：GET / POST(JSON) 都走真 loopback，并且**自己清掉超时 timer**。
+ * `httpGetDetailed` 用的 `AbortSignal.timeout()` 会把 timer 留到 5s 后才回收，而 write
+ * phase 结尾要拿「活动句柄无新增」当残留证据——留着几十个 Timeout 就永远对不上基线。
+ * 所以这里用 AbortController + clearTimeout，body 必须读完（不读 socket 不算释放）。
+ * 失败原样抛出（phase 收口成「哪条路由、发了什么、期望什么、实际什么」）。
+ */
+async function writeRequest(host, path, { method = 'GET', body } = {}) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  try {
+    const response = await fetch(`http://127.0.0.1:${host.port}${path}`, {
+      method,
+      headers: method === 'POST' ? { connection: 'close', 'content-type': 'application/json' } : { connection: 'close' },
+      body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+      signal: controller.signal
+    })
+    const text = await response.text()
+    let json = null
+    try {
+      json = JSON.parse(text)
+    } catch {
+      json = null
+    }
+    return { status: response.status, text, json }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function methodList(methods) {
   return Array.isArray(methods) ? methods.map((method) => String(method).toUpperCase()) : []
 }
@@ -827,7 +866,479 @@ async function runParity(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 5: load —— 并发 GET 洪泛 / 双载体并发一致 / 注册注销竞态
+// phase 5: write —— 在假宿主 + 沙箱 store 上做可逆写往返（真实写语义）
+// ---------------------------------------------------------------------------
+//
+// 证明什么（每条都要求 GET 回读，不是只看 200）：
+//   1. 设备：POST /ssh-remote/hosts/save 建一条 → GET /ssh-remote/hosts 看得到 →
+//      POST /ssh-remote/hosts/delete → GET 回到进入前的投影。
+//   2. 设置：POST /ssh-remote/settings 改 pollIntervalMs → GET /ssh-remote/settings 读回新值 →
+//      改回原值 → GET 与进入前深比较一致。
+//   3. 端口转发（9 条 POST-only 路由里的 1 条）：POST /ssh-remote/forwards/action op=add
+//      （add 从不启动隧道，所以不需要真实 SSH）→ GET /ssh-remote/forwards 看得到 →
+//      op=remove → GET 回到基线。
+//   4. 设备线路：POST /ssh-remote/hosts/routes op=add → GET 看得到 → op=remove → GET 回到基线。
+//   5. 幂等删除：POST /ssh-remote/transfer/cancel 对同一个不存在的任务连续两次都必须是
+//      404 + JSON code=transfer-not-found（不是 500，也不是第一次 404 第二次崩）。
+//   6. 错误路径：缺字段的 POST /ssh-remote/hosts/routes（没有 hostId）必须是 400 + JSON code。
+//   7. 结束残留：重打全量 GET，状态码逐条与 sweep 基线一致；活动句柄与 %TEMP% 沙箱根无新增。
+//
+// 不证明什么：真实 SSH 下的写、并发写、不可逆操作、客户端表单。做不了可逆闭环的写路由
+// 不硬做，列进 `skippedWrites`（宁少测，不许写脏）。
+const WRITE_SETTLE_MS = 50
+
+/** 写后回读的深比较：字段顺序无关；只用于 JSON 可表达的值（这里全是 GET 投影）。 */
+export function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort()
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`
+  }
+  const text = JSON.stringify(value)
+  return text === undefined ? 'null' : text
+}
+
+/**
+ * 一次可逆写往返的判定（纯函数，单测直接 import，不复制逻辑）。
+ *
+ * `record`：
+ *   route                 人读的路由串（失败信息用）
+ *   request               实际发出的写请求（失败信息用）
+ *   writeStatus           写请求的实际状态码
+ *   expectedWriteStatus   契约规定的成功码（默认 200）
+ *   baseline              进入写之前的 GET 投影
+ *   afterWrite            写后立刻 GET 的投影
+ *   afterRestore          反操作后 GET 的投影
+ *
+ * 三条判定缺一不可：
+ *   1. 写请求返回契约码；
+ *   2. **写后回读必须与基线不同**——只验 200 而回读没变化，说明写被丢弃/没生效，判失败；
+ *   3. 反操作后回读必须与基线深比较一致（写脏了状态判失败）。
+ */
+export function evaluateWriteRoundTrip(record = {}) {
+  const {
+    route = '(未命名路由)',
+    writeStatus,
+    expectedWriteStatus = 200,
+    baseline,
+    afterWrite,
+    afterRestore
+  } = record
+  if (writeStatus !== expectedWriteStatus) {
+    return { ok: false, reason: `写请求状态码期望 ${expectedWriteStatus}（路由契约），实际 ${writeStatus}` }
+  }
+  const base = canonicalJson(baseline)
+  const written = canonicalJson(afterWrite)
+  const restored = canonicalJson(afterRestore)
+  if (written === base) {
+    return { ok: false, reason: '写后 GET 回读与基线完全相同：副作用不可见（只验 200 是假绿）' }
+  }
+  if (restored !== base) return { ok: false, reason: '反操作后 GET 回读未回到基线（状态被写脏）' }
+  return { ok: true, reason: '' }
+}
+
+/** 写路由没有闭环时的人读原因：按路径前缀给确切理由，未知的一律保守跳过。 */
+function skippedWriteReason(path) {
+  if (/^\/ssh-remote\/terminal\//u.test(path)) {
+    return '需要真实 SSH PTY 会话：沙箱没有远端通道，开不出可关闭的终端，无法做可逆往返'
+  }
+  if (/^\/ssh-remote\/transfer\/(?:enqueue|retry)$/u.test(path)) {
+    return '需要真实 SFTP 通道才能入队/重试；成功路径无法在沙箱闭环（cancel 的未知 id 幂等路径已单独断言）'
+  }
+  if (path === '/ssh-remote/transfer/cancel') {
+    return '取消一条真实传输任务需要先有 SFTP 任务；本 phase 只断言了「同一个不存在 id 连续两次 404 + code」的幂等删除路径'
+  }
+  if (path === '/ssh-remote/runtime/visibility') {
+    return '只改后台轮询的可见性开关，没有可回读的 GET 投影；且会启动对假事件的 SSH 轮询，不做写入'
+  }
+  return '需要真实远端运行时/文件系统才能完成可逆闭环，沙箱不硬做'
+}
+
+/** 设备列表的稳定投影：只留身份字段，忽略后台轮询可能改写的连接状态。 */
+function projectHosts(hosts) {
+  return (Array.isArray(hosts) ? hosts : [])
+    .map((row) => ({
+      id: String(row?.id ?? ''),
+      name: String(row?.name ?? ''),
+      kind: String(row?.kind ?? ''),
+      host: String(row?.host ?? ''),
+      port: Number(row?.port) || 0,
+      username: String(row?.username ?? '')
+    }))
+    .sort((left, right) => left.id.localeCompare(right.id))
+}
+
+/** 端口转发列表的稳定投影（忽略 state/boundPort/error 这些运行时字段）。 */
+function projectForwards(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .map((row) => ({
+      id: String(row?.id ?? ''),
+      direction: String(row?.direction ?? ''),
+      localPort: Number(row?.localPort) || 0,
+      remoteHost: String(row?.remoteHost ?? ''),
+      remotePort: Number(row?.remotePort) || 0,
+      label: String(row?.label ?? ''),
+      autoStart: row?.autoStart === true
+    }))
+    .sort((left, right) => left.id.localeCompare(right.id))
+}
+
+/** 设备线路的稳定投影（GET /ssh-remote/hosts/routes 的 wire 形状）。 */
+function projectHostRoutes(payload) {
+  const rows = Array.isArray(payload?.routes) ? payload.routes : []
+  return {
+    activeRouteId: String(payload?.activeRouteId ?? ''),
+    routes: rows
+      .map((row) => ({
+        id: String(row?.id ?? ''),
+        name: String(row?.name ?? ''),
+        host: String(row?.host ?? ''),
+        port: Number(row?.port) || 0,
+        username: String(row?.username ?? ''),
+        priority: Number(row?.priority) || 0
+      }))
+      .sort((left, right) => left.id.localeCompare(right.id))
+  }
+}
+
+/**
+ * 全量 GET 状态码分布比较（纯函数，单测直接 import）：`before`/`after` 可以是 Map，也可以是
+ * `{"/path":200}` 这种普通对象。返回逐条漂移；空数组才允许报 `residue=none`。
+ */
+export function statusDrift(before, after) {
+  const read = (value) => {
+    if (value instanceof Map) return new Map(value)
+    return new Map(Object.entries(value ?? {}).map(([path, status]) => [path, Number(status)]))
+  }
+  const expectedMap = read(before)
+  const actualMap = read(after)
+  const drift = []
+  for (const [path, expected] of expectedMap) {
+    const actual = actualMap.get(path)
+    if (actual !== expected) drift.push({ path, expected, actual: actual === undefined ? 0 : actual })
+  }
+  return drift
+}
+
+function sandboxRootCount() {
+  try {
+    return readdirSync(tmpdir()).filter((name) => name.startsWith(TMP_ROOT_PREFIX)).length
+  } catch {
+    return 0
+  }
+}
+
+async function runWrite(state) {
+  const host = requireHost(state)
+  if (!state.sweep) throw new PhaseError('没有 sweep 基线，write 无法证明「结束后全量 GET 分布与进入前一致」')
+
+  // sweep 的逐条状态码就是进入 write 前的 GET 基线（parity 只加打了 connection 载体，
+  // 不改 web 状态码；write 自己会先等一小段，让上一个 phase 的 close 尾包收干净）。
+  const getBaseline = new Map()
+  for (const row of state.sweep.results) {
+    if (typeof row.status === 'number' && row.status > 0) getBaseline.set(row.path, row.status)
+  }
+  if (getBaseline.size === 0) throw new PhaseError('sweep 基线为空，write 没有可回读的 GET')
+
+  await sleep(WRITE_SETTLE_MS)
+  const resourcesBefore = countResources()
+  const rootsBefore = sandboxRootCount()
+  const write = {
+    created: 0,
+    updated: 0,
+    deleted: 0,
+    roundTrips: 'pending',
+    loops: [],
+    skippedWrites: [],
+    residue: 'pending',
+    checks: []
+  }
+  state.write = write
+
+  const getJson = async (path) => {
+    const response = await writeRequest(host, path)
+    if (response.status < 200 || response.status >= 300 || !response.json) {
+      throw new PhaseError(`write 前置 GET 失败: GET ${path} → ${response.status} ${response.text.slice(0, 200)}`)
+    }
+    return response.json
+  }
+  const loop = (record) => {
+    const verdict = evaluateWriteRoundTrip(record)
+    if (!verdict.ok) {
+      throw new PhaseError(
+        `write 断言失败 [${record.route}]: ${verdict.reason}；请求=${record.request ?? '(GET)'}；` +
+          `期望=${record.expectedWriteStatus ?? 200}；实际=${record.writeStatus}；` +
+          `基线=${canonicalJson(record.baseline)}；写后=${canonicalJson(record.afterWrite)}；` +
+          `还原后=${canonicalJson(record.afterRestore)}`
+      )
+    }
+    write.loops.push({ route: record.route, readBack: record.readBack })
+    return true
+  }
+  const mustBe = (label, condition, detail) => {
+    if (!condition) throw new PhaseError(`write 断言失败 [${label}]: ${detail}`)
+    write.checks.push(label)
+  }
+
+  // ── 1) 设置：改一个可回读的设置项 → 读回新值 → 改回原值 → 读回原值 ──────────────
+  const settingsBefore = (await getJson('/ssh-remote/settings')).settings
+  const pollBefore = Number(settingsBefore?.pollIntervalMs)
+  const pollNext = pollBefore === 7777 ? 7778 : 7777
+  const settingsWrite = await writeRequest(host, '/ssh-remote/settings', {
+    method: 'POST',
+    body: { settings: { pollIntervalMs: pollNext } }
+  })
+  const settingsAfter = (await getJson('/ssh-remote/settings')).settings
+  mustBe(
+    'settings.pollIntervalMs 回读新值',
+    Number(settingsAfter?.pollIntervalMs) === pollNext && canonicalJson(settingsAfter) !== canonicalJson(settingsBefore),
+    `POST /ssh-remote/settings {pollIntervalMs:${pollNext}} 后 GET 回读=${JSON.stringify(settingsAfter?.pollIntervalMs)}，基线=${JSON.stringify(pollBefore)}`
+  )
+  const settingsRestore = await writeRequest(host, '/ssh-remote/settings', {
+    method: 'POST',
+    body: { settings: { pollIntervalMs: pollBefore } }
+  })
+  const settingsRestored = (await getJson('/ssh-remote/settings')).settings
+  loop({
+    route: 'POST /ssh-remote/settings',
+    request: JSON.stringify({ settings: { pollIntervalMs: pollNext } }),
+    writeStatus: settingsWrite.status,
+    expectedWriteStatus: 200,
+    baseline: settingsBefore,
+    afterWrite: settingsAfter,
+    afterRestore: settingsRestored,
+    readBack: 'GET /ssh-remote/settings（settings.pollIntervalMs）'
+  })
+  mustBe(
+    'settings 还原请求 200',
+    settingsRestore.status === 200,
+    `还原 pollIntervalMs=${pollBefore} 期望 200，实际 ${settingsRestore.status}`
+  )
+  write.updated += 1
+
+  // ── 2) 设备：新建 → GET 列表可见 → 删除 → GET 回基线 ───────────────────────────
+  const hostsBefore = projectHosts((await getJson('/ssh-remote/hosts')).hosts)
+  const devicePayload = {
+    host: {
+      name: 'sandbox-write-probe',
+      kind: 'ssh',
+      host: '127.0.0.1',
+      port: 2222,
+      username: 'sandbox',
+      auth: { kind: 'password', password: '' }
+    }
+  }
+  const deviceCreate = await writeRequest(host, '/ssh-remote/hosts/save', { method: 'POST', body: devicePayload })
+  const deviceId = String(deviceCreate.json?.host?.id ?? '')
+  mustBe(
+    'hosts/save 创建成功',
+    deviceCreate.status === 200 && deviceCreate.json?.ok === true && Boolean(deviceId),
+    `POST /ssh-remote/hosts/save 期望 200 + host.id，实际 ${deviceCreate.status} ${deviceCreate.text.slice(0, 240)}`
+  )
+  const hostsAfterCreate = projectHosts((await getJson('/ssh-remote/hosts')).hosts)
+  mustBe(
+    'hosts 回读可见新设备',
+    hostsAfterCreate.some((row) => row.id === deviceId),
+    `GET /ssh-remote/hosts 看不到新建设备 ${deviceId}: ${JSON.stringify(hostsAfterCreate)}`
+  )
+
+  // ── 3) 端口转发（POST-only 写路由）：add 不启动隧道 → GET 可见 → remove → GET 回基线 ──
+  const forwardsPath = `/ssh-remote/forwards?hostId=${encodeURIComponent(deviceId)}`
+  const forwardsBefore = projectForwards((await getJson(forwardsPath)).forwards)
+  const forwardPayload = {
+    op: 'add',
+    hostId: deviceId,
+    patch: {
+      direction: 'local',
+      localPort: 0,
+      remoteHost: '127.0.0.1',
+      remotePort: 22,
+      label: 'sandbox-write',
+      autoStart: false
+    }
+  }
+  const forwardAdd = await writeRequest(host, '/ssh-remote/forwards/action', { method: 'POST', body: forwardPayload })
+  const forwardId = String(forwardAdd.json?.forward?.id ?? '')
+  mustBe(
+    'forwards/action add 创建成功',
+    forwardAdd.status === 200 && forwardAdd.json?.ok === true && Boolean(forwardId),
+    `POST /ssh-remote/forwards/action op=add 期望 200 + forward.id，实际 ${forwardAdd.status} ${forwardAdd.text.slice(0, 240)}`
+  )
+  const forwardsAfterAdd = projectForwards((await getJson(forwardsPath)).forwards)
+  mustBe(
+    'forwards 回读可见新规则',
+    forwardsAfterAdd.some((row) => row.id === forwardId),
+    `GET ${forwardsPath} 看不到新规则 ${forwardId}: ${JSON.stringify(forwardsAfterAdd)}`
+  )
+  const forwardRemove = await writeRequest(host, '/ssh-remote/forwards/action', {
+    method: 'POST',
+    body: { op: 'remove', hostId: deviceId, id: forwardId }
+  })
+  const forwardsRestored = projectForwards((await getJson(forwardsPath)).forwards)
+  loop({
+    route: 'POST /ssh-remote/forwards/action（add→remove，POST-only 写路由）',
+    request: JSON.stringify(forwardPayload),
+    writeStatus: forwardAdd.status,
+    expectedWriteStatus: 200,
+    baseline: forwardsBefore,
+    afterWrite: forwardsAfterAdd,
+    afterRestore: forwardsRestored,
+    readBack: `GET /ssh-remote/forwards?hostId=（规则 id=${forwardId}）`
+  })
+  mustBe('forwards 删除请求 200', forwardRemove.status === 200, `op=remove 期望 200，实际 ${forwardRemove.status}`)
+  write.created += 1
+  write.deleted += 1
+
+  // ── 4) 设备线路（GET+POST 写路由）：add → GET 可见 → remove → GET 回基线 ─────────
+  const routesPath = `/ssh-remote/hosts/routes?hostId=${encodeURIComponent(deviceId)}`
+  const routesBefore = projectHostRoutes(await getJson(routesPath))
+  const routePayload = {
+    hostId: deviceId,
+    op: 'add',
+    route: { name: 'sandbox-write-line', host: '127.0.0.2', port: 2222, username: 'sandbox' }
+  }
+  const routeAdd = await writeRequest(host, '/ssh-remote/hosts/routes', { method: 'POST', body: routePayload })
+  const routeId = String(routeAdd.json?.route?.id ?? '')
+  mustBe(
+    'hosts/routes add 创建成功',
+    routeAdd.status === 200 && routeAdd.json?.ok === true && Boolean(routeId),
+    `POST /ssh-remote/hosts/routes op=add 期望 200 + route.id，实际 ${routeAdd.status} ${routeAdd.text.slice(0, 240)}`
+  )
+  const routesAfterAdd = projectHostRoutes(await getJson(routesPath))
+  mustBe(
+    'hosts/routes 回读可见新线路',
+    routesAfterAdd.routes.some((row) => row.id === routeId),
+    `GET ${routesPath} 看不到新线路 ${routeId}: ${JSON.stringify(routesAfterAdd)}`
+  )
+  const routeRemove = await writeRequest(host, '/ssh-remote/hosts/routes', {
+    method: 'POST',
+    body: { hostId: deviceId, op: 'remove', route: { id: routeId } }
+  })
+  const routesRestored = projectHostRoutes(await getJson(routesPath))
+  loop({
+    route: 'POST /ssh-remote/hosts/routes（add→remove）',
+    request: JSON.stringify(routePayload),
+    writeStatus: routeAdd.status,
+    expectedWriteStatus: 200,
+    baseline: routesBefore,
+    afterWrite: routesAfterAdd,
+    afterRestore: routesRestored,
+    readBack: `GET /ssh-remote/hosts/routes?hostId=（线路 id=${routeId}）`
+  })
+  mustBe('hosts/routes 删除请求 200', routeRemove.status === 200, `op=remove 期望 200，实际 ${routeRemove.status}`)
+  write.created += 1
+  write.deleted += 1
+
+  // ── 5) 幂等删除：对同一个「不存在的任务」连续 cancel 两次，都必须是 404 + 同一 code ──
+  const missingTaskId = 'sandbox-write-no-such-task'
+  const cancelFirst = await writeRequest(host, '/ssh-remote/transfer/cancel', {
+    method: 'POST',
+    body: { id: missingTaskId }
+  })
+  const cancelSecond = await writeRequest(host, '/ssh-remote/transfer/cancel', {
+    method: 'POST',
+    body: { id: missingTaskId }
+  })
+  mustBe(
+    'transfer/cancel 重复删除幂等',
+    cancelFirst.status === 404 &&
+      cancelSecond.status === 404 &&
+      cancelFirst.json?.code === 'transfer-not-found' &&
+      cancelSecond.json?.code === cancelFirst.json?.code,
+    `POST /ssh-remote/transfer/cancel ${missingTaskId} 两次：` +
+      `${cancelFirst.status}/${JSON.stringify(cancelFirst.json?.code)}、` +
+      `${cancelSecond.status}/${JSON.stringify(cancelSecond.json?.code)}（期望两次 404 + code=transfer-not-found）`
+  )
+  mustBe(
+    'transfer/cancel 两次响应体一致',
+    canonicalJson(cancelFirst.json) === canonicalJson(cancelSecond.json),
+    `同一个不存在的 id 两次响应体不同：${cancelFirst.text.slice(0, 200)} vs ${cancelSecond.text.slice(0, 200)}`
+  )
+
+  // ── 6) 错误路径：缺字段的 POST 必须 400 + JSON code（不是 500、不是崩溃） ─────────
+  const badWrite = await writeRequest(host, '/ssh-remote/hosts/routes', {
+    method: 'POST',
+    body: { op: 'add', route: { name: 'sandbox-write-missing-host' } }
+  })
+  mustBe(
+    '缺字段 POST 400 + JSON code',
+    badWrite.status === 400 && badWrite.json?.ok === false && badWrite.json?.code === 'missing-host-id',
+    `POST /ssh-remote/hosts/routes 缺少 hostId 期望 400 + code=missing-host-id，` +
+      `实际 ${badWrite.status} ${badWrite.text.slice(0, 240)}`
+  )
+  write.checks.push('error-path:missing-host-id')
+
+  // ── 7) 反操作：删除临时设备 → 设备列表必须回到进入前的投影 ─────────────────────
+  const deviceDelete = await writeRequest(host, '/ssh-remote/hosts/delete', {
+    method: 'POST',
+    body: { id: deviceId }
+  })
+  const hostsAfterDelete = projectHosts((await getJson('/ssh-remote/hosts')).hosts)
+  loop({
+    route: 'POST /ssh-remote/hosts/save → POST /ssh-remote/hosts/delete',
+    request: JSON.stringify(devicePayload),
+    writeStatus: deviceCreate.status,
+    expectedWriteStatus: 200,
+    baseline: hostsBefore,
+    afterWrite: hostsAfterCreate,
+    afterRestore: hostsAfterDelete,
+    readBack: 'GET /ssh-remote/hosts（设备列表投影）'
+  })
+  mustBe('hosts/delete 请求 200', deviceDelete.status === 200, `POST /ssh-remote/hosts/delete 期望 200，实际 ${deviceDelete.status}`)
+  write.created += 1
+  write.deleted += 1
+  // 到这一步四条可逆往返与幂等/错误路径都过了，才允许对外报 roundTrips=ok。
+  write.roundTrips = 'ok'
+
+  // ── 8) 做不了闭环的写路由：从真实路由表推导，逐条给出原因（不许静默漏掉） ────────
+  const closedLoop = new Set([
+    '/ssh-remote/hosts/save',
+    '/ssh-remote/hosts/delete',
+    '/ssh-remote/settings',
+    '/ssh-remote/forwards/action',
+    '/ssh-remote/hosts/routes'
+  ])
+  for (const route of host.routes) {
+    if (!methodList(route.methods).includes('POST')) continue
+    if (closedLoop.has(route.path)) continue
+    write.skippedWrites.push({ path: route.path, reason: skippedWriteReason(route.path) })
+  }
+
+  // ── 9) 结束残留：全量 GET 状态码逐条与 sweep 基线一致 + 句柄/临时目录无新增 ───────
+  const finalStatuses = new Map()
+  for (const [path] of getBaseline) {
+    const response = await writeRequest(host, path)
+    finalStatuses.set(path, response.status)
+  }
+  await sleep(WRITE_SETTLE_MS)
+  const resourcesAfter = countResources()
+  const handleDelta = resourceDelta(resourcesBefore, resourcesAfter)
+  const rootsAfter = sandboxRootCount()
+  const drift = statusDrift(getBaseline, finalStatuses)
+  const residueProblems = []
+  if (drift.length > 0) residueProblems.push(`GET 状态码漂移 ${drift.length} 条: ${JSON.stringify(drift.slice(0, 8))}`)
+  if (Object.keys(handleDelta).length > 0) residueProblems.push(`活动句柄未回基线: ${JSON.stringify(handleDelta)}`)
+  if (rootsAfter !== rootsBefore) residueProblems.push(`%TEMP% 沙箱根数量变化: ${rootsBefore} → ${rootsAfter}`)
+  if (residueProblems.length > 0) {
+    write.residue = 'dirty'
+    throw new PhaseError(`write 结束后状态不干净: ${residueProblems.join('；')}`)
+  }
+  write.residue = 'none'
+
+  const skippedPaths = write.skippedWrites.map((row) => row.path)
+  return [
+    `created=${write.created}`,
+    `updated=${write.updated}`,
+    `deleted=${write.deleted}`,
+    'roundTrips=ok',
+    `skippedWrites=${JSON.stringify(skippedPaths)}`,
+    'residue=none',
+    `checks=${write.checks.length}`
+  ].join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// phase 6: load —— 并发 GET 洪泛 / 双载体并发一致 / 注册注销竞态
 // ---------------------------------------------------------------------------
 
 async function runLoad(state) {
@@ -1010,7 +1521,7 @@ async function runLoad(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 6: chaos —— 固定种子故障注入 + 恢复验证
+// phase 7: chaos —— 固定种子故障注入 + 恢复验证
 // ---------------------------------------------------------------------------
 
 /**
@@ -1329,7 +1840,7 @@ async function runChaos(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 7: soak —— 反复 apply → 请求 → close，资源计数回到基线 ±1
+// phase 8: soak —— 反复 apply → 请求 → close，资源计数回到基线 ±1
 // ---------------------------------------------------------------------------
 
 async function runSoak(state) {
@@ -1437,7 +1948,7 @@ async function runSoak(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 8: dwell —— 静置后仍无进程级异常 / 传输层错误
+// phase 9: dwell —— 静置后仍无进程级异常 / 传输层错误
 // ---------------------------------------------------------------------------
 
 async function runDwell(state) {
@@ -1453,7 +1964,7 @@ async function runDwell(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 9: teardown —— close → restore → dispose → 真环境零改动
+// phase 10: teardown —— close → restore → dispose → 真环境零改动
 // ---------------------------------------------------------------------------
 
 async function runTeardown(state) {
@@ -1530,6 +2041,7 @@ const PHASES = [
   { name: 'boot', run: runBoot, requires: ['env'] },
   { name: 'sweep', run: runSweep, requires: ['boot'] },
   { name: 'parity', run: runParity, requires: ['sweep'] },
+  { name: 'write', run: runWrite, requires: ['sweep'] },
   { name: 'load', run: runLoad, requires: ['sweep'] },
   { name: 'chaos', run: runChaos, requires: ['sweep'] },
   { name: 'soak', run: runSoak, requires: ['boot'] },
@@ -1548,6 +2060,7 @@ function createState(opts) {
     bootRan: false,
     sweep: null,
     parity: null,
+    write: null,
     load: null,
     chaos: null,
     soak: null,
@@ -1670,6 +2183,14 @@ function formatHuman(report) {
   if (report.parity) {
     lines.push(`parity  : checked=${report.parity.checked} mismatched=${report.parity.mismatched?.length ?? 0}`)
   }
+  if (report.write) {
+    const skipped = (report.write.skippedWrites ?? []).map((row) => row.path)
+    lines.push(
+      `write   : created=${report.write.created} updated=${report.write.updated} ` +
+        `deleted=${report.write.deleted} roundTrips=${report.write.roundTrips} ` +
+        `skippedWrites=${JSON.stringify(skipped)} residue=${report.write.residue}`
+    )
+  }
   if (report.load) {
     const statuses = Object.entries(report.load.statuses ?? {})
       .map(([code, count]) => `${code}:${count}`)
@@ -1720,6 +2241,16 @@ function publicReport(state, startedAt, exitCode, phases = []) {
     phases,
     sweep: state.sweep ?? { total: 0, requests: 0, ok: 0, fail: 0, statuses: {}, results: [], skipped: [] },
     parity: state.parity ?? { checked: 0, mismatched: [] },
+    write: state.write
+      ? {
+          created: state.write.created,
+          updated: state.write.updated,
+          deleted: state.write.deleted,
+          roundTrips: state.write.roundTrips,
+          skippedWrites: state.write.skippedWrites,
+          residue: state.write.residue
+        }
+      : { created: 0, updated: 0, deleted: 0, roundTrips: 'skipped', skippedWrites: [], residue: 'skipped' },
     load: state.load
       ? {
           requests: state.load.requests,

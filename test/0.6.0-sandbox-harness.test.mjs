@@ -44,10 +44,13 @@ import {
 import {
   MEMSOAK_ABS,
   MEMSOAK_REL,
+  canonicalJson,
   createChaosRandom,
+  evaluateWriteRoundTrip,
   memSampleCycles,
   memoryVerdict,
-  resolveMemEvery
+  resolveMemEvery,
+  statusDrift
 } from '../scripts/sandbox.mjs'
 import { createFakeHost } from '../scripts/sandbox-host.mjs'
 
@@ -1039,9 +1042,10 @@ test('F2 真 driver --only=chaos --chaos-rounds=4 --json：exit 0、单行、rou
     { throw: 4, abort: 2, half: 1 },
     '固定种子 + 固定 rounds 下注入计数必须逐位可复现（不是「跑到什么算什么」）'
   )
-  // 顺序必须更新成九个 phase，且 chaos 在 load 之后、soak 之前。
+  // 顺序必须更新成十个 phase（0.6.0 W8-G 在 parity 与 load 之间插入 write），
+  // 且 chaos 在 load 之后、soak 之前。
   const names = report.phases.map((phase) => phase.name)
-  assert.deepEqual(names, ['env', 'boot', 'sweep', 'parity', 'load', 'chaos', 'soak', 'dwell', 'teardown'])
+  assert.deepEqual(names, ['env', 'boot', 'sweep', 'parity', 'write', 'load', 'chaos', 'soak', 'dwell', 'teardown'])
 })
 
 test('F3 chaos 注入不是空跑：三类都真的发生、processAlive=true、recovery=ok、路由未被污染', () => {
@@ -1066,4 +1070,171 @@ test('F3 chaos 注入不是空跑：三类都真的发生、processAlive=true、
   // 注入只允许命中被 arm 的路由：宿主侧除注入自身记账外的 transportErrors 一律失败
   // （mismatched 为空即证明没有意外 5xx / 解析错误被吞掉）。
   assert.deepEqual(report.chaos.mismatched, [])
+})
+
+// ---------------------------------------------------------------------------
+// Group G (0.6.0 W8-G): the write phase — reversible write round-trips whose
+// pass/fail hinges on the GET read-back, not on a 200. The point of G2 in
+// particular is to prove the *judge* rejects an implementation that only looks
+// at the write status (a write that was silently dropped would otherwise pass).
+// ---------------------------------------------------------------------------
+
+/** Run `node scripts/sandbox.mjs --only=write --json` and parse the single JSON line. */
+function runWriteOnly(extraArgs = []) {
+  const result = spawnSync(process.execPath, ['scripts/sandbox.mjs', '--only=write', '--json', ...extraArgs], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    timeout: 120000
+  })
+  assert.equal(result.signal, null, `write driver 不应被信号杀死: ${result.signal}`)
+  const stdout = String(result.stdout ?? '')
+  const lines = stdout.split(/\r?\n/u).filter((line) => line.length > 0)
+  assert.equal(lines.length, 1, `--json 的 stdout 必须恰好一行 JSON，实际 ${lines.length} 行:\n${stdout}`)
+  const report = JSON.parse(lines[0])
+  return { result, report }
+}
+
+test('G1 真 driver --only=write --json：exit 0、单行、roundTrips=ok、residue=none、created>=1', () => {
+  const { result, report } = runWriteOnly()
+  assert.equal(result.status, 0, `write 快速跑应 exit 0，stderr 末尾:\n${String(result.stderr ?? '').slice(-2000)}`)
+  assert.equal(report.ok, true)
+  assert.equal(report.exitCode, 0)
+
+  const write = report.write
+  assert.ok(write && typeof write === 'object', `--json 必须有 write 段: ${JSON.stringify(report.write)}`)
+  assert.equal(write.roundTrips, 'ok', `roundTrips 必须是 'ok'，实际 ${JSON.stringify(write.roundTrips)}`)
+  assert.equal(write.residue, 'none', `residue 必须是 'none'，实际 ${JSON.stringify(write.residue)}`)
+  assert.ok(Number.isInteger(write.created) && write.created >= 1, `created 必须是 >=1 的整数: ${JSON.stringify(write.created)}`)
+  assert.ok(Number.isInteger(write.updated) && write.updated >= 1, `updated 必须是 >=1 的整数: ${JSON.stringify(write.updated)}`)
+  assert.ok(Number.isInteger(write.deleted) && write.deleted >= 1, `deleted 必须是 >=1 的整数: ${JSON.stringify(write.deleted)}`)
+  // 每个可逆往返都要有一个反操作：删掉的必须和建出来的一样多（否则 residue=none 是假的）。
+  assert.equal(write.deleted, write.created, `created/deleted 必须配平: ${JSON.stringify({ created: write.created, deleted: write.deleted })}`)
+
+  // 做不了闭环的写路由必须被显式列出来（不能静默忽略）；POST-only 的终端 4 条必须在里面。
+  assert.ok(Array.isArray(write.skippedWrites) && write.skippedWrites.length > 0, 'skippedWrites 不许为空')
+  for (const row of write.skippedWrites) {
+    assert.equal(typeof row.path, 'string', `skippedWrites 每项必须有 path: ${JSON.stringify(row)}`)
+    assert.ok(String(row.reason ?? '').length > 0, `skippedWrites 每项必须有 reason: ${JSON.stringify(row)}`)
+  }
+  const skippedPaths = write.skippedWrites.map((row) => row.path)
+  for (const path of ['/ssh-remote/terminal/open', '/ssh-remote/terminal/input', '/ssh-remote/terminal/resize', '/ssh-remote/terminal/close']) {
+    assert.ok(skippedPaths.includes(path), `POST-only 的 ${path} 必须出现在 skippedWrites 里: ${JSON.stringify(skippedPaths)}`)
+  }
+  // 已闭环的写路由不允许同时还在 skipped 里（自相矛盾）。
+  for (const path of ['/ssh-remote/hosts/save', '/ssh-remote/hosts/delete', '/ssh-remote/settings', '/ssh-remote/forwards/action', '/ssh-remote/hosts/routes']) {
+    assert.equal(skippedPaths.includes(path), false, `已闭环的 ${path} 不许出现在 skippedWrites`)
+  }
+
+  const writePhase = report.phases.find((phase) => phase.name === 'write')
+  assert.equal(writePhase?.status, 'pass', `write phase 应 pass: ${JSON.stringify(writePhase)}`)
+  assert.match(writePhase.detail, /created=\d+/u)
+  assert.match(writePhase.detail, /updated=\d+/u)
+  assert.match(writePhase.detail, /deleted=\d+/u)
+  assert.match(writePhase.detail, /roundTrips=ok/u)
+  assert.match(writePhase.detail, /residue=none/u)
+  assert.match(writePhase.detail, /skippedWrites=\[/u)
+
+  // --only=write 通过 requires 自动带前置，但必须只跑这四条；其余标 skip 而不是假 pass。
+  const statuses = Object.fromEntries(report.phases.map((phase) => [phase.name, phase.status]))
+  assert.equal(statuses.env, 'pass')
+  assert.equal(statuses.boot, 'pass')
+  assert.equal(statuses.sweep, 'pass')
+  assert.equal(statuses.write, 'pass')
+  assert.equal(statuses.teardown, 'pass')
+  for (const name of ['parity', 'load', 'chaos', 'soak', 'dwell']) {
+    assert.equal(statuses[name], 'skip', `${name} 未选中必须是 skip，不能算 pass`)
+  }
+})
+
+test('G2 判定器只认回读：写 200 但 GET 无变化判失败、还原不回基线判失败、200 才通过', () => {
+  const baseline = { pollIntervalMs: 5000, hideProjectDeviceNames: false }
+  // 关键反例：写请求 200，但回读与基线一模一样 —— 说明写被丢弃/没生效，必须判失败。
+  const dropped = evaluateWriteRoundTrip({
+    route: 'POST /ssh-remote/settings',
+    writeStatus: 200,
+    expectedWriteStatus: 200,
+    baseline,
+    afterWrite: { ...baseline },
+    afterRestore: { ...baseline }
+  })
+  assert.equal(dropped.ok, false, '「只验 200、不验回读」的实现在这里必须被判失败')
+  assert.match(dropped.reason, /假绿|副作用不可见/u, `失败原因必须点明回读没变化: ${dropped.reason}`)
+
+  // 写后回读变了、但反操作没回到基线 → 写脏了，也必须判失败。
+  const dirty = evaluateWriteRoundTrip({
+    route: 'POST /ssh-remote/settings',
+    writeStatus: 200,
+    expectedWriteStatus: 200,
+    baseline,
+    afterWrite: { ...baseline, pollIntervalMs: 7777 },
+    afterRestore: { ...baseline, pollIntervalMs: 7777 }
+  })
+  assert.equal(dirty.ok, false, '还原后与基线不一致必须判失败')
+  assert.match(dirty.reason, /写脏|未回到基线/u)
+
+  // 状态码不符合契约也不行（404/500 不算成功）。
+  const wrongStatus = evaluateWriteRoundTrip({
+    route: 'POST /ssh-remote/settings',
+    writeStatus: 500,
+    expectedWriteStatus: 200,
+    baseline,
+    afterWrite: { ...baseline, pollIntervalMs: 7777 },
+    afterRestore: { ...baseline }
+  })
+  assert.equal(wrongStatus.ok, false)
+  assert.match(wrongStatus.reason, /状态码/u)
+
+  // 唯一通过形状：200 + 回读可见副作用 + 反操作后深比较回到基线。
+  const good = evaluateWriteRoundTrip({
+    route: 'POST /ssh-remote/settings',
+    writeStatus: 200,
+    expectedWriteStatus: 200,
+    baseline,
+    afterWrite: { ...baseline, pollIntervalMs: 7777 },
+    afterRestore: { ...baseline }
+  })
+  assert.equal(good.ok, true, `合规往返必须通过: ${good.reason}`)
+
+  // 字段顺序不影响深比较（GET 投影由 JSON.parse 而来，键顺序不是契约）。
+  assert.equal(
+    canonicalJson({ a: 1, b: { c: 2, d: [{ e: 3, f: 4 }] } }),
+    canonicalJson({ b: { d: [{ f: 4, e: 3 }], c: 2 }, a: 1 }),
+    'canonicalJson 必须与键顺序无关'
+  )
+  assert.notEqual(canonicalJson({ a: 1 }), canonicalJson({ a: 2 }), 'canonicalJson 必须能分辨不同值')
+})
+
+test('G3 残留判定：全量 GET 状态分布真跑一致、比较器能抓出单条漂移', () => {
+  // 真跑一遍：phase 内部会重打全量 GET 并逐条比较，residue=none 就是「后 == 前」的证据。
+  const first = runWriteOnly()
+  assert.equal(first.result.status, 0, `write 应 exit 0，stderr 末尾:\n${String(first.result.stderr ?? '').slice(-2000)}`)
+  const beforeMap = new Map(
+    first.report.sweep.results
+      .filter((row) => Number.isInteger(row.status) && row.status > 0)
+      .map((row) => [row.path, row.status])
+  )
+  assert.ok(beforeMap.size > 0, 'sweep 必须给出非空的 GET 状态基线')
+  assert.equal(first.report.write.residue, 'none', 'phase 自己必须报 residue=none')
+
+  // 比较器本身：同一份分布零漂移；只改一条必须精确抓到那条（不是「整体看起来差不多」）。
+  assert.deepEqual(statusDrift(beforeMap, beforeMap), [], '同一份状态分布必须零漂移')
+  const flippedPath = [...beforeMap.keys()].find((path) => beforeMap.get(path) === 200) ?? [...beforeMap.keys()][0]
+  const flippedStatus = beforeMap.get(flippedPath) === 500 ? 503 : 500
+  const tampered = new Map(beforeMap)
+  tampered.set(flippedPath, flippedStatus)
+  const drift = statusDrift(beforeMap, tampered)
+  assert.equal(drift.length, 1, `只改一条必须只报一条漂移: ${JSON.stringify(drift)}`)
+  assert.deepEqual(drift[0], { path: flippedPath, expected: beforeMap.get(flippedPath), actual: flippedStatus })
+  assert.equal(statusDrift(beforeMap, new Map([...beforeMap].filter(([path]) => path !== flippedPath))).length, 1, '少了路由也算漂移')
+
+  // 再真跑一遍：两次全量 GET 分布必须逐位相同（residue 判定不能靠一次运气）。
+  const second = runWriteOnly()
+  assert.equal(second.result.status, 0, `write 第二次应 exit 0，stderr 末尾:\n${String(second.result.stderr ?? '').slice(-2000)}`)
+  const secondMap = new Map(
+    second.report.sweep.results
+      .filter((row) => Number.isInteger(row.status) && row.status > 0)
+      .map((row) => [row.path, row.status])
+  )
+  assert.deepEqual(statusDrift(beforeMap, secondMap), [], '两次真跑的 GET 状态分布必须一致')
+  assert.equal(second.report.write.residue, 'none')
 })
