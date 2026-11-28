@@ -44,6 +44,7 @@ import {
 import {
   MEMSOAK_ABS,
   MEMSOAK_REL,
+  createChaosRandom,
   memSampleCycles,
   memoryVerdict,
   resolveMemEvery
@@ -957,4 +958,112 @@ test('E3 真 driver --soak=8 --mem-every=4 --json：stdout 单行、soak.memory 
   assert.equal(soakPhase?.status, 'pass', `soak phase 应 pass: ${JSON.stringify(soakPhase)}`)
   assert.match(soakPhase.detail, /mem=\{/u, 'detail 里必须始终打印 mem= 绝对值（无论 pass/fail）')
   assert.match(soakPhase.detail, /samples/u)
+})
+
+// ---------------------------------------------------------------------------
+// Group F (0.6.0 W8-F): the chaos phase — deterministic fault injection + recovery.
+//
+// The point is NOT "the route sometimes 500s": it is "when a route throws / the
+// transport is cut / the response is truncated / half the concurrent traffic
+// fails, the host process does not crash, no process-level exception escapes,
+// and the route is back to its baseline status the moment injection is removed".
+// Everything is driven by a fixed-seed PRNG (createChaosRandom) so these tests
+// assert exact numbers instead of "at least something happened".
+// ---------------------------------------------------------------------------
+
+/** Run `node scripts/sandbox.mjs` with `--only=chaos --json` and parse the single JSON line. */
+function runChaosOnly(extraArgs = []) {
+  const result = spawnSync(process.execPath, ['scripts/sandbox.mjs', '--only=chaos', '--json', ...extraArgs], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    timeout: 120000
+  })
+  assert.equal(result.signal, null, `chaos driver 不应被信号杀死: ${result.signal}`)
+  const stdout = String(result.stdout ?? '')
+  const lines = stdout.split(/\r?\n/u).filter((line) => line.length > 0)
+  assert.equal(lines.length, 1, `--json 的 stdout 必须恰好一行 JSON，实际 ${lines.length} 行:\n${stdout}`)
+  const report = JSON.parse(lines[0])
+  return { result, report }
+}
+
+test('F1 chaos PRNG：同一 seed 序列逐位一致、不同 seed 不同，洗牌确定且不改入参', () => {
+  const sequence = (seed, count) => {
+    const random = createChaosRandom(seed)
+    return Array.from({ length: count }, () => random.int(1000))
+  }
+  const first = sequence(0x5eed, 64)
+  const second = sequence(0x5eed, 64)
+  assert.deepEqual(second, first, '同一 seed 两次的 PRNG 序列必须逐位相同（确定性门禁的基础）')
+  assert.notDeepEqual(sequence(0x5eee, 64), first, '不同 seed 的序列必须不同，否则 seed 形同虚设')
+  assert.equal(first.length, 64)
+  assert.ok(
+    first.every((value) => Number.isInteger(value) && value >= 0 && value < 1000),
+    'PRNG 输出必须落在 [0,maxExclusive) 内'
+  )
+
+  // 注入目标用 shuffle 选：同一 seed 必须打乱出同一顺序，且是原列表的排列、不修改入参。
+  const source = Array.from({ length: 12 }, (_, index) => `route-${index}`)
+  const shuffledA = createChaosRandom(7).shuffle(source)
+  const shuffledB = createChaosRandom(7).shuffle(source)
+  assert.deepEqual(shuffledA, shuffledB, '同一 seed 的 shuffle 必须确定')
+  assert.deepEqual([...shuffledA].sort(), [...source].sort(), 'shuffle 必须只是重新排列，不增删元素')
+  assert.deepEqual(source, Array.from({ length: 12 }, (_, index) => `route-${index}`), 'shuffle 不许改动入参')
+})
+
+test('F2 真 driver --only=chaos --chaos-rounds=4 --json：exit 0、单行、rounds=4、escapes=[]', () => {
+  const { result, report } = runChaosOnly(['--chaos-rounds=4'])
+  assert.equal(result.status, 0, `chaos 快速跑应 exit 0，stderr:\n${result.stderr}`)
+  assert.equal(report.ok, true)
+  assert.equal(report.exitCode, 0)
+  assert.equal(report.chaos.rounds, 4)
+  assert.equal(report.chaos.seed, 0x5eed, '默认种子必须是 0x5EED(24301)，不许随运行变化')
+  assert.deepEqual(report.chaos.escapes, [], '不许有 unhandledRejection/uncaughtException 逃逸')
+  assert.deepEqual(report.chaos.timeouts, [], '半截响应/断连都必须在硬超时内 settle（不许 hang）')
+  assert.deepEqual(report.chaos.mismatched, [], '每类注入的契约与解除后的恢复都必须成立')
+  assert.equal(report.chaos.processAlive, true)
+  assert.equal(report.chaos.recovery, 'ok')
+
+  const chaosPhase = report.phases.find((phase) => phase.name === 'chaos')
+  assert.equal(chaosPhase?.status, 'pass', `chaos phase 应 pass: ${JSON.stringify(chaosPhase)}`)
+  assert.match(chaosPhase.detail, /rounds=4\b/u)
+  assert.match(chaosPhase.detail, /seed=24301\b/u)
+  assert.match(chaosPhase.detail, /processAlive=true/u)
+  assert.match(chaosPhase.detail, /recovery=ok/u)
+  assert.match(chaosPhase.detail, /escapes=\[\]/u)
+  assert.match(chaosPhase.detail, /timeouts=\[\]/u)
+
+  // rounds=4 的确定性预算：单点注入按 throw/abort/half 轮换（2 throw / 1 abort / 1 half），
+  // 并发混合 6 任务里 3 个失败（throw,abort,throw）→ throw=4, abort=2, half=1。
+  assert.deepEqual(
+    report.chaos.injected,
+    { throw: 4, abort: 2, half: 1 },
+    '固定种子 + 固定 rounds 下注入计数必须逐位可复现（不是「跑到什么算什么」）'
+  )
+  // 顺序必须更新成九个 phase，且 chaos 在 load 之后、soak 之前。
+  const names = report.phases.map((phase) => phase.name)
+  assert.deepEqual(names, ['env', 'boot', 'sweep', 'parity', 'load', 'chaos', 'soak', 'dwell', 'teardown'])
+})
+
+test('F3 chaos 注入不是空跑：三类都真的发生、processAlive=true、recovery=ok、路由未被污染', () => {
+  // rounds=3 → throw/abort/half 各一轮；--chaos-concurrency=2 → 并发混合 1 正常 + 1 失败(throw)。
+  // 所以 throw=2（单点 1 + 混合 1）能证明「混合并发里确实注入了」，而不是只在单点上跑过。
+  const { result, report } = runChaosOnly(['--chaos-rounds=3', '--chaos-concurrency=2'])
+  assert.equal(result.status, 0, `chaos 快速跑应 exit 0，stderr:\n${result.stderr}`)
+  const injected = report.chaos.injected
+  assert.ok(injected.throw > 0, 'throw 注入必须真的发生（500 + JSON 错误体一类）')
+  assert.ok(injected.abort > 0, 'abort 注入必须真的发生（传输被掐断一类）')
+  assert.ok(injected.half > 0, 'half 注入必须真的发生（半截响应一类）')
+  assert.equal(injected.throw + injected.abort + injected.half, 4, `注入总数应为 4（rounds=3 + 混合 1 失败）: ${JSON.stringify(injected)}`)
+  assert.equal(report.chaos.processAlive, true, '注入期间进程/宿主必须存活')
+  assert.equal(report.chaos.recovery, 'ok', '解除注入后必须恢复基线状态码（否则 recovery=failed）')
+
+  const chaosPhase = report.phases.find((phase) => phase.name === 'chaos')
+  assert.equal(chaosPhase?.status, 'pass')
+  // 恢复证据在 detail 里；chaos 宿主已在 finally 里 close，活动句柄必须回到基线 ±1。
+  assert.match(chaosPhase.detail, /injected=\{throw:2,abort:1,half:1\}/u)
+  assert.equal(report.chaos.escapes.length, 0)
+  assert.equal(report.chaos.timeouts.length, 0)
+  // 注入只允许命中被 arm 的路由：宿主侧除注入自身记账外的 transportErrors 一律失败
+  // （mismatched 为空即证明没有意外 5xx / 解析错误被吞掉）。
+  assert.deepEqual(report.chaos.mismatched, [])
 })

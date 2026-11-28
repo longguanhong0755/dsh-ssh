@@ -15,6 +15,10 @@
 //     测试可在同一进程里连开多轮，`listenerCount` 回到基线。
 //   * 失败可观测且不致命：handler 抛错 → 500 + `transportErrors`；进程级
 //     `unhandledRejection`/`uncaughtException` → `fatal`，**进程不退出**。
+//   * 故障注入钩子（`host.chaos`）：把**已登记**的某条路由临时变成「500 + JSON 错误体（带
+//     `code`）/ 连接被立刻掐断 / 200 头 + 半截 body 后断流」，每个注入只消费一次命中；
+//     `clear()` 后路由行为完全恢复原状。默认不启用，既有路由的默认行为与状态码不受影响。
+//     chaos phase（`scripts/sandbox.mjs`）用这个钩子验证「出错之后不塌、解除后能恢复」。
 //
 // 不证明什么
 //   * 客户端渲染（浏览器半、DOM、样式、i18n）——这里只有宿主半。
@@ -44,6 +48,10 @@
 //   await host.close()                          // 默认先 settle 100ms 再拆载体（推荐）
 //   await host.close({ settleMs: 0 })           // 快速关闭：不等 detached 落盘（允许残骸）
 //   await host.settle({ ms: 100 })              // 单独要一个落盘窗口；幂等，close 后也不抛
+//   host.chaos.arm('throw', '/ssh-remote/x')    // 下一次命中该路径 → 500 + JSON{code}
+//   host.chaos.arm('abort', '/ssh-remote/y')    // 下一次命中 → 连接被掐断
+//   host.chaos.arm('half', '/ssh-remote/z')     // 下一次命中 → 200 头 + 半截 body 后断流
+//   host.chaos.clear()                          // 解除全部注入；host.chaos.injected 是注入记录
 //
 // 可选 `options.services`：按服务名覆盖 `ctx.get` 的结果，值是 `null` 表示「服务缺失」
 //   `await createFakeHost({ services: { webServer: null } })`   // 验证载体缺失降级
@@ -57,6 +65,14 @@ import { createServer } from 'node:http'
 const LOOPBACK = '127.0.0.1'
 /** 默认 settle 窗口：给插件 detached 的 store.load() 落盘的时间（见文件头「已知边界」）。 */
 const DEFAULT_SETTLE_MS = 100
+/**
+ * `half` 注入：写完 200 头 + 半截 body 后隔这么久断流。留一点延迟是为了让响应头先真的
+ * 到达客户端（「半截响应」而不是「连接直接失败」）；定时器登记在 host.chaos.timers 里，
+ * `close()` 一定清掉，不许把 timer 留到进程退出。
+ */
+const CHAOS_HALF_DESTROY_MS = 40
+/** 允许注入的故障类别：500 JSON / 连接被掐断 / 半截响应后断流。 */
+const CHAOS_KINDS = new Set(['throw', 'abort', 'half'])
 
 function messageOf(value) {
   if (value instanceof Error) return value.message || String(value)
@@ -224,6 +240,92 @@ export async function createFakeHost(options = {}) {
 
   const ctx = { get, inject, effect, on, emit }
 
+  // ---- 故障注入钩子（chaos phase 专用；默认不启用） ------------------------
+  // 语义：`arm(kind, path, times)` 让**下 times 次命中该 path** 的请求在执行真正 handler
+  // 之前被替换成一次故障；未被 arm 的路径、以及 `clear()` 之后的请求完全走原逻辑。
+  // 每个注入都记账到 `injected`（kind/path/method），驱动用它断言「注入真的发生了」，
+  // 而不是把「请求本来就 500」误当成注入生效。
+  const chaos = {
+    queue: [],
+    injected: [],
+    timers: new Set(),
+    arm(kind, path, times = 1) {
+      assertOpen()
+      if (!CHAOS_KINDS.has(kind)) {
+        throw new TypeError(`sandbox-host: unknown chaos kind ${JSON.stringify(kind)}（可选: throw,abort,half）`)
+      }
+      if (typeof path !== 'string' || !path.startsWith('/')) {
+        throw new TypeError('sandbox-host: chaos path must be a path starting with /')
+      }
+      const count = Number.isInteger(times) && times > 0 ? times : 1
+      chaos.queue.push({ kind, path, remaining: count })
+    },
+    clear() {
+      chaos.queue.length = 0
+    }
+  }
+
+  function takeChaos(pathname) {
+    for (const entry of chaos.queue) {
+      if (entry.remaining > 0 && entry.path === pathname) {
+        entry.remaining -= 1
+        return entry
+      }
+    }
+    return null
+  }
+
+  function runChaos(entry, req, res) {
+    chaos.injected.push({ kind: entry.kind, path: entry.path, method: req.method })
+    if (entry.kind === 'throw') {
+      // 真抛再兜住：证明「处理器抛错」被宿主接住并转成 500 JSON（带 code），进程不崩。
+      try {
+        throw new Error('chaos: injected route handler failure')
+      } catch (error) {
+        transportErrors.push({ kind: 'error', message: messageOf(error) })
+        writeJson(res, 500, { ok: false, code: 'SANDBOX_CHAOS_INJECTED', error: messageOf(error) })
+      }
+      return
+    }
+    if (entry.kind === 'abort') {
+      // 传输被掐断：请求刚进来就销毁两侧 socket（真实网络抖动/远端重启的宿主侧等价物）。
+      try {
+        req.destroy()
+      } catch {
+        // socket already gone
+      }
+      try {
+        res.destroy()
+      } catch {
+        // socket already gone
+      }
+      return
+    }
+    // half：先真的写出 200 头 + 半截 JSON body，再断流；客户端必须能 settle，不许 hang。
+    try {
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json; charset=utf-8')
+      res.setHeader('connection', 'close')
+      res.write('{"ok":true,"chaos":')
+      const timer = setTimeout(() => {
+        chaos.timers.delete(timer)
+        try {
+          res.destroy()
+        } catch {
+          // socket already gone
+        }
+      }, CHAOS_HALF_DESTROY_MS)
+      chaos.timers.add(timer)
+    } catch (error) {
+      transportErrors.push({ kind: 'error', message: messageOf(error) })
+      try {
+        res.destroy()
+      } catch {
+        // socket already gone
+      }
+    }
+  }
+
   // ---- 释放与记账 ---------------------------------------------------------
   function assertOpen() {
     if (closed) throw new Error('sandbox-host: host is already closed')
@@ -280,6 +382,12 @@ export async function createFakeHost(options = {}) {
       }
       if (!methodAllowed(route.methods, req.method)) {
         writeJson(res, 405, { ok: false, error: 'method not allowed' })
+        return
+      }
+      // 故障注入：只命中被 arm 的路径；消费一次就回到原逻辑（`clear()` 立刻全部恢复）。
+      const injected = takeChaos(pathname)
+      if (injected) {
+        runChaos(injected, req, res)
         return
       }
       let result
@@ -468,7 +576,11 @@ export async function createFakeHost(options = {}) {
     for (let index = disposers.findLastIndex((entry) => !entry.disposed); index >= 0; index = disposers.findLastIndex((entry) => !entry.disposed)) {
       safeRelease(disposers[index])
     }
-    // 3) 摘掉全局监听，让 process.listenerCount 回到基线（幂等）。
+    // 3) 注入钩子的残留：未消费的计划与「半截响应」的定时器全部清掉（不留给进程退出）。
+    for (const timer of chaos.timers) clearTimeout(timer)
+    chaos.timers.clear()
+    chaos.queue.length = 0
+    // 4) 摘掉全局监听，让 process.listenerCount 回到基线（幂等）。
     process.off('unhandledRejection', onUnhandledRejection)
     process.off('uncaughtException', onUncaughtException)
     server.off('clientError', onClientError)
@@ -491,6 +603,7 @@ export async function createFakeHost(options = {}) {
     fatal,
     effects,
     injections,
+    chaos,
     connectionFetch,
     close,
     settle,

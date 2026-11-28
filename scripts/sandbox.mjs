@@ -1,5 +1,5 @@
 // 一条命令的「完全虚拟环境」测试驱动：把 sandbox-env（环境隔离层）与 sandbox-host
-// （假 DSH 宿主 + 真 loopback）串成八个 phase，退出码给 CI 用。
+// （假 DSH 宿主 + 真 loopback）串成九个 phase，退出码给 CI 用。
 //
 // 这个命令**证明什么 / 不证明什么**见 `docs/sandbox-testing.md` —— 先读文档再改这里。
 // 任何新 phase、新断言都要先在文档里写清「证明什么」；**不允许**为了让 Windows 上的
@@ -13,6 +13,13 @@
 //   node scripts/sandbox.mjs --soak=30        # soak 轮数（默认 10，允许 1..200）
 //   node scripts/sandbox.mjs --mem-every=5    # soak 内存采样间隔（默认 max(1, floor(soak/20))）
 //   node scripts/sandbox.mjs --load-concurrency=16 --load-rounds=5   # load 加压
+//   node scripts/sandbox.mjs --only=chaos --chaos-rounds=4 --chaos-concurrency=4 --json  # 只跑故障注入
+//   node scripts/sandbox.mjs --chaos-seed=0x5EED --chaos-rounds=12  # 固定种子故障注入（默认值即此）
+//
+// chaos phase（固定种子、完全确定性）用 sandbox-host 的注入钩子制造四类故障——处理器抛错
+// （500 + JSON 错误体）、传输被掐断、半截响应后断流、并发混合（一半正常一半失败）——每一类
+// 都断言「进程/宿主不崩、没有未处理异常逃逸、注入解除后立刻恢复基线状态码」。**禁止**
+// `Math.random()`：门禁结果不许随运气变（见 `createChaosRandom` / docs/sandbox-testing.md）。
 //
 // 退出码：0 全过 / 1 有断言失败 / 2 环境或前置失败（fail-closed：assertIsolated() 抛错必须 2，
 // 不许「先跑跑看」）。
@@ -41,7 +48,7 @@ import { createFakeHost } from './sandbox-host.mjs'
 // 常量
 // ---------------------------------------------------------------------------
 
-const PHASE_NAMES = ['env', 'boot', 'sweep', 'parity', 'load', 'soak', 'dwell', 'teardown']
+const PHASE_NAMES = ['env', 'boot', 'sweep', 'parity', 'load', 'chaos', 'soak', 'dwell', 'teardown']
 const DEFAULT_SOAK_CYCLES = 10
 const MAX_SOAK_CYCLES = 200
 /** load 并发 GET 洪泛：默认 8 并发、3 轮（63 条 GET 路由 × 3 = 189 次路由命中）。 */
@@ -49,6 +56,20 @@ const DEFAULT_LOAD_CONCURRENCY = 8
 const MAX_LOAD_CONCURRENCY = 32
 const DEFAULT_LOAD_ROUNDS = 3
 const MAX_LOAD_ROUNDS = 200
+/**
+ * chaos 的固定种子：0x5EED（十进制 24301）。PRNG 是自写的 mulberry32（见
+ * `createChaosRandom`），**绝不用 `Math.random()`** —— 每轮注入哪条路由、混合并发里哪一半
+ * 失败都必须逐位可复现，否则这条门禁就变成「看运气绿不绿」。
+ */
+const DEFAULT_CHAOS_SEED = 0x5eed
+const DEFAULT_CHAOS_ROUNDS = 12
+const MAX_CHAOS_ROUNDS = 200
+/** 并发混合：一半正常、一半注入失败；默认 6（3 正常 + 3 失败），最少 2。 */
+const DEFAULT_CHAOS_CONCURRENCY = 6
+const MAX_CHAOS_CONCURRENCY = 32
+/** 半截响应的硬超时：超过它还没 settle 就记 `timeouts`（注入后的请求绝不许把驱动挂死）。 */
+const CHAOS_SETTLE_TIMEOUT_MS = 2000
+const CHAOS_KINDS = ['throw', 'abort', 'half']
 /** load 的注册/注销竞态组：apply → 立刻打 → close → 再打，重复轮数。 */
 const LOAD_CHURN_CYCLES = 5
 /** 关闭后再打请求的硬超时：挂起必须可观测（标 closed-hang），不能把驱动挂死。 */
@@ -89,6 +110,7 @@ const KNOWN_STATE_JITTER = /^~ state\.json \((?:mtime|size \d+ → \d+)\)$/u
 
 const USAGE = `用法: node scripts/sandbox.mjs [--json] [--keep] [--only=<phase,...>] [--soak=<N>]
        [--load-concurrency=<N>] [--load-rounds=<N>] [--mem-every=<N>]
+       [--chaos-seed=<N>] [--chaos-rounds=<N>] [--chaos-concurrency=<N>]
 
 phase（按顺序）: ${PHASE_NAMES.join(', ')}
   env       一次性临时沙箱 + env 隔离判定 + 真环境只读快照
@@ -96,6 +118,7 @@ phase（按顺序）: ${PHASE_NAMES.join(', ')}
   sweep     枚举 web 载体 GET 路由逐条 fetch，断言没有 5xx
   parity    同一路由再用 connection 载体发一次，断言状态码相同
   load      并发 GET 洪泛 + 双载体并发一致 + 注册/注销竞态，断言无 5xx/无 fatal/无竞态
+  chaos     固定种子故障注入（500 / 断连 / 半截响应 / 并发混合），断言不崩且解除后恢复基线
   soak      反复 apply → 请求 → close，断言资源计数回到基线 ±1，且内存无趋势性增长
   dwell     静置 ${DWELL_MS}ms 后 fatal / transportErrors 仍为空
   teardown  close → restore → dispose → 真环境零改动（核心证据）
@@ -103,6 +126,9 @@ phase（按顺序）: ${PHASE_NAMES.join(', ')}
   --soak=<N>         soak 轮数，1..${MAX_SOAK_CYCLES}（默认 ${DEFAULT_SOAK_CYCLES}）
   --mem-every=<N>    soak 内存采样间隔（每 N 轮采一次 heapUsed/RSS），
                      默认 max(1, floor(soak/${DEFAULT_MEM_EVERY_DIVISOR}))
+  --chaos-seed=<N>   chaos 的 PRNG 种子（默认 0x5EED = ${DEFAULT_CHAOS_SEED}，支持 0x 前缀）
+  --chaos-rounds=<N> chaos 逐轮注入轮数，1..${MAX_CHAOS_ROUNDS}（默认 ${DEFAULT_CHAOS_ROUNDS}）
+  --chaos-concurrency=<N>  并发混合任务数（一半正常一半失败），2..${MAX_CHAOS_CONCURRENCY}（默认 ${DEFAULT_CHAOS_CONCURRENCY}）
 
 退出码: 0 全过 / 1 断言失败 / 2 环境或前置失败（fail-closed）`
 
@@ -172,6 +198,9 @@ function parseArgs(argv) {
     memEvery: null, // null = 按 soak 轮数自动取（见 resolveMemEvery）
     loadConcurrency: DEFAULT_LOAD_CONCURRENCY,
     loadRounds: DEFAULT_LOAD_ROUNDS,
+    chaosSeed: DEFAULT_CHAOS_SEED,
+    chaosRounds: DEFAULT_CHAOS_ROUNDS,
+    chaosConcurrency: DEFAULT_CHAOS_CONCURRENCY,
     help: false
   }
   for (const raw of argv) {
@@ -217,6 +246,30 @@ function parseArgs(argv) {
         throw new UsageError(`--load-rounds 需要 1..${MAX_LOAD_ROUNDS} 的整数，收到 ${JSON.stringify(text)}`)
       }
       opts.loadRounds = value
+    } else if (raw.startsWith('--chaos-seed=')) {
+      const text = raw.slice('--chaos-seed='.length)
+      // Number() 同时接受十进制与 0x 前缀（默认种子就是 0x5EED）。
+      const value = Number(text)
+      if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+        throw new UsageError(`--chaos-seed 需要 0..4294967295 的 32 位整数，收到 ${JSON.stringify(text)}`)
+      }
+      opts.chaosSeed = value >>> 0
+    } else if (raw.startsWith('--chaos-rounds=')) {
+      const text = raw.slice('--chaos-rounds='.length)
+      const value = Number(text)
+      if (!Number.isInteger(value) || value < 1 || value > MAX_CHAOS_ROUNDS) {
+        throw new UsageError(`--chaos-rounds 需要 1..${MAX_CHAOS_ROUNDS} 的整数，收到 ${JSON.stringify(text)}`)
+      }
+      opts.chaosRounds = value
+    } else if (raw.startsWith('--chaos-concurrency=')) {
+      const text = raw.slice('--chaos-concurrency='.length)
+      const value = Number(text)
+      if (!Number.isInteger(value) || value < 2 || value > MAX_CHAOS_CONCURRENCY) {
+        throw new UsageError(
+          `--chaos-concurrency 需要 2..${MAX_CHAOS_CONCURRENCY} 的整数（要能一半正常一半失败），收到 ${JSON.stringify(text)}`
+        )
+      }
+      opts.chaosConcurrency = value
     } else {
       throw new UsageError(`未知参数: ${raw}`)
     }
@@ -349,6 +402,56 @@ export function memoryReport(verdict) {
 }
 
 // ---------------------------------------------------------------------------
+// chaos 的固定种子 PRNG（纯函数；单测直接 import，不复制算法）
+// ---------------------------------------------------------------------------
+
+/**
+ * 32 位 mulberry32 PRNG。返回的序列只由 seed 决定：同一 seed 逐位相同、不同 seed 不同，
+ * 因此 chaos phase 的注入计划（哪条路由、混合并发里哪一半失败）完全可复现。
+ *
+ * **禁止 `Math.random()`**：故障注入是门禁的一部分，结果不许随运气变；也不许依赖耗时/
+ * 请求完成顺序（随机只用于**选路**，断言与判定都不看时间）。
+ *
+ * @param {number} seed 0..0xFFFFFFFF 的整数
+ */
+export function createChaosRandom(seed) {
+  const initial = Number(seed)
+  if (!Number.isInteger(initial) || initial < 0 || initial > 0xffffffff) {
+    throw new TypeError(`chaos seed 需要 0..4294967295 的整数，收到 ${JSON.stringify(seed)}`)
+  }
+  let state = initial >>> 0
+  const nextUint32 = () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = state
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return (t ^ (t >>> 14)) >>> 0
+  }
+  return {
+    seed: initial >>> 0,
+    nextUint32,
+    /** [0, maxExclusive) 的整数；maxExclusive 必须是正整数。 */
+    int(maxExclusive) {
+      if (!Number.isInteger(maxExclusive) || maxExclusive <= 0) {
+        throw new TypeError(`chaos random.int 需要正整数上限，收到 ${JSON.stringify(maxExclusive)}`)
+      }
+      return nextUint32() % maxExclusive
+    },
+    /** 不放回地打乱列表副本（Fisher-Yates）：用来挑互不重复的路由，避免并发注入串味。 */
+    shuffle(list) {
+      const copy = [...list]
+      for (let index = copy.length - 1; index > 0; index -= 1) {
+        const swap = nextUint32() % (index + 1)
+        const value = copy[index]
+        copy[index] = copy[swap]
+        copy[swap] = value
+      }
+      return copy
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // http / 载体小工具
 // ---------------------------------------------------------------------------
 
@@ -450,6 +553,62 @@ async function probeAfterClose(port, path) {
     if (error.name === 'TimeoutError') return { kind: 'timeout' }
     return { kind: 'refused', error: stringify(error) }
   }
+}
+
+/**
+ * 打一条「被注入的」请求，把结束方式归一成可断言的形状（chaos phase 用）：
+ *   {kind:'response', status, body}     完整拿到了响应（被注入 throw 时应是 500 + JSON）
+ *   {kind:'body-error', status, error}  响应头到了、body 读一半断流（半截响应的预期形状）
+ *   {kind:'request-error', error}       连接层失败（传输被掐断的预期形状）
+ *   {kind:'timeout', error}             `timeoutMs` 内没 settle（必须记 `timeouts`，不是 pass）
+ * 所有分支都在硬超时内 settle，绝不把驱动挂死；超时默认 2s（CHAOS_SETTLE_TIMEOUT_MS）。
+ */
+async function chaosRequest(host, path, timeoutMs = CHAOS_SETTLE_TIMEOUT_MS) {
+  const startedAt = Date.now()
+  try {
+    const response = await fetch(`http://127.0.0.1:${host.port}${path}`, {
+      headers: { connection: 'close' },
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    try {
+      const body = await response.text()
+      return { kind: 'response', status: response.status, body, ms: Date.now() - startedAt }
+    } catch (error) {
+      return {
+        kind: 'body-error',
+        status: response.status,
+        error: stringify(error),
+        ms: Date.now() - startedAt
+      }
+    }
+  } catch (error) {
+    const timeout = error.name === 'TimeoutError' || error.name === 'AbortError'
+    return {
+      kind: timeout ? 'timeout' : 'request-error',
+      error: stringify(error),
+      ms: Date.now() - startedAt
+    }
+  }
+}
+
+/** 把 chaos 断言失败收口成一条能定位的消息：哪一类注入、哪条路径、期望/实际各是什么。 */
+function formatChaosFailure(chaos) {
+  const parts = []
+  if (chaos.escapes.length > 0) {
+    parts.push(`进程级未处理异常逃逸 ${chaos.escapes.length} 条: ${JSON.stringify(chaos.escapes.slice(0, 5))}`)
+  }
+  if (chaos.timeouts.length > 0) {
+    parts.push(
+      `注入后 ${CHAOS_SETTLE_TIMEOUT_MS}ms 内没 settle ${chaos.timeouts.length} 条（疑似 hang）: ` +
+        `${JSON.stringify(chaos.timeouts.slice(0, 5))}`
+    )
+  }
+  if (chaos.mismatched.length > 0) {
+    parts.push(
+      `断言不符 ${chaos.mismatched.length} 条（注入类别/路径/期望/实际）: ${JSON.stringify(chaos.mismatched.slice(0, 10))}`
+    )
+  }
+  return `chaos 断言失败: ${parts.join('；')}`
 }
 
 // ---------------------------------------------------------------------------
@@ -851,7 +1010,326 @@ async function runLoad(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 6: soak —— 反复 apply → 请求 → close，资源计数回到基线 ±1
+// phase 6: chaos —— 固定种子故障注入 + 恢复验证
+// ---------------------------------------------------------------------------
+
+/**
+ * 四类注入（全部在假宿主的 `host.chaos` 钩子上做：不改插件代码，也不改既有路由的默认
+ * 行为与状态码）：
+ *   1. throw  处理器抛错 → 客户端必须拿到 500 + JSON 错误体（含 code）；
+ *   2. abort  传输被掐断 → 请求必须以错误结束；
+ *   3. half   200 头 + 半截 body 后断流 → 必须在 CHAOS_SETTLE_TIMEOUT_MS 内 settle，不许 hang；
+ *   4. mixed  并发混合（一半正常、一半注入失败）→ 正常的一律拿到基线状态码（不串味）。
+ * 每一类/每一轮都在**解除注入后立刻重打同一条路径**，断言恢复基线状态码；跑完断言：
+ * 进程/宿主没崩、没有 unhandledRejection/uncaughtException 逃逸、注入用的 socket/timer 全部
+ * 关闭、chaos 宿主 close + settle 后活动句柄回到基线 ±1。注入计划只由固定种子 PRNG 决定
+ * （`createChaosRandom`），同一 seed + 参数的结果逐位可复现，**不依赖耗时/请求完成顺序**。
+ *
+ * 为什么用独立假宿主：主宿主（boot 建的）后面还要给 soak/dwell 用；把故障注入在它身上
+ * 会把「预期的注入错误」留进 host.transportErrors，让后续 phase 把噪声当回归。独立宿主
+ * 在 finally 里 close()，正好也验证「注入用的资源全关掉了」。
+ */
+async function runChaos(state) {
+  const plugin = state.plugin
+  if (!plugin) throw new PhaseError('插件未加载（chaos 需要 boot 先跑）')
+  if (!state.sweep) throw new PhaseError('没有 sweep 基线，chaos 无法验证「解除注入后恢复基线状态码」')
+
+  const baseline = new Map()
+  for (const row of state.sweep.results) {
+    if (typeof row.status === 'number' && row.status > 0) baseline.set(row.path, row.status)
+  }
+  // 注入目标刻意避开 health：它是「进程/宿主还活着」的探针，拿它当故障靶会让恢复断言
+  // 变成循环论证（health 被注入成 500 后再拿 health 证明活着）。
+  const targets = [...baseline.keys()].filter((path) => path !== '/ssh-remote/health')
+  if (targets.length === 0) throw new PhaseError('sweep 基线里没有可注入的路由（health 除外）')
+
+  const rounds = state.opts.chaosRounds ?? DEFAULT_CHAOS_ROUNDS
+  const concurrency = state.opts.chaosConcurrency ?? DEFAULT_CHAOS_CONCURRENCY
+  const seed = state.opts.chaosSeed ?? DEFAULT_CHAOS_SEED
+  const random = createChaosRandom(seed)
+
+  const chaos = {
+    rounds,
+    seed,
+    concurrency,
+    injected: { throw: 0, abort: 0, half: 0 },
+    escapes: [],
+    timeouts: [],
+    mismatched: [],
+    processAlive: false,
+    recovery: 'pending'
+  }
+  state.chaos = chaos
+
+  // 进程级逃逸收集：假宿主自己也有监听（记 host.fatal），驱动再挂一组独立监听；跑完必须
+  // 为空，并且**一定**在 finally 里移除（否则 teardown 的 listener 基线断言会红）。
+  const onUnhandledRejection = (reason) => {
+    chaos.escapes.push({ kind: 'unhandledRejection', message: stringify(reason) })
+  }
+  const onUncaughtException = (error) => {
+    chaos.escapes.push({ kind: 'uncaughtException', message: stringify(error) })
+  }
+  process.on('unhandledRejection', onUnhandledRejection)
+  process.on('uncaughtException', onUncaughtException)
+
+  // 基线要在「稳态」取：先给前面 phase 收干净的 TCP socket / 池化连接一个落定窗口，
+  // 否则它们会在 chaos 中途自己关掉，活动句柄出现 -1/-2，被误判成注入泄漏。
+  await sleep(SOAK_SETTLE_MS)
+  const resourcesBefore = countResources()
+  let chaosHost = null
+  let resourcesAfter = resourcesBefore
+
+  /** 从宿主自己的注入记录里汇总计数（「真的注入了」的直接证据，不是计划数）。 */
+  const syncInjectedCounts = () => {
+    if (!chaosHost) return 0
+    let total = 0
+    for (const kind of CHAOS_KINDS) {
+      const count = chaosHost.chaos.injected.filter((entry) => entry.kind === kind).length
+      chaos.injected[kind] = count
+      total += count
+    }
+    return total
+  }
+
+  const recordMismatch = (where, kind, path, expected, outcome) => {
+    const received =
+      outcome.kind === 'response'
+        ? `${outcome.status} ${String(outcome.body ?? '').slice(0, 200)}`
+        : `${outcome.kind}: ${String(outcome.error ?? '').slice(0, 200)}`
+    chaos.mismatched.push({ where, kind, path, expected, received })
+  }
+
+  /** 解除注入 → 同一条路径立刻重打：必须回到 sweep 基线状态码。 */
+  const expectRecovered = async (where, kind, path) => {
+    chaosHost.chaos.clear()
+    const expected = baseline.get(path)
+    const recovered = await httpGetDetailed(chaosHost, path)
+    if (recovered.status !== expected) {
+      chaos.mismatched.push({
+        where: `${where}:recover`,
+        kind,
+        path,
+        expected,
+        received: recovered.status,
+        body: String(recovered.body ?? '').slice(0, 200)
+      })
+    }
+  }
+
+  /** throw 的契约：500 + JSON body，且 body.code 是非空字符串。 */
+  const throwContractBroken = (outcome) => {
+    if (outcome.kind !== 'response' || outcome.status !== 500) return true
+    try {
+      const body = JSON.parse(outcome.body)
+      return !body || typeof body.code !== 'string' || body.code.length === 0
+    } catch {
+      return true
+    }
+  }
+
+  try {
+    chaosHost = await createFakeHost()
+    try {
+      plugin.apply(chaosHost.ctx)
+    } catch (error) {
+      throw new PhaseError(`chaos 的假宿主上 apply() 抛错: ${error.message}`)
+    }
+    if (chaosHost.fatal.length > 0) {
+      throw new PhaseError(`chaos 宿主 apply() 期间出现进程级 fatal: ${JSON.stringify(chaosHost.fatal)}`)
+    }
+
+    // 1) 逐轮单点注入：三类故障轮换，每轮「注入 → 断言 → 解除 → 恢复基线」。
+    for (let index = 0; index < rounds; index += 1) {
+      const kind = CHAOS_KINDS[index % CHAOS_KINDS.length]
+      const path = targets[random.int(targets.length)]
+      const where = `round-${index + 1}`
+      chaosHost.chaos.clear()
+      chaosHost.chaos.arm(kind, path, 1)
+      const injectedBefore = syncInjectedCounts()
+      const outcome = await chaosRequest(chaosHost, path)
+      if (syncInjectedCounts() !== injectedBefore + 1) {
+        chaos.mismatched.push({ where, kind, path, expected: 'one-injection', received: 'none' })
+      }
+      if (outcome.kind === 'timeout') {
+        chaos.timeouts.push({
+          where,
+          kind,
+          path,
+          error: String(outcome.error ?? '').slice(0, 200),
+          ms: outcome.ms
+        })
+      } else if (kind === 'throw') {
+        if (throwContractBroken(outcome)) recordMismatch(where, kind, path, '500 + JSON{code}', outcome)
+      } else if (kind === 'abort') {
+        // 传输被掐断 → 请求必须以错误结束；拿到正常响应说明注入没生效。
+        if (outcome.kind !== 'request-error') recordMismatch(where, kind, path, 'request-error', outcome)
+      } else if (outcome.kind !== 'body-error') {
+        // 半截响应 → 响应头到了、body 读一半断流（body-error）；整体失败也算「不 hang」。
+        // 唯一的失败形状是完整读到 200 body：说明半截注入没生效。
+        recordMismatch(where, kind, path, 'truncated-body（head 到、body 断流，且不 hang）', outcome)
+      }
+      await expectRecovered(where, kind, path)
+    }
+
+    // 2) 并发混合：一半正常、一半注入失败，断言正常请求一条都没被误伤（不串味）。
+    //    正常/失败各取**互不重复**的路由（PRNG 洗牌后切片）：注入按 path 命中，路由不重叠
+    //    才能让「正常请求拿到 5xx」只可能是串味，而不是注入计划本身。
+    const failCount = Math.max(1, Math.floor(concurrency / 2))
+    const normalCount = concurrency - failCount
+    const picks = random.shuffle(targets)
+    if (picks.length < normalCount + failCount) {
+      throw new PhaseError(`可注入路由不够分（${picks.length} < ${normalCount + failCount}）`)
+    }
+    const normalPaths = picks.slice(0, normalCount)
+    const failPaths = picks.slice(normalCount, normalCount + failCount)
+    // 失败的一半在 throw/abort 间轮换：混合并发里同时验证 500 与连接错误两种失败。
+    const failKinds = failPaths.map((_, index) => (index % 2 === 0 ? 'throw' : 'abort'))
+    chaosHost.chaos.clear()
+    for (let index = 0; index < failPaths.length; index += 1) {
+      chaosHost.chaos.arm(failKinds[index], failPaths[index], 1)
+    }
+    const injectedBeforeMixed = syncInjectedCounts()
+    const tasks = [
+      ...normalPaths.map((path) => ({ role: 'normal', path })),
+      ...failPaths.map((path, index) => ({ role: 'fail', kind: failKinds[index], path }))
+    ]
+    // 正常/失败交错并发发出：任何「按连接/按顺序」的串味都会让正常请求拿到 5xx 或断连。
+    const outcomes = new Map()
+    await runPool(tasks, concurrency, async (task) => {
+      outcomes.set(task.path, await chaosRequest(chaosHost, task.path))
+    })
+    if (syncInjectedCounts() !== injectedBeforeMixed + failPaths.length) {
+      chaos.mismatched.push({
+        where: 'mixed:injected',
+        expected: failPaths.length,
+        received: syncInjectedCounts() - injectedBeforeMixed
+      })
+    }
+    for (const task of tasks) {
+      const outcome = outcomes.get(task.path)
+      if (!outcome) {
+        chaos.mismatched.push({
+          where: 'mixed',
+          role: task.role,
+          path: task.path,
+          expected: 'settled',
+          received: 'missing'
+        })
+        continue
+      }
+      if (outcome.kind === 'timeout') {
+        chaos.timeouts.push({
+          where: 'mixed',
+          kind: task.kind ?? 'normal',
+          path: task.path,
+          error: String(outcome.error ?? '').slice(0, 200),
+          ms: outcome.ms
+        })
+        continue
+      }
+      if (task.role === 'normal') {
+        const expected = baseline.get(task.path)
+        if (outcome.kind !== 'response' || outcome.status !== expected) {
+          recordMismatch('mixed:normal', 'normal', task.path, expected, outcome)
+        }
+        continue
+      }
+      if (task.kind === 'throw') {
+        if (throwContractBroken(outcome)) recordMismatch('mixed:throw', 'throw', task.path, '500 + JSON{code}', outcome)
+      } else if (outcome.kind !== 'request-error') {
+        recordMismatch('mixed:abort', 'abort', task.path, 'request-error', outcome)
+      }
+    }
+    // 解除注入 → 混合批次的每条路径（正常的 + 失败的）都必须立刻回到基线。
+    chaosHost.chaos.clear()
+    for (const task of tasks) {
+      const expected = baseline.get(task.path)
+      const recovered = await httpGetDetailed(chaosHost, task.path)
+      if (recovered.status !== expected) {
+        chaos.mismatched.push({
+          where: 'mixed:recover',
+          kind: task.kind ?? 'normal',
+          path: task.path,
+          expected,
+          received: recovered.status,
+          body: String(recovered.body ?? '').slice(0, 200)
+        })
+      }
+    }
+
+    // 3) 进程/宿主存活：还能正常应答 health；宿主侧没有「注入以外的」传输错误。
+    //    throw 注入会记一条 `chaos:` 前缀的 transportError（它真的抛了），是预期内的；
+    //    其余任何 transportError（意外 5xx/解析错误/中断）都算失败。
+    if (chaosHost.fatal.length > 0) {
+      chaos.mismatched.push({ where: 'host:fatal', expected: '[]', received: JSON.stringify(chaosHost.fatal) })
+    }
+    const unexpectedTransportErrors = chaosHost.transportErrors.filter(
+      (entry) => !/^chaos:/u.test(String(entry.message ?? ''))
+    )
+    if (unexpectedTransportErrors.length > 0) {
+      chaos.mismatched.push({
+        where: 'host:transportErrors',
+        expected: '只有 chaos: 注入记录',
+        received: JSON.stringify(unexpectedTransportErrors.slice(0, 5))
+      })
+    }
+    const health = await httpGetDetailed(chaosHost, '/ssh-remote/health')
+    if (health.status !== 200) {
+      chaos.mismatched.push({
+        where: 'alive:health',
+        path: '/ssh-remote/health',
+        expected: 200,
+        received: health.status
+      })
+    }
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection)
+    process.off('uncaughtException', onUncaughtException)
+    if (chaosHost) {
+      try {
+        chaosHost.chaos.clear()
+      } catch {
+        // host 已释放
+      }
+      await chaosHost.close()
+    }
+    await sleep(SETTLE_MS)
+    resourcesAfter = countResources()
+  }
+
+  // 4) 不泄漏：chaos 宿主 close + settle 之后，活动句柄回到基线 ±1（注入用的 timer/socket
+  //    必须全关；轮数再多也不许每轮漏一个句柄）。
+  const resourceDeltaAfter = resourceDelta(resourcesBefore, resourcesAfter)
+  const overThreshold = Object.entries(resourceDeltaAfter).filter(([, change]) => Math.abs(change) > 1)
+  if (overThreshold.length > 0) {
+    chaos.mismatched.push({
+      where: 'resources',
+      expected: 'chaos 宿主 close 后回到基线 ±1',
+      received: JSON.stringify(resourceDeltaAfter)
+    })
+  }
+
+  chaos.processAlive = chaosHost ? chaosHost.fatal.length === 0 && chaos.escapes.length === 0 : false
+  chaos.recovery = chaos.mismatched.length === 0 && chaos.timeouts.length === 0 ? 'ok' : 'failed'
+  if (chaos.mismatched.length > 0 || chaos.timeouts.length > 0) {
+    throw new PhaseError(formatChaosFailure(chaos))
+  }
+
+  const injected = chaos.injected
+  return [
+    `rounds=${rounds}`,
+    `seed=${seed}`,
+    `injected={throw:${injected.throw},abort:${injected.abort},half:${injected.half}}`,
+    'processAlive=true',
+    'recovery=ok',
+    `escapes=${JSON.stringify(chaos.escapes)}`,
+    `timeouts=${JSON.stringify(chaos.timeouts)}`,
+    `resourceDelta=${JSON.stringify(resourceDeltaAfter)}`
+  ].join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// phase 7: soak —— 反复 apply → 请求 → close，资源计数回到基线 ±1
 // ---------------------------------------------------------------------------
 
 async function runSoak(state) {
@@ -959,7 +1437,7 @@ async function runSoak(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 7: dwell —— 静置后仍无进程级异常 / 传输层错误
+// phase 8: dwell —— 静置后仍无进程级异常 / 传输层错误
 // ---------------------------------------------------------------------------
 
 async function runDwell(state) {
@@ -975,7 +1453,7 @@ async function runDwell(state) {
 }
 
 // ---------------------------------------------------------------------------
-// phase 8: teardown —— close → restore → dispose → 真环境零改动
+// phase 9: teardown —— close → restore → dispose → 真环境零改动
 // ---------------------------------------------------------------------------
 
 async function runTeardown(state) {
@@ -1053,6 +1531,7 @@ const PHASES = [
   { name: 'sweep', run: runSweep, requires: ['boot'] },
   { name: 'parity', run: runParity, requires: ['sweep'] },
   { name: 'load', run: runLoad, requires: ['sweep'] },
+  { name: 'chaos', run: runChaos, requires: ['sweep'] },
   { name: 'soak', run: runSoak, requires: ['boot'] },
   { name: 'dwell', run: runDwell, requires: ['boot'] },
   { name: 'teardown', run: runTeardown, requires: [] }
@@ -1070,6 +1549,7 @@ function createState(opts) {
     sweep: null,
     parity: null,
     load: null,
+    chaos: null,
     soak: null,
     realState: {
       ok: false,
@@ -1202,6 +1682,17 @@ function formatHuman(report) {
         `closedHang=${report.load.closedHang?.length ?? 0}`
     )
   }
+  if (report.chaos) {
+    const injected = report.chaos.injected ?? {}
+    lines.push(
+      `chaos   : rounds=${report.chaos.rounds} seed=${report.chaos.seed} ` +
+        `concurrency=${report.chaos.concurrency} ` +
+        `injected={throw:${injected.throw ?? 0},abort:${injected.abort ?? 0},half:${injected.half ?? 0}} ` +
+        `escapes=${report.chaos.escapes?.length ?? 0} timeouts=${report.chaos.timeouts?.length ?? 0} ` +
+        `mismatched=${report.chaos.mismatched?.length ?? 0} processAlive=${report.chaos.processAlive} ` +
+        `recovery=${report.chaos.recovery}`
+    )
+  }
   if (report.soak) {
     const mem = report.soak.memory ? ` mem=${JSON.stringify(report.soak.memory)}` : ''
     lines.push(
@@ -1247,6 +1738,29 @@ function publicReport(state, startedAt, exitCode, phases = []) {
           mixedParityMismatched: [],
           closedHang: [],
           races: []
+        },
+    chaos: state.chaos
+      ? {
+          rounds: state.chaos.rounds,
+          seed: state.chaos.seed,
+          concurrency: state.chaos.concurrency,
+          injected: state.chaos.injected,
+          escapes: state.chaos.escapes,
+          timeouts: state.chaos.timeouts,
+          mismatched: state.chaos.mismatched,
+          processAlive: state.chaos.processAlive,
+          recovery: state.chaos.recovery
+        }
+      : {
+          rounds: 0,
+          seed: 0,
+          concurrency: 0,
+          injected: { throw: 0, abort: 0, half: 0 },
+          escapes: [],
+          timeouts: [],
+          mismatched: [],
+          processAlive: false,
+          recovery: 'skipped'
         },
     soak: state.soak ?? { cycles: 0, baseline: {}, leaks: [], memEvery: null, memSamples: [], memory: null },
     realState: state.realState
