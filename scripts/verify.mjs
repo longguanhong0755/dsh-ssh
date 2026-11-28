@@ -1,20 +1,24 @@
 // `npm run verify`: the checks CI runs, in one command.
 //
-// Five gates, cheapest first:
+// Nine gates, cheapest first:
 //   1. every shipped module parses (`scripts/check.mjs`);
 //   2. the unit/regression suite passes (`node --test "test/**/*.{cjs,mjs,js}"`,
 //      scoped so the gitignored local-only `analysis/` scratch dir can never
 //      fail the gate);
 //   3. the error table in `docs/errors.md` matches the catalog;
 //   4. every style class the client builds has a rule in the injected sheet;
-//   5. every timer/observer/listener has a disposer (`scripts/audit-timers.mjs`),
+//   5. every `void` fire-and-forget call carries a rejection handler
+//      (`scripts/check-fire-and-forget.mjs`): Node 15+ turns an unhandled
+//      rejection into a fatal error, so a detached call site that can reject
+//      must own a `.catch` instead of exiting the whole DSH process;
+//   6. every timer/observer/listener has a disposer (`scripts/audit-timers.mjs`),
 //      the mechanical form of the 0.5.x rule in AGENTS.md §11: "客户端新增
 //      timer/observer/listener/retry 必须有 disposer；禁止裸 setInterval 无清理";
-//   6. `lib/client.js` is exactly what `scripts/build-client.mjs` produces —
+//   7. `lib/client.js` is exactly what `scripts/build-client.mjs` produces —
 //      a stale bundle is restored and the run fails, so a part edit can never
 //      ship without its generated entry;
-//   7. the npm tarball contains no local state, analysis notes or client parts;
-//   8. `lib/client.js` stays under the hard size cap (spec appendix A#16).
+//   8. the npm tarball contains no local state, analysis notes or client parts;
+//   9. `lib/client.js` stays under the hard size cap (spec appendix A#16).
 //
 // Kept dependency-free and cross-platform: Windows cannot `execFile` npm.cmd
 // without a shell, so npm is invoked through a shell only there.
@@ -45,6 +49,10 @@ run('check: parsing every shipped module', process.execPath, ['scripts/check.mjs
 run('test: unit and regression suite', process.execPath, ['--test', 'test/**/*.{cjs,mjs,js}'])
 run('docs: the error table matches lib/errors.js', process.execPath, ['scripts/errors-doc.mjs', '--check'])
 run('styles: every class the client builds has a rule', process.execPath, ['scripts/classes.mjs'])
+// Static audit, like the timer gate below: an unhandled rejection is a fatal
+// error on Node 15+, so a bare `void f()` that can reject would take the whole
+// DSH host process down. Run before the expensive bundle/tarball steps.
+run('fire-and-forget: every detached call handles its rejection', process.execPath, ['scripts/check-fire-and-forget.mjs'])
 // Static audit rather than a test run: it must hold even when the suite is
 // filtered, and its output names every offending file:line so a failure is
 // actionable. Skips `lib/client.js` (a build artifact) and scans the parts.

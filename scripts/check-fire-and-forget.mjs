@@ -1,0 +1,470 @@
+// Gate: every `void <promise>()` fire-and-forget call has a rejection handler.
+//
+// Why this is a crash class, not a style nit
+//   Node 15+ turns an unhandled promise rejection into an uncaught exception, so
+//   one bare `void this.poll(state)` whose promise rejects takes down the whole
+//   DSH host process -- the user sees the app vanish instead of one red row in
+//   the SSH panel. `void` only silences the *value*; it does nothing about the
+//   rejection. The correct shape is `void f().catch(handler)`.
+//
+// What it scans
+//   `lib/**/*.js` minus the browser half (`lib/client/**`, and the generated
+//   `lib/client.js`), minus `lib/secrets.js` (its `void` occurrences are C#
+//   source text copied into a template literal, not JavaScript). Everything in
+//   the host half runs in the DSH process, which is the process this gate
+//   protects.
+//
+// The rule
+//   A `void` statement counts as a candidate when the voided expression calls
+//   something (`void f()`, `void a.b.c()`, `void (async () => {})()`); a bare
+//   `void size` introduces no promise and is ignored. A candidate is reported
+//   unless its **whole statement** — continuation lines included, so `.catch()`
+//   may sit on the next line or after a multi-line `.then(() => {...})` block —
+//   carries `.catch(` / `?.catch?.(`.
+//
+// Escapes (WHITELIST below)
+//   Line numbers rot as fast as `scripts/audit-timers.mjs` documents, so entries
+//   are `{ file, snippet, reason }`: `snippet` is a unique substring of the
+//   statement, which survives the code moving up or down a file. An entry that
+//   matches no finding any more is *stale* and fails the gate — an escape must
+//   never outlive the reason it was granted for.
+//
+// Usage
+//   node scripts/check-fire-and-forget.mjs       # exit 1 on findings or stale entries
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join, relative, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+/** Directories never scanned: the browser half cannot crash the host process. */
+export const DIR_SKIP = ['lib/client']
+
+/**
+ * Whole-file skips, reserved for files whose `void` tokens are not host-side
+ * JavaScript at all. A line-level entry is meaningless there.
+ */
+export const WHOLE_FILE_SKIP = [
+  {
+    file: 'lib/client.js',
+    reason:
+      'build artifact: concatenation of lib/client/*.js (scripts/build-client.mjs). Never edited by ' +
+      'hand, and browser code cannot take the DSH host process down. The parts it is built from are ' +
+      'browser code too and are skipped as a directory.'
+  },
+  {
+    file: 'lib/secrets.js',
+    reason:
+      'the only `void` tokens are C# interop source (`private static extern void CredFree(IntPtr)`, ' +
+      '`public static void Write(...)`) inside the template literal that is compiled with Add-Type; ' +
+      'no JavaScript fire-and-forget call exists in the file.'
+  }
+]
+
+/**
+ * Reasoned line-level escapes — the calls that are genuinely fire-and-forget
+ * *and* cannot reject. Each entry pins a unique `snippet` of the statement so a
+ * moved or rewritten call makes the entry stale instead of silently excusing
+ * new code.
+ */
+export const WHITELIST = [
+  {
+    file: 'lib/forwards.js',
+    snippet: 'void this.handleLocalConnection(host, rule, entry, socket)',
+    reason:
+      'net.createServer connection listener body for a -L tunnel. handleLocalConnection is `async` but ' +
+      'every await sits inside try/catch (forwardOut failure -> log + destroy the socket, then return), ' +
+      'so the returned promise always settles. Wrapping it would need the handler to own a rejection ' +
+      'path the function already owns.'
+  },
+  {
+    file: 'lib/forwards.js',
+    snippet: 'void this.handleRemoteConnection(host, rule, entry, channel, info)',
+    reason:
+      'onConnection callback of a -R remote listener. handleRemoteConnection is synchronous (plain ' +
+      '`handleRemoteConnection(...)` method, no async), so it returns undefined and `void` is applied to ' +
+      'a value, not a promise; a synchronous throw lands in the ssh2 callback boundary the same way it ' +
+      'would without the `void`.'
+  },
+  {
+    file: 'lib/bridge/runtime-poll.js',
+    snippet: 'void cycle()',
+    reason:
+      'timer tick of the visibility poll. cycle() is `async` whose body is one try/catch/finally around ' +
+      '`await poll()` -- the catch logs and the finally re-arms, so it cannot reject.'
+  },
+  {
+    file: 'lib/bridge/runtime-poll.js',
+    snippet: 'void refresh()',
+    reason:
+      'immediate refresh after the panel became visible again. refresh() is `async` and only awaits ' +
+      'cycle(), which catch-alls as above; no other await can throw (clear() and the guard returns are ' +
+      'synchronous).'
+  },
+  {
+    file: 'lib/bridge/state.js',
+    snippet: 'void this.persist()',
+    reason:
+      'debounced journal write. persist() wraps mkdir/writeFile/rename in one try/catch that logs via ' +
+      'this.log and never rethrows. (A logger that itself throws would defeat every log site in the ' +
+      'plugin, so it is not a real rejection source.)'
+  },
+  {
+    file: 'lib/bridge/warm.js',
+    snippet: 'void this.refreshWarm(state, warm)',
+    reason:
+      'warm TTL refresh timer (lib/bridge/warm.js:149). refreshWarm (lib/bridge/warm.js:187-196) is async ' +
+      'and its only await is killWarm at line 194; killWarm (246-260) awaits pool.exec at 256 inside a bare ' +
+      'try/catch (255/257), so it never rejects. The state.warm check, dropWarmOrder and schedulePrewarm are ' +
+      'all synchronous, so the returned promise always resolves.'
+  },
+  {
+    file: 'lib/bridge/streaming.js',
+    snippet: 'void this.reopenFollow(state)',
+    reason:
+      'follow reconnect timer (lib/bridge/streaming.js:400-403). reopenFollow (407-424) is async with a ' +
+      'single await, openFollowStream at 412, inside the try opened at 411; the catch at 420 only logs and ' +
+      'calls handleFollowTransportLoss, neither of which rethrows. No await or throw outside the try, so ' +
+      'the promise cannot reject.'
+  },
+  {
+    file: 'lib/terminal.js',
+    snippet: 'void this.tryReconnect(session, generation)',
+    reason:
+      'terminal reconnect timer (lib/terminal.js:525-528). tryReconnect (533-589) awaits applyNoDelay and ' +
+      'shellPty at 540/543 inside the try opened at 538; the catch at 573 closes the channel in its own ' +
+      'try/catch, then logs and re-arms the timer synchronously. Every throw path is caught, so the ' +
+      'promise cannot reject.'
+  },
+  {
+    file: 'lib/editor.js',
+    snippet: 'void this.cleanup()',
+    reason:
+      'constructor startup sweep (lib/editor.js:606-609). cleanup (855-882) awaits readdir at 859 inside ' +
+      'a try/catch that returns on failure, and stat/rm at 872/874 inside a per-entry try/catch. The only ' +
+      'code outside those is the synchronous removed-counter log at 880, so it cannot reject.'
+  },
+  {
+    file: 'lib/editor.js',
+    snippet: 'void this.removeLocalDir(record.localDir)',
+    reason:
+      'abortOpen best-effort delete (lib/editor.js:1033). removeLocalDir (1566-1574) is async and its ' +
+      'only await, fs.rm at 1570, sits inside try/catch (1569/1571) which swallows every failure; the ' +
+      'empty/isInsideEditRoot guards before it are synchronous string work. Cannot reject.'
+  },
+  {
+    file: 'lib/transfer.js',
+    snippet: 'void this.unlinkLocal(partPath)',
+    reason:
+      'best-effort .part cleanup after a failed receive (lib/transfer.js:1090). unlinkLocal (1193-1200) ' +
+      'is async and its only await, fs.unlink at 1196, is wrapped in try/catch (1195/1197); the empty-path ' +
+      'guard is synchronous. Cannot reject.'
+  }
+]
+
+/** `void` preceded by nothing identifier-ish and not a property access (`x.void`). */
+const VOID_TOKEN = /(?<![\w$.])void(?=\s)/gu
+/** The voided expression calls something: `f(`, `a.b(` or an IIFE `(`. */
+const CALLS_SOMETHING = /^(?:\((?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|\(|[A-Za-z_$][\w$]*(?:\s*\?\s*\.\s*[A-Za-z_$][\w$]*|\s*\.\s*[A-Za-z_$][\w$]*)*\s*(?:\?\.)?\s*\()/u
+/** `.catch(` or the optional-chained `?.catch?.(` spelling. */
+const HAS_CATCH = /(?:\?\.|\.)\s*catch\s*(?:\?\.)?\s*\(/u
+const MAX_STATEMENT_LINES = 40
+
+/**
+ * Blank out comments and quoted text, line by line, keeping every character
+ * offset so line numbers and bracket depth stay correct.
+ *
+ * Per line, and deliberately self-healing: a quote left open at the end of a
+ * line is dropped rather than remembered. That is forgiving of the one thing a
+ * home-made tokenizer cannot get right here — regular-expression literals that
+ * contain quotes (`/users:\("([^"]+)"/u`). A remembered quote state would treat
+ * that `"` as the start of a string and blank the *rest of the file*, which is
+ * the bug that first made this gate report zero findings on `lib/forwards.js`.
+ * Forgetting at the newline costs at most a missed `.catch()` in the rare
+ * multi-line template literal; missing a handler is loud (the gate fails), while
+ * silently not scanning half a file is not.
+ *
+ * Only block comments carry state across lines, because `/* ... *\/` genuinely
+ * spans them. `${...}` interpolations are not special-cased: a `void` inside a
+ * template literal is reported as if it were code, so the finding has to be
+ * whitelisted with the reason "text inside a template literal, not a call".
+ */
+function maskLines(source) {
+  const state = { inBlockComment: false }
+  return source.split('\n').map((line) => {
+    let out = ''
+    let quote = null
+    let index = 0
+    while (index < line.length) {
+      const char = line[index]
+      if (state.inBlockComment) {
+        if (char === '*' && line[index + 1] === '/') {
+          state.inBlockComment = false
+          out += '  '
+          index += 2
+          continue
+        }
+        out += ' '
+        index += 1
+        continue
+      }
+      if (quote) {
+        if (char === '\\') {
+          out += ' '.repeat(Math.min(2, line.length - index))
+          index += 2
+          continue
+        }
+        if (char === quote) {
+          quote = null
+          out += char
+          index += 1
+          continue
+        }
+        out += ' '
+        index += 1
+        continue
+      }
+      if (char === '/' && line[index + 1] === '/') {
+        out += ' '.repeat(line.length - index)
+        break
+      }
+      if (char === '/' && line[index + 1] === '*') {
+        state.inBlockComment = true
+        out += '  '
+        index += 2
+        continue
+      }
+      if (char === '"' || char === "'" || char === '`') {
+        quote = char
+        out += char
+        index += 1
+        continue
+      }
+      out += char
+      index += 1
+    }
+    return out
+  })
+}
+
+/** Bracket depth delta of one line, ignoring characters inside literals (already masked). */
+function depthDelta(line, from = 0) {
+  let depth = 0
+  for (let index = from; index < line.length; index += 1) {
+    const char = line[index]
+    if (char === '(' || char === '[' || char === '{') depth += 1
+    else if (char === ')' || char === ']' || char === '}') depth -= 1
+  }
+  return depth
+}
+
+/**
+ * The statement that starts at `lineIndex`/`col`, with its continuation lines.
+ *
+ * A `.catch()` written on the next line, or after a multi-line `.then(() => {...})`
+ * block, is part of the same statement: the scan therefore follows two signals —
+ * an open bracket, and a following line that begins with `.` (or `?.`). Both are
+ * what stops `void Promise.resolve(x)` + `.catch(...)` from being reported.
+ *
+ * @returns {{ text: string, endLine: number }}
+ */
+function statementAt(lines, lineIndex, col) {
+  const parts = [lines[lineIndex].slice(col)]
+  let depth = depthDelta(lines[lineIndex], col)
+  let index = lineIndex
+  while (index - lineIndex < MAX_STATEMENT_LINES) {
+    let nextIndex = index + 1
+    if (depth <= 0) {
+      // Comment lines mask to blanks, so a `.catch()` written *below* an
+      // explanatory comment is still part of this statement. Peek past the
+      // blanks; fall back to the immediate next line when no chained call
+      // follows (a blank line still ends an ordinary statement).
+      while (nextIndex < lines.length && !lines[nextIndex].trim()) nextIndex += 1
+      const peek = lines[nextIndex]
+      if (peek === undefined || !/^(?:\?\.|\.)/u.test(peek.trim())) nextIndex = index + 1
+    }
+    const next = lines[nextIndex]
+    if (next === undefined) break
+    const trimmed = next.trim()
+    const continues = depth > 0 || /^(?:\?\.|\.)/u.test(trimmed)
+    if (!continues) break
+    // A blank continuation line inside an open bracket still belongs to it.
+    if (!trimmed && depth <= 0) break
+    parts.push(next)
+    depth += depthDelta(next)
+    index = nextIndex
+  }
+  return { text: parts.join('\n'), endLine: index }
+}
+
+/**
+ * Scan one file's source.
+ * @param {string} file repo-relative path with POSIX separators
+ * @param {string} source file contents
+ * @returns {{ findings: object[], covered: object[] }} `findings` are the
+ *   candidates without a `.catch`; `covered` are the handled ones, kept so the
+ *   ledger can show they were considered.
+ */
+export function scanSource(file, source) {
+  const findings = []
+  const covered = []
+  const rawLines = source.split('\n')
+  const lines = maskLines(source)
+
+  for (const [lineIndex, line] of lines.entries()) {
+    for (const match of line.matchAll(VOID_TOKEN)) {
+      const after = line.slice(match.index + 'void'.length).replace(/^\s+/u, '')
+      if (!CALLS_SOMETHING.test(after)) continue
+      const statement = statementAt(lines, lineIndex, match.index)
+      const snippet = (rawLines[lineIndex] ?? '').trim().slice(0, 160)
+      const entry = {
+        file,
+        line: lineIndex + 1,
+        lines: statement.endLine - lineIndex + 1,
+        snippet,
+        statement: statement.text.split('\n').map((row) => row.trim()).join(' ').slice(0, 240)
+      }
+      if (HAS_CATCH.test(statement.text)) covered.push(entry)
+      else findings.push(entry)
+    }
+  }
+  return { findings, covered }
+}
+
+/** Repo-relative, POSIX-separated path of `abs` under `root`. */
+function relPath(root, abs) {
+  return relative(root, abs).split(sep).join('/')
+}
+
+function walk(dir, out) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+      walk(abs, out)
+      continue
+    }
+    if (entry.isFile() && /\.(?:m?js)$/u.test(entry.name)) out.push(abs)
+  }
+  return out
+}
+
+function isSkippedDir(relativePath) {
+  return DIR_SKIP.some((prefix) => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
+}
+
+/**
+ * Audit the host half of the plugin.
+ * @param {{ root?: string, hostDir?: string }} options `root` is the repo root the
+ *   reported paths are relative to; `hostDir` overrides the scanned tree (tests
+ *   point it at a fixture directory).
+ */
+export function auditFireAndForget({ root = repoRoot, hostDir } = {}) {
+  const host = hostDir ?? join(root, 'lib')
+  const abs = walk(host, []).sort()
+  const files = abs.map((file) => relPath(root, file))
+  const findings = []
+  const covered = []
+  for (const [index, file] of abs.entries()) {
+    const relativePath = files[index]
+    if (isSkippedDir(relativePath)) continue
+    if (WHOLE_FILE_SKIP.some((entry) => entry.file === relativePath)) continue
+    let stat
+    try {
+      stat = statSync(file)
+    } catch {
+      continue
+    }
+    if (!stat.isFile()) continue
+    const scanned = scanSource(relativePath, readFileSync(file, 'utf8'))
+    findings.push(...scanned.findings)
+    covered.push(...scanned.covered)
+  }
+  return { files: files.filter((file) => !isSkippedDir(file)), findings, covered }
+}
+
+/** Which whitelist entry excuses this finding, if any. */
+export function whitelistedFor(finding, entries = WHITELIST) {
+  return entries.find((entry) => entry.file === finding.file && finding.statement.includes(entry.snippet))
+}
+
+/** Guard the whitelist itself: no blanket file escapes, no empty reasons. */
+export function checkWhitelistShape(entries = WHITELIST, wholeFile = WHOLE_FILE_SKIP) {
+  const errors = []
+  for (const entry of wholeFile) {
+    if (!entry.reason || entry.reason.length < 20) errors.push(`whole-file skip ${entry.file} has no real reason`)
+  }
+  const seen = new Map()
+  for (const entry of entries) {
+    if (!entry.file) errors.push(`whitelist entry ${JSON.stringify(entry)} needs a file`)
+    if (!entry.reason || entry.reason.length < 20) errors.push(`whitelist entry ${entry.file} has no real reason`)
+    if (!entry.snippet || entry.snippet.length < 8) {
+      errors.push(`whitelist entry ${entry.file} needs a snippet of at least 8 characters (a line number rots too fast)`)
+      continue
+    }
+    const key = `${entry.file}\0${entry.snippet}`
+    if (seen.has(key)) errors.push(`whitelist entry ${entry.file} repeats snippet ${JSON.stringify(entry.snippet)}`)
+    seen.set(key, true)
+    // A snippet shared by two statements cannot excuse either of them precisely.
+    if (entries.filter((row) => row.file === entry.file && row.snippet === entry.snippet).length > 1) continue
+  }
+  return errors
+}
+
+/**
+ * Rot check: an escape with no finding behind it means the code moved, was
+ * fixed, or the snippet no longer matches — in every case the reason no longer
+ * describes anything and must be removed instead of hiding a future risk.
+ * @returns {string[]} human-readable stale descriptions
+ */
+export function checkWhitelistFreshness(findings, entries = WHITELIST) {
+  const stale = []
+  for (const entry of entries) {
+    const hits = findings.filter((finding) => finding.file === entry.file && finding.statement.includes(entry.snippet))
+    if (hits.length === 0) {
+      stale.push(`${entry.file} — snippet ${JSON.stringify(entry.snippet)} matches no fire-and-forget statement any more (moved, fixed, or now handled). Remove or relocate this entry.`)
+      continue
+    }
+    if (hits.length > 1) {
+      stale.push(`${entry.file} — snippet ${JSON.stringify(entry.snippet)} matches ${hits.length} statements (lines ${hits.map((hit) => hit.line).join(', ')}); make it unique.`)
+    }
+  }
+  return stale
+}
+
+export function formatFindings(findings) {
+  return findings
+    .map(
+      (item) =>
+        `  ${item.file}:${item.line}  void statement without .catch()\n      ${item.statement}\n      fix: void ${'<call>'}.catch((error) => log('warn', \`<中文短句>: \${errorText(error)}\`))` // eslint-disable-line no-template-curly-in-string
+    )
+    .join('\n')
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const shapeErrors = checkWhitelistShape()
+  if (shapeErrors.length) {
+    console.error(`fire-and-forget: the whitelist is malformed:\n  ${shapeErrors.join('\n  ')}`)
+    process.exit(1)
+  }
+  const { files, findings, covered } = auditFireAndForget()
+  const stale = checkWhitelistFreshness(findings)
+  if (stale.length) {
+    console.error(`fire-and-forget: stale whitelist entry/entries:\n  ${stale.join('\n  ')}`)
+    process.exit(1)
+  }
+  const unhandled = findings.filter((finding) => !whitelistedFor(finding))
+  if (unhandled.length) {
+    console.error(
+      `fire-and-forget: ${unhandled.length} \`void\` call(s) without a rejection handler — an unhandled rejection ` +
+        `exits the whole DSH process. Add .catch() or a reasoned whitelist entry:\n` +
+        formatFindings(unhandled)
+    )
+    process.exit(1)
+  }
+  const excused = findings.length - unhandled.length
+  console.log(
+    `fire-and-forget: ${files.length} file(s) scanned, ${covered.length} handled, ` +
+      `${excused} reasoned exemption(s), 0 unhandled`
+  )
+}
