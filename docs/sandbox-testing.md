@@ -499,8 +499,11 @@ OS 释放 socket / 计时器是异步的（连接关到一半时 `TCPSocketWrap`
 - `scripts/sandbox-env.mjs` —— 环境隔离层（一次性沙箱、`assertIsolated()`、真环境快照比对）。
 - `scripts/sandbox-host.mjs` —— 假 DSH 宿主（真 loopback + 进程内 connection 载体 + `ctx` 动词
   + `host.chaos` 故障注入钩子）。
-- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（37 例；含 W8-E 的 3 例 soak 内存
+- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（42 例；含 W8-E 的 3 例 soak 内存
   基线：`memoryVerdict` 双阈值判定、采样点公式、真 driver 的 `--json` 形状；含 W8-F 的 3 例 chaos：
   PRNG 确定性、`--only=chaos` 快速跑、注入非空跑 + 恢复；含 W8-G 的 3 例 write：真 driver 的
-  `--only=write` 形状、判定器拒绝「只验 200」、全量 GET 分布比较器与残留）。
+  `--only=write` 形状、判定器拒绝「只验 200」、全量 GET 分布比较器与残留；含 W11-3 的 5 例 write
+  抗抖动：`waitForBaseline` 首次采样就干净 / 第 3 次才干净 / 一直不干净必失败（判定没放宽）、
+  `numericDelta` 的零项省略形状、静态断言「`runWrite` 的残留判定必须用有界等待且窗口 ≥1000 ms」；
+  42 = 37（W8-G 时点）+ 这 5 例）。
 - `package.json` —— `sandbox` / `sandbox:soak` / `sandbox:stress` / `check:fire` 四个脚本行。
