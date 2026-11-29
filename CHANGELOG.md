@@ -2,9 +2,18 @@
 
 ## 0.6.0（未发布）
 
-### W13c 安装锁恢复语义与围栏清理（2026-11-29；当前快照）
+### W13d 远端 runtime 版本安全校验（2026-11-29；当前快照）
 
-- 状态：`iter/0.6.0` 的**当前本地分支快照**（`lib/remote/runtime.js`、`lib/errors.js`、`docs/errors.md`、`test/install-lock.test.mjs`、`test/runtime-install-cleanup.test.mjs`、`test/errors.test.mjs`、`test/install-lock-race.test.mjs`）；未 push/publish/install，未连真实主机、未碰 DSH 用户 profile 与凭据、未联网。不引用提交 SHA：本地提交与条目更新可能不同步，安全边界看「未推送/未发布/未安装/未做真机与 profile 操作」。
+- 实现与安全复核：非法版本在 SSH/path 操作前拒绝；reinstall 在停止服务、创建 job 或读取日志前校验版本；安装复用必须读取并解析完整安装包 `package.json`、精确匹配根 `version`；grep 行只作线索，不作根版本证据。红阶段内联 `metadata` 数组首行反例对确认数组对象不能冒充 root version，后续实际 root version 仍能识别。`runtimeCheck` 多运行时预览优先显示最高已检测目录候选中读到的 root version；目标路径及 `present` 语义不变，P2 red-first 复现旧请求目录与较新已安装目录并存时的 stale preview。读取包时 `pool.exec` rejection 原样传播；远端 `cat` 非零退出或坏 JSON 视为无版本证据；`detectInstalledRuntime` 列表 rejection 同样传播。最后修复前 red-first 有 **4 个失败用例**，修复后 reviewer 复核相关安全问题已解决。
+- 定向回归：精确五文件 W13d runtime/version guard suite（`runtime-version-validation.test.mjs`、`runtime-version-method.test.mjs`、`hosts-reinstall-version-guard.test.mjs`、`runtime-version-match.test.mjs`、`runtime-check-version.test.mjs`）**95/95 pass / 0 fail / 0 skipped / 0 cancelled**（`duration_ms 651.9508`）；近邻七文件 suite（加 `runtime-install-cleanup.test.mjs` 与 `bridge-runtime.test.mjs`）**110/110 pass / 0 fail / 0 skipped / 0 cancelled**（`duration_ms 852.9525`）；task-187 两文件 **88/88**；sandbox harness **43/43**。task-147 修复后 G1/G3 write-phase 问题不再复现。
+- 之后唯一失败的锁测试由 task-189 确认为旧 timer fixture race：改前试验 **22/40** 成功、**18/40** 出现 guard-path errors，释放点落在协议重试 sleep 期间。task-189 只改 `test/install-lock.test.mjs` fixture 同步并新增 contention 发生断言，保留真实 POSIX 协议路径；新 fixture 孤立 **10/10**、并发 **4/4**，该文件 **39 total / 38 pass / 1 TERM skip**，race + cleanup 两文件 **3/3**。最终 lock contention case 通过（**5,572.2258 ms**）。
+- root 最终 `npm run verify` **EXIT=0 / all gates passed**；全量测试 **1649 total / 1648 pass / 0 fail / 1 skip / 0 cancelled**（duration **93,851.0054 ms**）。client bundle **up to date: 1,116,788 B**（cap **1,258,291 B**，headroom **141,503 B**）；package audit **117 files**，无 local state / analysis notes。
+- 探针网络边界：旧 write 探针的插件可见性轮询曾向本机 loopback `127.0.0.1:2222` 的测试外 Python listener 建立 TCP 连接（不是测试 fake SSH 或远端主机；仅 fixture `sandbox` 用户与空密码，未用用户凭据），故改前压力试验不属完全网络隔离。最终探针新增 `disconnectedAt` 并按 `lib/index.js` 过滤跳过；task-147 同时收口 close-wait 并新增 G9 回归覆盖。
+- 验证限 fake pool / 本机假 host 与上述 loopback fixture，不是 OS 级沙箱、真实 SSH/远端主机或 GUI 验收。仍无 staging/rollback；force reinstall 可能先删除既有 runtime，后续安装失败会留下缺失或部分 runtime。未 push、publish、安装、访问外网、连接真实远端主机或触碰用户 profile/凭据；0.6.0 未发布。
+
+### W13c 安装锁恢复语义与围栏清理（2026-11-29；历史快照）
+
+- 状态：`iter/0.6.0` 的 W13c 历史本地分支快照（`lib/remote/runtime.js`、`lib/errors.js`、`docs/errors.md`、`test/install-lock.test.mjs`、`test/runtime-install-cleanup.test.mjs`、`test/errors.test.mjs`、`test/install-lock-race.test.mjs`）；未 push/publish/install，未连真实主机、未碰 DSH 用户 profile 与凭据、未联网。不引用提交 SHA：本地提交与条目更新可能不同步，安全边界看「未推送/未发布/未安装/未做真机与 profile 操作」。
 - 安装锁重写（Stage A + Stage B）：每次尝试生成 `owner` token，`acquire`、`heartbeat`、`release`、过期接管与清理都先抢保护目录（`guard`）再动锁目录；释放与清理按 `holder` 里的 `owner` 做 owner-fenced，失败时不误删别人的锁。错误从笼统的 update-in-progress 拆成四个码：可信 live owner + 新鲜心跳 → `source-server-update-in-progress`；缺元数据 / 旧版无 owner / 保护目录持续繁忙 → `source-server-lock-recovery-required`；创建、删除、读取或协议无效 → `source-server-lock-operation-failed`；安装已成功但释放未确认 → `source-server-lock-release-failed`。三个新码进 `ERROR_CATALOG` + `PATTERNS` + `ERROR_STAGE_BY_CODE`（均为 `remote/deploy`、`retryable: false`），`docs/errors.md` 已重新生成。
 - 释放失败不再被 `catch(() => {})` 吞掉：成功路径把 typed 释放错误抛给调用方；主错误路径保留主错误，并在其挂 `lockReleaseFailure` 与一条 warn。本次刚建锁但 `holder`/`heartbeat` 写失败时，只在 token 证明所有权时删自己的文件，否则只 `rmdir "$lock"`，绝不递归删无主或非空目录；EXIT trap 做同样的尽力清理。
 - root 集成门禁：`npm run verify` **EXIT=0 / all gates passed**，内含全量 `npm test` **1553 tests / 1552 pass / 0 fail / 1 skip / 0 cancelled / 0 todo**（67,413 ms）；POSIX `sh` 用例在 Windows 上改由 Git for Windows 的 MSYS2 `sh.exe` + `cygpath.exe` 在临时目录真实执行（TERM trap 1 条仍跳过，它依赖 POSIX 信号，Windows 只有 TerminateProcess），这不是 Linux/dash/真实 sshd 上的验证，也不是「通过」；包审计 **117 files**；client bundle **1,116,788 B**（cap **1,258,291 B**，headroom **141,503 B**，本波未改客户端）。

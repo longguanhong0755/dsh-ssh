@@ -253,6 +253,38 @@ function runShell(command) {
   })
 }
 
+// A JS timer is not a contention barrier. On a loaded machine the timer can fire
+// after the protocol already reacquired the guard, so it deletes a guard the shell
+// now owns, or it deletes the guard between a failed `mkdir` and the `[ ! -d ]`
+// check. The script correctly reports either as a guard failure
+// (`@@GUARD-RELEASE-ERROR@@` / `@@GUARD-PATH-ERROR@@`), which the manager raises as
+// `source-server-lock-release-failed`: a false failure caused by the fixture, not a
+// product defect. The contention is therefore released from inside the protocol's
+// own bounded retry wait: a shell function shadows `sleep` for the retry, removes
+// the pre-held guard exactly once, records that it did, and then runs the real
+// sleep. `mkdir`, `rmdir`, `rm`, `sed`, `head`, the guard directory itself and the
+// retry loop all stay real, so the tested path is unchanged, only the timing is
+// observable instead of racy.
+function posixQuote(value) {
+  return `'${String(value).replaceAll('\'', '\'\\\'\'')}'`
+}
+
+function guardContentionShim(dir, guardWin, label) {
+  const flagWin = join(dir, `guard-contention-${label}.flag`)
+  const prefix = [
+    `GUARD_SHIM_GUARD=${posixQuote(toShellPath(guardWin))}`,
+    `GUARD_SHIM_FLAG=${posixQuote(toShellPath(flagWin))}`,
+    'sleep() {',
+    '  if [ ! -f "$GUARD_SHIM_FLAG" ]; then',
+    '    : > "$GUARD_SHIM_FLAG"',
+    '    rm -rf "$GUARD_SHIM_GUARD"',
+    '  fi',
+    '  command sleep "$@"',
+    '}'
+  ].join('\n')
+  return { flag: flagWin, prefix }
+}
+
 test('acquireInstallLock marks the host as updating until release', async () => {
   const pool = poolWith(['@@ACQUIRED@@\n', '@@RELEASED@@\n'])
   const remote = manager(pool)
@@ -919,18 +951,20 @@ test('POSIX shell acquire and release retry after temporary guard contention', a
   t.after(async () => { await rm(dir, { recursive: true, force: true }) })
   const runtimeRoot = join(dir, 'runtime')
   const guardDir = join(runtimeRoot, 'install.lock.guard')
-  await mkdir(guardDir, { recursive: true })
-  const pool = { async exec(_host, command) { return runShell(shellCommand(command, runtimeRoot)) } }
+  const acquireShim = guardContentionShim(dir, guardDir, 'acquire')
+  const releaseShim = guardContentionShim(dir, guardDir, 'release')
+  let shim = acquireShim
+  const pool = { async exec(_host, command) { return runShell(`${shim.prefix}\n${shellCommand(command, runtimeRoot)}`) } }
   const remote = manager(pool)
-  const acquireRelease = setTimeout(() => { void rm(guardDir, { recursive: true, force: true }) }, 200)
+  await mkdir(guardDir, { recursive: true })
   const lock = await remote.acquireInstallLock(HOST, runtimeRoot, 'delayed')
-  clearTimeout(acquireRelease)
+  assert.ok(existsSync(acquireShim.flag), 'the first attempt found the guard held and the retry released it')
   assert.match(await readFile(join(runtimeRoot, 'install.lock', 'holder'), 'utf8'), /version=delayed/u)
 
   await mkdir(guardDir, { recursive: true })
-  const releaseCleanup = setTimeout(() => { void rm(guardDir, { recursive: true, force: true }) }, 200)
+  shim = releaseShim
   await lock.release()
-  clearTimeout(releaseCleanup)
+  assert.ok(existsSync(releaseShim.flag), 'release found the guard held and the retry released it')
   await assert.rejects(readFile(join(runtimeRoot, 'install.lock', 'holder')), { code: 'ENOENT' })
   await assert.rejects(readFile(guardDir), { code: 'ENOENT' })
 })

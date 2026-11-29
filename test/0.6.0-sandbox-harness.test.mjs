@@ -1344,3 +1344,243 @@ test('G8 静态断言：runWrite 残留判定必须用 waitForBaseline 且超时
   assert.equal(source.includes('[wfdbg]'), false, '调试脚手架 [wfdbg] 不许回到 scripts/sandbox.mjs')
   assert.equal(source.includes('[wfhandles]'), false, '调试脚手架 [wfhandles] 不许回到 scripts/sandbox.mjs')
 })
+
+// ---------------------------------------------------------------------------
+// G9: close-wait 竞态的确定性回归（red-first）
+//
+// `destroy()` 会**同步**把 destroyed/closed 置 true，但 `close` 事件（以及句柄从
+// getActiveResourcesInfo 里消失）是之后异步补上的。旧逻辑在 response `end` 看到
+// `socket.destroyed === true` 就直接 resolve，把「已置标志、close 还没发」的 socket 当成
+// 已关 —— 负载下 write 残留就会抓到这一个 TCPSocketWrap。下面用可控 stub 把这一帧钉死：
+// destroyed/closed 已是 true 时 `awaitSocketClose` 必须仍挂 close 监听、只在 emit('close')
+// 之后 resolve。实现若退回「认标志直接 resolve」，本例必红。
+//
+// 同一例还静态锁 `runWrite` 的探针设备：必须带 truthy 的 `disconnectedAt`、在
+// `hosts/save` 之前定义、并作为 body 真正发出——否则插件的可见性轮询会在写窗口里
+// 真的去连 `127.0.0.1:2222`（开发机上常有无关服务在听），把半开 socket / 1.8s
+// 重试 sleep 混进 write 的残留判定。去掉这行（修复前的 HEAD）必须变红。
+// ---------------------------------------------------------------------------
+
+import { awaitSocketClose } from '../scripts/sandbox.mjs'
+
+/** 让测试完全控制 `close` 何时发出：destroyed/closed 可以提前是 true。 */
+function closeControlledSocket({ destroyed = true, closed = true } = {}) {
+  const listeners = new Map()
+  return {
+    destroyed,
+    closed,
+    once(event, callback) {
+      if (!listeners.has(event)) listeners.set(event, [])
+      listeners.get(event).push(callback)
+      return this
+    },
+    emit(event) {
+      const list = listeners.get(event) ?? []
+      listeners.delete(event)
+      for (const callback of list) callback()
+    },
+    hasListener(event) {
+      return (listeners.get(event) ?? []).length > 0
+    }
+  }
+}
+
+/** 从 `start` 之后第一个 `{` 起按花括号配对切出对象字面量文本（跳过字符串里的括号）。 */
+function sliceObjectLiteral(source, start) {
+  const open = source.indexOf('{', start)
+  if (open < 0) return ''
+  let depth = 0
+  let quote = ''
+  for (let index = open; index < source.length; index += 1) {
+    const ch = source[index]
+    if (quote) {
+      if (ch === '\\') index += 1
+      else if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      continue
+    }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return source.slice(open, index + 1)
+    }
+  }
+  return ''
+}
+
+/**
+ * 静态锁：`runWrite` 的探针设备必须保存为「已断开」，插件的可见性轮询才会跳过它。
+ *
+ * 返回 `null` 表示通过；返回字符串是具体原因（失败信息可诊断，而不是只报 false）。
+ */
+function probeNotPolledProblem(source) {
+  const marker = 'const devicePayload ='
+  const at = source.indexOf(marker)
+  if (at < 0) return 'runWrite 里找不到 const devicePayload ='
+  const literal = sliceObjectLiteral(source, at)
+  if (!literal) return 'devicePayload 不是可解析的对象字面量'
+  const code = literal.replace(/\/\*[\s\S]*?\*\//gu, '').replace(/\/\/[^\n]*/gu, '')
+  if (!/\bkind\s*:\s*['"]ssh['"]/u.test(code)) {
+    return '探针必须仍是 ssh 设备（锁的是保存状态，不是换 kind 绕过）'
+  }
+  if (!/\bport\s*:\s*2222\b/u.test(code)) {
+    return '探针端口必须保持 2222（锁的是轮询跳过，不是换端口绕过）'
+  }
+  const field = code.match(/\bdisconnectedAt\s*:\s*([^,\n}]+)/u)
+  if (!field) return 'devicePayload 缺少 disconnectedAt：可见性轮询会真连 127.0.0.1:2222'
+  const value = field[1].trim()
+  if (/^(?:''|""|null|undefined|false|0)$/u.test(value)) {
+    return `disconnectedAt 必须是 truthy，实际是 ${value}`
+  }
+  const saveAt = source.indexOf("'/ssh-remote/hosts/save'")
+  if (saveAt < 0) return '找不到 hosts/save 的写请求'
+  if (at > saveAt) return 'devicePayload 必须在 hosts/save 之前定义'
+  const saveCall = source.slice(saveAt, saveAt + 400)
+  if (!/\bbody\s*:\s*devicePayload\b/u.test(saveCall)) {
+    return 'hosts/save 必须把 devicePayload 作为 body 发出（锁的是真正保存的探针）'
+  }
+  return null
+}
+
+/**
+ * 静态链锁（可见性轮询侧）：`lib/index.js` 的 poll 选设备时必须排除 `host.disconnectedAt`。
+ * 探针设备即使保存了 `disconnectedAt`，轮询选择器不排除它，后台仍会去连 2222。
+ *
+ * 返回 `null` 表示通过；返回字符串是具体原因。
+ */
+function pollSkipsDisconnectedProblem(indexSource) {
+  const pollAt = indexSource.indexOf('const poll = async () =>')
+  if (pollAt < 0) return 'lib/index.js 里找不到 const poll = async () =>（可见性轮询）'
+  const selection = indexSource
+    .slice(pollAt)
+    .match(/store\.hosts\.filter\(\(host\)\s*=>\s*([^\n]+?)\)/u)
+  if (!selection) return 'poll 里找不到 store.hosts.filter((host) => …) 的设备选择器'
+  const predicate = selection[1]
+  if (!/!\s*host\.disconnectedAt\b/u.test(predicate)) {
+    return 'poll 选择器必须排除 host.disconnectedAt（否则已断开的探针仍会被轮询）'
+  }
+  if (!/host\.serviceState\s*!==\s*'stopped'/u.test(predicate)) {
+    return 'poll 选择器必须仍排除 serviceState === stopped（不要用改这里来换锁）'
+  }
+  return null
+}
+
+/**
+ * 静态链锁（保存侧）：`hosts/save` 必须把 `body.host` 原样交给 `store.upsertHost`，
+ * 且 `upsertHost` 必须保留 `disconnectedAt`。任一处丢字段，探针就重新可被轮询。
+ *
+ * 返回 `null` 表示通过；返回字符串是具体原因。
+ */
+function saveKeepsDisconnectedProblem(saveSource, storeSource) {
+  const saveAt = saveSource.indexOf("route('/ssh-remote/hosts/save'")
+  if (saveAt < 0) return 'lib/routes/hosts.js 里找不到 /ssh-remote/hosts/save 路由'
+  const saveSlice = saveSource.slice(saveAt, saveAt + 1200)
+  if (!/store\.upsertHost\(\s*body\.host\s*\|\|\s*\{\}\s*\)/u.test(saveSlice)) {
+    return 'hosts/save 必须把 body.host 原样交给 store.upsertHost（重建对象会丢字段）'
+  }
+  const upsertAt = storeSource.indexOf('async upsertHost(')
+  if (upsertAt < 0) return 'lib/store.js 里找不到 async upsertHost('
+  const upsertSlice = storeSource.slice(upsertAt, upsertAt + 4000)
+  if (
+    !/disconnectedAt\s*:\s*String\(\s*input\.disconnectedAt\s*\?\?\s*existing\?\.disconnectedAt\s*\?\?\s*''\s*\)/u.test(
+      upsertSlice
+    )
+  ) {
+    return 'store.upsertHost 必须保留 input.disconnectedAt（否则保存时字段被丢掉，轮询就跳过不了）'
+  }
+  return null
+}
+
+test('G9 awaitSocketClose：destroyed/closed 已为 true 但 close 未发时必须继续等（关掉 write 误红的 close 竞态）', async () => {
+  const socket = closeControlledSocket()
+  let resolved = false
+  const waited = awaitSocketClose(socket).then(() => {
+    resolved = true
+  })
+  assert.equal(socket.destroyed, true, 'stub 模拟 destroy() 已同步置 destroyed')
+  assert.equal(socket.closed, true, 'stub 模拟 closed 也已是 true')
+  assert.equal(
+    socket.hasListener('close'),
+    true,
+    'destroyed/closed 已为 true 也必须挂 close 监听；认标志直接 resolve 就漏了这一句（旧 bug）'
+  )
+  assert.equal(resolved, false, 'close 未发出前绝不许 resolve：那会把还没释放的句柄当成已关')
+  socket.emit('close')
+  await waited
+  assert.equal(resolved, true, 'close 发出后才允许 resolve')
+
+  // 无连接（socket 为空）直接 resolve，不挂监听、不抛。
+  await awaitSocketClose(null)
+  await awaitSocketClose(undefined)
+
+  // 静态锁：writeRequest 必须把 socket 交给 awaitSocketClose，且不许回到 destroyed 短路。
+  const source = readFileSync(resolve(REPO_ROOT, 'scripts', 'sandbox.mjs'), 'utf8')
+  const start = source.indexOf('async function writeRequest(')
+  assert.ok(start >= 0, 'scripts/sandbox.mjs 必须仍有 async function writeRequest(')
+  const end = source.indexOf('\n}\n', start)
+  assert.ok(end > start, 'writeRequest 函数体必须能被定位（顶格 } 收尾）')
+  const body = source.slice(start, end)
+  assert.match(body, /awaitSocketClose\(socket\)/u, 'writeRequest 必须等 socket 的 close 事件，而不是认 destroyed 标志')
+  assert.equal(
+    /if\s*\(\s*!socket\s*\|\|\s*socket\.destroyed\s*\)/u.test(body),
+    false,
+    'writeRequest 不许保留「!socket || socket.destroyed 就直接 resolve」的旧短路（close 竞态的根因）'
+  )
+
+  // 静态锁：探针设备必须保存为「已断开」，插件可见性轮询才会跳过它，绝不落到真实 2222。
+  const probeProblem = probeNotPolledProblem(source)
+  assert.equal(probeProblem, null, probeProblem ?? '')
+
+  // 反向自检（red-first 的可重复版）：删掉 disconnectedAt 等价于修复前的 HEAD，
+  // 锁必须报「缺少 disconnectedAt」；否则会退化成「文件里出现过这几个字就算过」。
+  const payload = sliceObjectLiteral(source, source.indexOf('const devicePayload ='))
+  const mutated = payload.replace(/\n[^\S\n]*\bdisconnectedAt\s*:\s*[^,\n}]+(?:,\s*)?/u, '')
+  assert.notEqual(mutated, payload, '自检前提：devicePayload 里确实有可移除的 disconnectedAt')
+  assert.equal(
+    probeNotPolledProblem(source.replace(payload, () => mutated)),
+    'devicePayload 缺少 disconnectedAt：可见性轮询会真连 127.0.0.1:2222',
+    '去掉 disconnectedAt 后锁必须变红，证明这条断言真的在锁修复而不是空转'
+  )
+
+  // 静态链锁：生产轮询排除 + hosts/save 原样转发 + store 保留字段，三环缺一，探针修复就失效。
+  const indexSource = readFileSync(resolve(REPO_ROOT, 'lib', 'index.js'), 'utf8')
+  const saveSource = readFileSync(resolve(REPO_ROOT, 'lib', 'routes', 'hosts.js'), 'utf8')
+  const storeSource = readFileSync(resolve(REPO_ROOT, 'lib', 'store.js'), 'utf8')
+  const pollProblem = pollSkipsDisconnectedProblem(indexSource)
+  assert.equal(pollProblem, null, pollProblem ?? '')
+  const saveProblem = saveKeepsDisconnectedProblem(saveSource, storeSource)
+  assert.equal(saveProblem, null, saveProblem ?? '')
+
+  // 反向自检：分别拿掉过滤条件、把原样转发换成重建对象、让 store 只读 existing，
+  // 三个锁必须各自变红——保证锁的是链，而不是「文件里出现过这几个字」。
+  const unfiltered = indexSource.replace(' !host.disconnectedAt &&', '')
+  assert.notEqual(unfiltered, indexSource, '自检前提：poll 选择器里确有可移除的 !host.disconnectedAt')
+  assert.equal(
+    pollSkipsDisconnectedProblem(unfiltered),
+    'poll 选择器必须排除 host.disconnectedAt（否则已断开的探针仍会被轮询）',
+    '删掉轮询过滤后锁必须变红'
+  )
+  const rebuilt = saveSource.replace(
+    'store.upsertHost(body.host || {})',
+    "store.upsertHost({ ...body.host, disconnectedAt: '' })"
+  )
+  assert.notEqual(rebuilt, saveSource, '自检前提：save 里确有可替换的 upsertHost(body.host || {})')
+  assert.equal(
+    saveKeepsDisconnectedProblem(rebuilt, storeSource),
+    'hosts/save 必须把 body.host 原样交给 store.upsertHost（重建对象会丢字段）',
+    '把原样转发换成重建对象后锁必须变红'
+  )
+  const dropped = storeSource.replace(
+    "disconnectedAt: String(input.disconnectedAt ?? existing?.disconnectedAt ?? '')",
+    "disconnectedAt: String(existing?.disconnectedAt ?? '')"
+  )
+  assert.notEqual(dropped, storeSource, '自检前提：store 里确有可替换的 disconnectedAt 归一化')
+  assert.equal(
+    saveKeepsDisconnectedProblem(saveSource, dropped),
+    'store.upsertHost 必须保留 input.disconnectedAt（否则保存时字段被丢掉，轮询就跳过不了）',
+    'store 不再读 input.disconnectedAt 后锁必须变红'
+  )
+})

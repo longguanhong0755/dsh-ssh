@@ -509,6 +509,25 @@ async function connectionGetDetailed(host, path) {
 }
 
 /**
+ * 等 socket 的 `close` 事件（而不是 `destroyed`/`closed` 标志）。
+ *
+ * `destroy()` 会**同步**把 `destroyed`/`closed` 置为 true，但 `close` 事件（以及句柄从
+ * `getActiveResourcesInfo()` 里消失）是之后由事件循环异步补上的。旧逻辑在 response `end`
+ * 时看到 `socket.destroyed === true` 就直接返回，正好落在这个「已置标志、`close` 还没发」
+ * 的窗口里：把还没释放的 socket 当成已释放，负载下下一次采样就抓到 `TCPSocketWrap`，
+ * write 残留误红（本函数就是这道竞态的正面回归锁）。
+ *
+ * 必须在 `close` 可能发生**之前**调用（writeRequest 在拿到 response headers 时就挂监听），
+ * 否则会漏掉已经发出的事件。`socket` 为空（无连接）直接 resolve。
+ */
+export function awaitSocketClose(socket) {
+  if (!socket) return Promise.resolve()
+  return new Promise((resolve) => {
+    socket.once('close', () => resolve())
+  })
+}
+
+/**
  * write phase 的请求器：GET / POST(JSON) 都走真 loopback，并且**返回前把 socket 真的关掉**。
  *
  * 之前用全局 `fetch`（undici）：即使发 `connection: close`，undici 仍把连接放进 keep-alive
@@ -538,6 +557,9 @@ async function writeRequest(host, path, { method = 'GET', body } = {}) {
         fn(value)
       }
       const req = http.request({ host: '127.0.0.1', port: host.port, path, method, headers, agent }, (res) => {
+        // 在 headers 阶段就挂 close 监听：`close` 可能比 response `end` 更早发，晚挂会漏。
+        const socket = res.socket
+        const socketClosed = awaitSocketClose(socket)
         let text = ''
         res.setEncoding('utf8')
         res.on('data', (chunk) => {
@@ -553,14 +575,10 @@ async function writeRequest(host, path, { method = 'GET', body } = {}) {
             json = null
           }
           const result = { status, text, json }
-          const socket = res.socket
-          if (!socket || socket.destroyed) {
-            settle(resolve, result)
-            return
-          }
-          // 显式等 socket 真的 close 再返回（Connection: close 下服务端会关；本端 destroy 幂等兜底）。
-          socket.once('close', () => settle(resolve, result))
-          socket.destroy()
+          // 关键：即使 `socket.destroyed` / `closed` 已经是 true，也要等 `close` 事件再 resolve；
+          // 认标志就返回会把「句柄还没释放」的 socket 当成已关（这正是负载下 write 误红的根因）。
+          if (socket && !socket.destroyed) socket.destroy()
+          socketClosed.then(() => settle(resolve, result))
         })
       })
       req.on('error', (error) => settle(reject, error))
@@ -1225,6 +1243,11 @@ async function runWrite(state) {
 
   // ── 2) 设备：新建 → GET 列表可见 → 删除 → GET 回基线 ───────────────────────────
   const hostsBefore = projectHosts((await getJson('/ssh-remote/hosts')).hosts)
+  // 探针设备保存为「已断开」：只影响投影，不建隧道；插件的可见性轮询
+  // （`lib/index.js` 只轮询未断开、未停服务的设备）会跳过它。否则后台健康轮询会在
+  // 写窗口里真的对 2222 发起 SSH 连接——真实服务在 2222 上时留下半开 socket，没人
+  // 监听时也留下 1.8s 的重试 sleep，二者都会被算进 write 的「结束后活动句柄回基线」
+  // 而误报成残留。
   const devicePayload = {
     host: {
       name: 'sandbox-write-probe',
@@ -1232,7 +1255,8 @@ async function runWrite(state) {
       host: '127.0.0.1',
       port: 2222,
       username: 'sandbox',
-      auth: { kind: 'password', password: '' }
+      auth: { kind: 'password', password: '' },
+      disconnectedAt: new Date().toISOString()
     }
   }
   const deviceCreate = await writeRequest(host, '/ssh-remote/hosts/save', { method: 'POST', body: devicePayload })

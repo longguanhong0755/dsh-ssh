@@ -425,6 +425,12 @@ OS 释放 socket / 计时器是异步的（连接关到一半时 `TCPSocketWrap`
 事件**再 resolve，`finally` 里 `clearTimeout` + `agent.destroy()`：请求器返回时连接**已经关
 了**，而不是「还在关」。
 
+**探针设备为什么保存为「已断开」**：`hosts/save` 只验证设备投影、不建隧道，但插件的可见性轮询
+会在写窗口里对**未断开**设备做健康探测；开发机的 2222 可能正被别的服务占着（本机实测是一个无关的
+python 监听），一旦连上就会留下半开的 SSH socket + 计时器（没人监听时也会留下 1.8s 的重试 sleep），
+把「后台轮询的尾部」误报成 write 残留。驱动把探针设备直接以 `disconnectedAt` 保存，轮询在
+`lib/index.js` 的设备过滤阶段就跳过它；`save/delete` 投影与判定标准都没有因此变松。
+
 **做不了闭环的写路由**（从真实路由表推导，8 条，全部进 `skippedWrites=[{path,reason}]`，绝不
 静默忽略）：
 
