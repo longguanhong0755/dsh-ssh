@@ -33,7 +33,7 @@ test('failed upload and failed remote fallback remove the prepared local bundle 
       if (command.includes('if [ -f ') && command.includes('grep -m1')) return result()
       if (command.includes('if mkdir "$lock" 2>/dev/null; then')) return result('@@ACQUIRED@@\n')
       if (command.startsWith('uname -s 2>/dev/null;')) return result('Linux\nx86_64\nglibc')
-      if (command === `rm -rf '${RUNTIME_ROOT}/install.lock'`) return result()
+      if (command.includes('attempt=0') && command.includes('install.lock.guard') && command.includes('if [ "$owner" = ')) return result('@@RELEASED@@\n')
       throw new Error(`unexpected fake exec: ${command}`)
     },
     async upload(_host, source) {
@@ -52,7 +52,12 @@ test('failed upload and failed remote fallback remove the prepared local bundle 
   await assert.rejects(remote.ensureRuntime(HOST), /fake remote fallback failed/u)
   assert.equal(uploaded, true, 'the local bundle must reach the upload failure')
   assert.equal(fallbackAttempted, true, 'the remote fallback must also fail')
-  assert.equal(commands.filter((command) => command === `rm -rf '${RUNTIME_ROOT}/install.lock'`).length, 1)
+  const releases = commands.filter((command) => command.includes('attempt=0') && command.includes('install.lock.guard') && command.includes('if [ "$owner" = '))
+  assert.equal(releases.length, 1, 'release must execute one guarded token-checked operation')
+  assert.match(releases[0], /until mkdir "\$guard" 2>\/dev\/null; do/u, 'release must acquire the sibling guard before checking ownership')
+  assert.match(releases[0], /if \[ "\$owner" = '[^']+' \]; then if rm -rf "\$lock"; then status=@@RELEASED@@/u, 'release may delete only when the persisted owner token matches')
+  assert.ok(releases[0].indexOf('until mkdir "$guard"') < releases[0].indexOf('owner=$(sed'), 'guard acquisition must precede the owner check')
+  assert.ok(releases[0].indexOf('owner=$(sed') < releases[0].indexOf('rm -rf "$lock"'), 'owner check must precede lock deletion')
   assert.equal(remote.installing.has(HOST.id), false, 'the install lock must be released after rejection')
   assert.equal(remote.runtimePromises.size, 0, 'the rejected install must leave no pending runtime promise')
   await assert.rejects(stat(bundleDir), { code: 'ENOENT' }, 'the prepared local bundle must be removed on failed upload')
