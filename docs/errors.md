@@ -43,6 +43,9 @@ always comes with the next action.
 | `runtime-registry-unreachable` | 远端访问不了 npm 镜像。把安装方式改成「本机下载后上传」，或换一个镜像地址。 | 是 |
 | `runtime-sudo-required` | 安装系统服务需要 root 或 sudo。换用 root 账号，或让插件退回 setsid 方式运行。 | 是 |
 | `runtime-unsupported-platform` | 远端服务依赖 Linux 的 systemd/setsid；请使用 Linux 主机、WSL 或 Docker。 | 否 |
+| `source-server-lock-operation-failed` | 创建、删除安装锁或读取锁状态失败。检查远端主目录的写权限和磁盘空间，处理后重试；若锁目录仍在，先确认没有安装进程再清理。 | 否 |
+| `source-server-lock-recovery-required` | 远端安装锁的状态无法确认（信息缺失、旧版锁或保护目录繁忙）。先确认远端没有安装进程，再人工检查安装锁与保护目录，确认后再手动清理；不要盲目删除。 | 否 |
+| `source-server-lock-release-failed` | 远端服务已经安装完成，但安装锁的释放未确认（保护目录繁忙或远端未返回状态）。先确认没有安装进程，再人工检查并清理安装锁；安装本身不需要重做。 | 否 |
 | `source-server-update-in-progress` | 另一台桌面正在更新这台设备的远端服务，等它完成后再重试。 | 是 |
 | `ssh-agent-unavailable` | 没有检测到可用的 ssh-agent。先启动 ssh-agent 并用 ssh-add 加载私钥，再重试；或改用私钥登录。 | 否 |
 | `terminal-closed` | 终端已经关闭（连接断开或会话结束）。需要继续操作就重新打开一个终端；远端正在运行的任务不受影响。 | 否 |
@@ -96,6 +99,9 @@ always comes with the next action.
 | `runtime-registry-unreachable` | The host cannot reach the npm registry. Switch to download-locally-then-upload, or change the mirror. | Yes |
 | `runtime-sudo-required` | Installing the system service needs root or sudo. Use root, or let the plugin fall back to setsid. | Yes |
 | `runtime-unsupported-platform` | The remote service needs Linux systemd/setsid; use a Linux host, WSL or Docker. | No |
+| `source-server-lock-operation-failed` | Creating, removing or reading the install lock failed. Check write permission and free space in the remote home, then retry; if the lock directory is still there, confirm no install process is running before removing it. | No |
+| `source-server-lock-recovery-required` | The remote install lock state cannot be confirmed (missing metadata, a legacy lock, or a stuck guard). Confirm no install process is running on the host, then inspect the install lock and guard directory by hand and clean them up only after that. | No |
+| `source-server-lock-release-failed` | The remote service was installed, but the install lock release could not be confirmed (the guard is busy or the host returned no status). Confirm no install process is running, then check and remove the lock by hand; the install itself does not need to run again. | No |
 | `source-server-update-in-progress` | Another desktop is updating this device; retry when it finishes. | Yes |
 | `ssh-agent-unavailable` | No ssh-agent was found. Start ssh-agent, add your key with ssh-add, then retry; or sign in with a private key instead. | No |
 | `terminal-closed` | This terminal is already closed (connection dropped or session ended). Open a new terminal to continue; remote tasks are unaffected. | No |
