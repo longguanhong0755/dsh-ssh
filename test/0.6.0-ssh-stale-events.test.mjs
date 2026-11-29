@@ -132,6 +132,22 @@ test('ready client error retires only its current entry and credential without a
   assert.equal(copies.size, 0)
 })
 
+test('a non-timeout pending handshake error force-destroys the client exactly once', async (t) => {
+  // `end()` is a graceful disconnect: it waits for the peer. A handshake that
+  // failed on a half-open tunnel never hears back, so the client can outlive the
+  // failure it already reported. The cleanup that must not depend on the peer is
+  // a single forced destroy.
+  const { pool } = fixture(t)
+  const pending = start(pool)
+  let destroyed = 0
+  pending.entry.client.destroy = () => { destroyed++ }
+  await Promise.resolve()
+  await Promise.resolve()
+  pending.entry.client.emit('error', new Error('handshake failed'))
+  await assert.rejects(pending.promise)
+  assert.equal(destroyed, 1, 'a failed handshake must force-destroy its client exactly once')
+})
+
 test('current handshake close rejects pending callers and clears its credential', async (t) => {
   const { pool, copies } = fixture(t)
   const pending = start(pool)
