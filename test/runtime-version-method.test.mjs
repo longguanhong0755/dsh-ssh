@@ -52,7 +52,7 @@ for (const [label, version] of BAD_VERSIONS) {
     assert.throws(
       () => remote.assertRuntimeVersion(version),
       (error) => {
-        assert.equal(error.code, 'runtime-install-failed')
+        assert.equal(error.code, 'runtime-version-invalid')
         if (version) assert.equal(`${error.message}`.includes(version), false, 'the refusal must not echo the input')
         assert.doesNotMatch(`${error.message} ${error.reason || ''}`, /\.\./u, 'no traversal fragment in the message')
         return true
@@ -80,7 +80,7 @@ for (const [label, version] of BAD_VERSIONS) {
     const pool = forbiddenPool()
     const remote = manager(pool)
     await assert.rejects(remote.runtimeCheck(HOST, { version, settings: {} }), (error) => {
-      assert.equal(error.code, 'runtime-install-failed')
+      assert.equal(error.code, 'runtime-version-invalid')
       if (version) assert.equal(`${error.message}`.includes(version), false, 'the refusal must not echo the input')
       return true
     })
@@ -99,7 +99,7 @@ test('runtimeCheck proceeds past the guard for a valid prerelease', async () => 
   }
   const remote = new RemoteManager({ dshHome: '/tmp/dsh-version-method', pool, store: { settings: {} } })
   await assert.rejects(remote.runtimeCheck(HOST, { version: VALID_VERSION, settings: {} }), (error) => {
-    assert.notEqual(error.code, 'runtime-install-failed', 'a valid prerelease must not be refused as malformed')
+    assert.notEqual(error.code, 'runtime-version-invalid', 'a valid prerelease must not be refused as malformed')
     assert.match(String(error.message), /^fake pool stop: printf %s "\$HOME"$/u, 'the home probe is the first remote call')
     return true
   })

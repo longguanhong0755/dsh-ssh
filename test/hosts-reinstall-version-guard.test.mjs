@@ -12,6 +12,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { runtimeMethods } from '../lib/remote/runtime.js'
+import { ERROR_CATALOG } from '../lib/errors.js'
 import { registerHostRoutes } from '../lib/routes/hosts.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -192,9 +193,27 @@ test('reinstall rejects traversal and newline versions before any side effect', 
     assert.equal(result.status, 400, `version ${JSON.stringify(input)} must be rejected`)
     assert.equal(result.json?.ok, false)
     assert.equal(result.json?.error, 'dsh 版本格式无效', 'the catalog message, not the input')
+    // The guard throws a typed error, so the response must keep it: a client
+    // that only received the sentence would lose the retry decision the code
+    // carries. This is the same pass-through the /hosts/test catch already does.
+    assert.equal(result.json?.code, 'runtime-version-invalid', 'the thrown code survives the catch')
+    assert.equal(result.json?.hint, ERROR_CATALOG['runtime-version-invalid'].hint)
+    assert.equal(result.json?.retryable, ERROR_CATALOG['runtime-version-invalid'].retryable)
     assert.equal(result.text.includes(String(input)), false, 'the rejected value is never echoed')
     assertNoSideEffects(harness, input)
   }
+})
+
+test('an uncoded action failure keeps the old body shape', async () => {
+  // Only typed failures may gain `code`; an ordinary error must not start
+  // carrying an empty `code` field, which the client would render as a chip.
+  const harness = makeHarness()
+  const result = await callRoute(harness.routes, '/ssh-remote/hosts/action', { body: { op: 'bogus' } })
+  assert.equal(result.status, 400)
+  assert.equal(result.json?.ok, false)
+  assert.equal(Object.hasOwn(result.json, 'code'), false, 'no empty code is added to an uncoded failure')
+  assert.equal(Object.hasOwn(result.json, 'hint'), false)
+  assert.equal(Object.hasOwn(result.json, 'retryable'), false)
 })
 
 test('reinstall rejects a body version even when the pinned settings version is valid', async () => {

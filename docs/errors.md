@@ -43,6 +43,7 @@ always comes with the next action.
 | `runtime-registry-unreachable` | 远端访问不了 npm 镜像。把安装方式改成「本机下载后上传」，或换一个镜像地址。 | 是 |
 | `runtime-sudo-required` | 安装系统服务需要 root 或 sudo。换用 root 账号，或让插件退回 setsid 方式运行。 | 是 |
 | `runtime-unsupported-platform` | 远端服务依赖 Linux 的 systemd/setsid；请使用 Linux 主机、WSL 或 Docker。 | 否 |
+| `runtime-version-invalid` | dsh 版本号格式不对。版本号要写成「主版本.次版本.修订号」，例如 0.6.0 或 0.6.0-beta.1，不能带路径、空格或换行。 | 否 |
 | `source-server-lock-operation-failed` | 创建、删除安装锁或读取锁状态失败。检查远端主目录的写权限和磁盘空间，处理后重试；若锁目录仍在，先确认没有安装进程再清理。 | 否 |
 | `source-server-lock-recovery-required` | 远端安装锁的状态无法确认（信息缺失、旧版锁或保护目录繁忙）。先确认远端没有安装进程，再人工检查安装锁与保护目录，确认后再手动清理；不要盲目删除。 | 否 |
 | `source-server-lock-release-failed` | 远端服务已经安装完成，但安装锁的释放未确认（保护目录繁忙或远端未返回状态）。先确认没有安装进程，再人工检查并清理安装锁；安装本身不需要重做。 | 否 |
@@ -99,6 +100,7 @@ always comes with the next action.
 | `runtime-registry-unreachable` | The host cannot reach the npm registry. Switch to download-locally-then-upload, or change the mirror. | Yes |
 | `runtime-sudo-required` | Installing the system service needs root or sudo. Use root, or let the plugin fall back to setsid. | Yes |
 | `runtime-unsupported-platform` | The remote service needs Linux systemd/setsid; use a Linux host, WSL or Docker. | No |
+| `runtime-version-invalid` | The dsh version has the wrong form. Write it as major.minor.patch, such as 0.6.0 or 0.6.0-beta.1, without paths, spaces or line breaks. | No |
 | `source-server-lock-operation-failed` | Creating, removing or reading the install lock failed. Check write permission and free space in the remote home, then retry; if the lock directory is still there, confirm no install process is running before removing it. | No |
 | `source-server-lock-recovery-required` | The remote install lock state cannot be confirmed (missing metadata, a legacy lock, or a stuck guard). Confirm no install process is running on the host, then inspect the install lock and guard directory by hand and clean them up only after that. | No |
 | `source-server-lock-release-failed` | The remote service was installed, but the install lock release could not be confirmed (the guard is busy or the host returned no status). Confirm no install process is running, then check and remove the lock by hand; the install itself does not need to run again. | No |

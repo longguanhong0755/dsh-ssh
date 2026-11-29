@@ -75,7 +75,7 @@ for (const [label, version] of BAD_VERSIONS) {
     await assert.rejects(
       manager(pool).ensureRuntime(HOST, { version, force: true }),
       (error) => {
-        assert.equal(error.code, 'runtime-install-failed', 'the UI already knows this code; no new code was added')
+        assert.equal(error.code, 'runtime-version-invalid', 'request validation has its own code, not the npm-install one')
         assert.equal(pool.calls.length, 0, `no remote command may run for ${label}: ${JSON.stringify(pool.calls)}`)
         return true
       }
@@ -101,7 +101,7 @@ test('the version gate runs before the home probe, not just before the first wri
   // after the point where the version had already influenced work.
   const pool = recordingPool()
   await assert.rejects(manager(pool).ensureRuntime(HOST, { version: '../evil', force: true }), {
-    code: 'runtime-install-failed'
+    code: 'runtime-version-invalid'
   })
   assert.deepEqual(pool.calls, [], 'nothing, including printf %s "$HOME", may be sent')
 })
@@ -124,7 +124,7 @@ test('repeated refusals do not leave a pending runtime promise behind', async ()
   const pool = recordingPool()
   const remote = manager(pool)
   await assert.rejects(remote.ensureRuntime(HOST, { version: '../evil', force: true }), {
-    code: 'runtime-install-failed'
+    code: 'runtime-version-invalid'
   })
   assert.equal(remote.runtimePromises.size, 0, 'a refused version must not cache a promise')
   assert.equal(remote.installing.size, 0, 'a refused version must not hold an install entry')
@@ -140,7 +140,7 @@ test('a valid prerelease version passes the gate and reaches path construction',
     (failure) => failure
   )
   assert.ok(error, 'the fake pool stops the install after the home probe')
-  assert.notEqual(error.code, 'runtime-install-failed', 'a prerelease must not be refused as malformed')
+  assert.notEqual(error.code, 'runtime-version-invalid', 'a prerelease must not be refused as malformed')
   assert.equal(pool.calls[0].command, 'printf %s "$HOME"', 'the home probe is the first remote command')
   assert.match(
     String(error.message),
@@ -153,7 +153,7 @@ test('prepareLocalDshBundle shares the same rule and refuses the same strings', 
   const remote = manager(recordingPool())
   for (const [, version] of BAD_VERSIONS) {
     await assert.rejects(remote.prepareLocalDshBundle({ version, onLog: () => {} }), (error) => {
-      assert.equal(error.code, 'runtime-install-failed')
+      assert.equal(error.code, 'runtime-version-invalid')
       assert.equal(`${error.message}`.includes(version), false, 'no echo of the rejected version')
       return true
     })

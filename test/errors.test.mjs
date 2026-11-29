@@ -25,6 +25,20 @@ test('an uncoded failure is classified by its message', () => {
   assert.equal(classifyMessage('something odd happened'), '')
 })
 
+test('an invalid runtime version is request validation, not an npm install failure', () => {
+  assert.equal(classifyMessage('dsh 版本格式无效'), 'runtime-version-invalid')
+  const entry = ERROR_CATALOG['runtime-version-invalid']
+  assert.equal(entry.retryable, false, 'resending the same malformed version cannot help')
+  assert.match(entry.hint, /版本号/u)
+  assert.match(entry.hintEn, /version/u)
+  assert.equal(stageForCode('runtime-version-invalid'), '', 'request validation names no connection stage')
+  // The npm path keeps its own code and registry/disk hint; the narrow rule
+  // above must not steal npm failures.
+  assert.equal(classifyMessage('npm ERR! network timeout'), 'runtime-install-failed')
+  assert.equal(ERROR_CATALOG['runtime-install-failed'].retryable, true)
+  assert.match(ERROR_CATALOG['runtime-install-failed'].hint, /npm/u)
+})
+
 test('enrichFailure adds code and hint to a plain failed payload', () => {
   const payload = enrichFailure({ ok: false, error: 'ENOSPC: no space left on device' })
   assert.equal(payload.code, 'runtime-disk-low')

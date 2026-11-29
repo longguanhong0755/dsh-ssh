@@ -47,17 +47,23 @@ const nonzero = () => ({ stdout: '', stderr: '', code: 1 })
  * timeout failed, so the host never answered. */
 const transportFailure = () => Object.assign(new Error('远程命令超时（20s）'), { code: 'remote-connection-timeout' })
 
-function fakePool({ version, pkgFile = '', binPresent = true, pkgRead = 'ok' }) {
+function fakePool({ version, pkgFile = '', binPresent = true, binContent = 'console.log("fixture")\n', binSyntax = 'valid', pkgRead = 'ok', completeInstall = false, postInstall = {} }) {
   const commands = []
-  const result = (stdout = '') => ({ stdout, stderr: '', code: 0 })
+  const result = (stdout = '', code = 0) => ({ stdout, stderr: '', code })
   const dshRootMkdir = `mkdir -p '${dshRootFor(version)}'`
   const grepLine = grepFirstVersionLine(pkgFile)
+  let installed = false
+  const installedPkgFile = postInstall.pkgFile ?? prettyPkg({ name: '@deepseek-ai/dsh', version })
+  const installedBinPresent = postInstall.binPresent ?? true
+  const installedBinContent = postInstall.binContent ?? 'console.log("fixture")\n'
+  const installedBinSyntax = postInstall.binSyntax ?? 'valid'
   const pool = {
     commands,
     async run(_host, command) {
       commands.push(command)
       if (command === 'printf %s "$HOME"') return result(HOME)
-      if (command.startsWith(dshRootMkdir)) throw new Error(INSTALL_STARTED)
+      if (command.startsWith(dshRootMkdir) && !completeInstall) throw new Error(INSTALL_STARTED)
+      if (command.startsWith(dshRootMkdir)) return result()
       if (command.startsWith(`mkdir -p '${RUNTIME_ROOT}'`)) return result()
       throw new Error(`unexpected fake run: ${command}`)
     },
@@ -65,10 +71,10 @@ function fakePool({ version, pkgFile = '', binPresent = true, pkgRead = 'ok' }) 
       commands.push(command)
       if (command.startsWith('command -v node 2>/dev/null; node -v')) return result('/usr/bin/node\nv999.0.0\nlinux\n')
       if (command.includes(`grep -m1 '"version"'`)) return result(grepLine)
-      if (command === `test -f '${binFor(version)}' && printf yes`) return result(binPresent ? 'yes' : '')
       // The authoritative read of the whole package.json, used to prove the root
-      // `version` rather than take the grep line on trust.
+      // `version` and `name` rather than take the grep line on trust.
       if (command.includes(`'${pkgFor(version)}'`) && command.trimStart().startsWith('cat ')) {
+        if (installed) return result(installedPkgFile)
         if (pkgRead === 'throws') throw new Error('fake pool: package.json unreadable')
         if (pkgRead === 'transport') throw transportFailure()
         if (pkgRead === 'garbage') return result('not json at all\n')
@@ -79,15 +85,35 @@ function fakePool({ version, pkgFile = '', binPresent = true, pkgRead = 'ok' }) 
         if (!pkgFile) return nonzero()
         return result(pkgFile)
       }
+      if (command.startsWith('test -s ')) {
+        const content = installed ? installedBinContent : binContent
+        const present = installed ? installedBinPresent : binPresent
+        const nonempty = present && content.length > 0
+        return result(nonempty ? 'yes' : '', nonempty ? 0 : 1)
+      }
+      if (command.startsWith('test -f ')) return result(binPresent ? 'yes' : '')
+      if (command.includes('--check')) {
+        const syntax = installed ? installedBinSyntax : binSyntax
+        if (syntax === 'transport') throw transportFailure()
+        return result('', syntax === 'valid' ? 0 : 1)
+      }
       if (command.includes('if mkdir "$lock" 2>/dev/null; then')) return result('@@ACQUIRED@@\n')
       if (command.includes('attempt=0') && command.includes('install.lock.guard')) return result('@@RELEASED@@\n')
+      if (command.startsWith('command -v ')) return result('/usr/bin/npm\n')
+      if (command.includes('setsid nohup sh -c')) {
+        if (completeInstall) installed = true
+        return result('ok\n')
+      }
+      if (command.includes('/install.exit')) return result('0\n')
+      if (command.startsWith('tail ')) return result('')
       throw new Error(`unexpected fake exec: ${command}`)
     },
     async upload() {
       throw new Error('this fixture must never reach an upload')
     },
     async writeFile() {
-      throw new Error('this fixture must never reach a remote write')
+      if (!completeInstall) throw new Error('this fixture must never reach a remote write')
+      return undefined
     }
   }
   return pool
@@ -122,6 +148,10 @@ async function assertSatisfied(version, fixture) {
   const resolved = await managerFor(pool, version).ensureRuntime(HOST, { version })
   assert.equal(resolved.dshVersion, version)
   assert.equal(resolved.dshRoot, dshRootFor(version))
+  assert.ok(pool.commands.some((command) => command.startsWith('test -s ')), 'a reused entrypoint must be nonempty')
+  const syntaxChecks = pool.commands.filter((command) => command.includes('--check'))
+  assert.equal(syntaxChecks.length, 1, 'a reused entrypoint must pass exactly one syntax check')
+  assert.ok(syntaxChecks[0].startsWith("NODE_OPTIONS='' "), 'syntax checks must not inherit NODE_OPTIONS preloads')
   assert.equal(
     pool.commands.some((command) => command.startsWith(`mkdir -p '${dshRootFor(version)}'`)),
     false,
@@ -369,4 +399,73 @@ test('an unrecognised throw while reading the package also aborts', async () => 
 
 test('an exact version without the entry binary still falls through to an install', async () => {
   await assertInstallStarts('0.6.0', { pkgFile: prettyPkg({ version: '0.6.0' }), binPresent: false })
+})
+
+// W13d-204: installed package identity and entrypoint integrity are required.
+test('an exact version with a wrong root package name is not reused', async () => {
+  await assertInstallStarts('0.6.0', { pkgFile: prettyPkg({ name: '@other/dsh', version: '0.6.0' }) })
+})
+
+test('an exact package with an empty entrypoint is not reused', async () => {
+  await assertInstallStarts('0.6.0', {
+    pkgFile: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }),
+    binContent: ''
+  })
+})
+
+test('an exact package with a syntax-invalid entrypoint is not reused', async () => {
+  await assertInstallStarts('0.6.0', {
+    pkgFile: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }),
+    binSyntax: 'invalid'
+  })
+})
+
+test('syntax verification transport failure propagates instead of reinstalling', async () => {
+  const pool = fakePool({
+    version: '0.6.0',
+    pkgFile: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }),
+    binSyntax: 'transport'
+  })
+  await assert.rejects(managerFor(pool, '0.6.0').ensureRuntime(HOST, { version: '0.6.0' }), (error) => {
+    assert.equal(error.code, 'remote-connection-timeout')
+    assert.notEqual(error.message, INSTALL_STARTED)
+    return true
+  })
+  assert.equal(pool.commands.some((command) => command.startsWith(`mkdir -p '${dshRootFor('0.6.0')}'`)), false)
+})
+
+async function installWithPostconditionFixture(postInstall) {
+  const version = '0.6.0'
+  const pool = fakePool({ version, completeInstall: true, postInstall })
+  const host = { ...HOST, assetInstallMode: 'remote-download' }
+  const result = await managerFor(pool, version).ensureRuntime(host, { version })
+  return { pool, result }
+}
+
+test('install postcondition rejects a wrong root package name', async () => {
+  await assert.rejects(installWithPostconditionFixture({ pkgFile: prettyPkg({ name: '@other/dsh', version: '0.6.0' }) }))
+})
+
+test('install postcondition rejects a wrong root package version', async () => {
+  await assert.rejects(installWithPostconditionFixture({ pkgFile: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.5.9' }) }))
+})
+
+test('install postcondition rejects an empty entrypoint', async () => {
+  await assert.rejects(installWithPostconditionFixture({
+    pkgFile: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }),
+    binContent: ''
+  }))
+})
+
+test('install postcondition rejects a syntax-invalid entrypoint', async () => {
+  await assert.rejects(installWithPostconditionFixture({
+    pkgFile: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }),
+    binSyntax: 'invalid'
+  }))
+})
+
+test('install postcondition accepts exact package identity and a nonempty syntax-valid entrypoint', async () => {
+  const { pool, result } = await installWithPostconditionFixture({})
+  assert.equal(result.dshVersion, '0.6.0')
+  assert.ok(pool.commands.some((command) => command.startsWith('NODE_OPTIONS=') && command.includes('--check')))
 })

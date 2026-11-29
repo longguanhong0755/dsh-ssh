@@ -1,10 +1,10 @@
 // `runtimeCheck` feeds the wizard's "already installed / needs update" preview.
 // It used to answer `installedVersion: <requested>` from `test -f <entry binary>`
-// alone, so a `dsh-0.6.0` directory that held another version, a corrupt
-// package.json, or nothing but that one file still reported 0.6.0 as installed
-// and not outdated. Every assertion below therefore asks what the host can
-// actually prove, and the fake pool emulates exactly the commands the real one
-// would run — no npm, no registry, no network.
+// alone, so a `dsh-0.6.0` directory holding another package, an empty or
+// syntax-invalid entrypoint, or nothing but that one file still reported 0.6.0
+// as installed and not outdated. Every assertion below asks what the host can
+// actually prove, using only fake-pool commands — no npm install, registry, or
+// network. Preview checks never download portable Node.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { RemoteManager } from '../lib/remote.js'
@@ -30,9 +30,9 @@ const nonzero = () => ({ stdout: '', stderr: '', code: 1 })
 /** A pool rejection (SSH transport / command timeout), not a remote exit. */
 const transportFailure = () => Object.assign(new Error('远程命令超时（20s）'), { code: 'remote-connection-timeout' })
 
-function fakePool({ packages = {}, dirs = [], binaries = [], failCats = [], failLs = false } = {}) {
+function fakePool({ packages = {}, dirs = [], binaries = [], emptyBinaries = [], syntaxInvalid = [], syntaxTransport = [], failCats = [], failLs = false, systemNodeVersion = 'v999.0.0', systemNodePlatform = 'linux', systemNodePresent = true, portableVersion = '' } = {}) {
   const commands = []
-  const result = (stdout = '') => ({ stdout, stderr: '', code: 0 })
+  const result = (stdout = '', code = 0) => ({ stdout, stderr: '', code })
   const unquote = (token) => token.replace(/^'([\s\S]*)'$/u, '$1')
   const pool = {
     commands,
@@ -43,6 +43,22 @@ function fakePool({ packages = {}, dirs = [], binaries = [], failCats = [], fail
     },
     async exec(_host, command) {
       commands.push(command)
+      if (command.includes('node_path=$(command -v node')) {
+        return result(systemNodePresent ? `${NODE_BIN}\n${systemNodeVersion}\n${systemNodePlatform}\n` : '')
+      }
+      if (command.includes('portable_node_path=') || command.includes(`${RUNTIME_ROOT}/node/bin/node`)) {
+        return result(portableVersion ? `${RUNTIME_ROOT}/node/bin/node\n${portableVersion}\nlinux\n` : '')
+      }
+      if (command.startsWith('test -s ')) {
+        const path = unquote(command.slice('test -s '.length).replace(/ && printf yes$/u, ''))
+        const nonempty = binaries.includes(path) && !emptyBinaries.includes(path)
+        return result(nonempty ? 'yes' : '', nonempty ? 0 : 1)
+      }
+      if (command.includes('--check')) {
+        const path = command.slice(command.indexOf('--check') + '--check'.length).trim().replace(/^'|'$/gu, '')
+        if (syntaxTransport.includes(path)) throw transportFailure()
+        return result('', syntaxInvalid.includes(path) ? 1 : 0)
+      }
       if (command.startsWith('cat ')) {
         // `cat` of a file that is not there still completes remotely: with
         // `2>/dev/null` the caller sees an empty stdout and a non-zero code.
@@ -62,6 +78,10 @@ function fakePool({ packages = {}, dirs = [], binaries = [], failCats = [], fail
         const names = dirs
           .map((dir) => dir.slice(dir.lastIndexOf('/dsh-') + '/dsh-'.length))
           .sort((left, right) => new Intl.Collator(undefined, { numeric: true }).compare(left, right))
+        if (command.includes('tail -n 8')) {
+          const candidates = names.slice(-8)
+          return result(candidates.length ? `${candidates.join('\n')}\n` : '')
+        }
         return result(names.length ? `${names[names.length - 1]}\n` : '')
       }
       if (command === 'command -v node 2>/dev/null || true') return result(`${NODE_BIN}\n`)
@@ -91,6 +111,177 @@ test('an exact package with its entry binary is present and size is not probed',
   assert.equal(state.sizeBytes, null)
   assert.equal(state.installPath, dshRootFor('0.6.0'))
   assert.equal(pool.commands.some((command) => command.includes('npm view')), false, 'a present runtime needs no size estimate')
+})
+
+test('an exact version with a wrong root package name is not present', async () => {
+  const { report } = check('0.6.0', {
+    packages: { [pkgFor('0.6.0')]: prettyPkg({ name: '@other/dsh', version: '0.6.0' }) },
+    dirs: [dshRootFor('0.6.0')]
+  })
+  const state = await report
+  assert.equal(state.present, false)
+  assert.equal(state.installedVersion, '', 'a different package identity is not DSH version evidence')
+})
+
+test('an exact package with an empty entrypoint is not present', async () => {
+  const { report } = check('0.6.0', {
+    packages: { [pkgFor('0.6.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }) },
+    dirs: [dshRootFor('0.6.0')],
+    emptyBinaries: [binFor('0.6.0')]
+  })
+  const state = await report
+  assert.equal(state.present, false)
+  assert.equal(state.installedVersion, '0.6.0')
+})
+
+test('an exact package with syntax-invalid entrypoint is not present', async () => {
+  const { report } = check('0.6.0', {
+    packages: { [pkgFor('0.6.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }) },
+    dirs: [dshRootFor('0.6.0')],
+    syntaxInvalid: [binFor('0.6.0')]
+  })
+  const state = await report
+  assert.equal(state.present, false)
+  assert.equal(state.installedVersion, '0.6.0')
+})
+
+test('runtimeCheck fails closed without a compatible system or portable Node and does not install one', async () => {
+  const { pool, report } = check('0.6.0', {
+    packages: { [pkgFor('0.6.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }) },
+    dirs: [dshRootFor('0.6.0')],
+    systemNodeVersion: 'v10.0.0'
+  })
+  const state = await report
+  assert.equal(state.present, false)
+  assert.equal(pool.commands.some((command) => command.includes('--check')), false)
+  assert.equal(pool.commands.some((command) => /curl|wget|tar -xzf|npm install/u.test(command)), false)
+})
+
+test('a compatible already-installed portable Node can syntax-check the runtime without downloading', async () => {
+  const { pool, report } = check('0.6.0', {
+    packages: { [pkgFor('0.6.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }) },
+    dirs: [dshRootFor('0.6.0')],
+    systemNodeVersion: 'v10.0.0',
+    portableVersion: 'v999.0.0'
+  })
+  const state = await report
+  assert.equal(state.present, true)
+  const syntaxCommands = pool.commands.filter((command) => command.includes('--check'))
+  assert.equal(syntaxCommands.length, 1)
+  assert.ok(syntaxCommands[0].startsWith("NODE_OPTIONS='' "))
+  assert.ok(syntaxCommands[0].includes(`${RUNTIME_ROOT}/node/bin/node`))
+  assert.ok(pool.commands.some((command) => command.startsWith('test -s ')))
+  assert.ok(pool.commands.some((command) => command.includes('node_path=$(command -v node') && command.includes("NODE_OPTIONS=''")))
+  assert.equal(pool.commands.some((command) => /curl|wget|tar -xzf|npm install/u.test(command)), false)
+})
+
+test('a syntax-check transport failure propagates instead of reporting the runtime absent', async () => {
+  const { pool, report } = check('0.6.0', {
+    packages: { [pkgFor('0.6.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }) },
+    dirs: [dshRootFor('0.6.0')],
+    syntaxTransport: [binFor('0.6.0')]
+  })
+  await assert.rejects(report, (error) => {
+    assert.equal(error.code, 'remote-connection-timeout')
+    return true
+  })
+  assert.equal(pool.commands.some((command) => command.includes('dist.unpackedSize')), false)
+})
+
+
+test('the preview falls back to the newest lower candidate that passes all runtime checks', async () => {
+  const { pool, report } = check('0.6.0', {
+    packages: {
+      [pkgFor('0.9.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.9.5' }),
+      [pkgFor('0.8.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.7.9' })
+    },
+    dirs: [dshRootFor('0.8.0'), dshRootFor('0.9.0')],
+    binaries: [binFor('0.8.0'), binFor('0.9.0')],
+    syntaxInvalid: [binFor('0.9.0')]
+  })
+  const state = await report
+  assert.equal(state.present, false)
+  assert.equal(state.installedVersion, '0.7.9', 'fallback reports the verified package root version, not the directory name')
+  assert.equal(state.outdated, true)
+  assert.equal(state.installPath, dshRootFor('0.6.0'), 'the preview continues targeting the requested install directory')
+  assert.deepEqual(pool.commands.filter((command) => command.startsWith('cat ')), [
+    `cat '${pkgFor('0.6.0')}' 2>/dev/null`,
+    `cat '${pkgFor('0.9.0')}' 2>/dev/null`,
+    `cat '${pkgFor('0.8.0')}' 2>/dev/null`
+  ], 'candidate manifests are visited newest-to-oldest, without rereading the requested version')
+  assert.deepEqual(
+    pool.commands.filter((command) => command.includes('--check')).map((command) => command.slice(command.indexOf('--check') + '--check'.length).trim()),
+    [`'${binFor('0.9.0')}'`, `'${binFor('0.8.0')}'`],
+    'each identity-matching candidate receives a syntax check until one succeeds'
+  )
+})
+
+test('fallback does not reread a requested candidate already checked for presence', async () => {
+  const { pool, report } = check('0.6.0', {
+    packages: {
+      [pkgFor('0.6.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.6.0' }),
+      [pkgFor('0.5.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.5.0' })
+    },
+    dirs: [dshRootFor('0.5.0'), dshRootFor('0.6.0')],
+    binaries: [binFor('0.5.0'), binFor('0.6.0')],
+    syntaxInvalid: [binFor('0.6.0')]
+  })
+  const state = await report
+  assert.equal(state.installedVersion, '0.5.0')
+  assert.deepEqual(pool.commands.filter((command) => command.startsWith('cat ')), [
+    `cat '${pkgFor('0.6.0')}' 2>/dev/null`,
+    `cat '${pkgFor('0.5.0')}' 2>/dev/null`
+  ], 'the requested candidate is reused from the first read rather than read a second time')
+})
+
+test('fallback scans at most the eight newest directory candidates in descending order', async () => {
+  const versions = Array.from({ length: 10 }, (_, index) => `0.7.${index + 1}`)
+  const packages = Object.fromEntries(versions.map((candidate) => [
+    pkgFor(candidate),
+    prettyPkg({ name: '@other/dsh', version: candidate })
+  ]))
+  const { pool, report } = check('0.6.0', {
+    packages,
+    dirs: versions.map(dshRootFor),
+    binaries: []
+  })
+  const state = await report
+  assert.equal(state.present, false)
+  assert.equal(state.installedVersion, '')
+  assert.deepEqual(pool.commands.filter((command) => command.startsWith('cat ')), [
+    `cat '${pkgFor('0.6.0')}' 2>/dev/null`,
+    ...versions.slice(2).reverse().map((candidate) => `cat '${pkgFor(candidate)}' 2>/dev/null`)
+  ], 'the highest eight directory names are read in descending order; older candidates stay unprobed')
+  const listing = pool.commands.find((command) => command.startsWith('ls -1d '))
+  assert.ok(listing?.includes('tail -n 8'), 'remote enumeration is bounded before it returns candidates')
+})
+
+test('fallback fails closed without a compatible already-installed Node', async () => {
+  const { pool, report } = check('0.6.0', {
+    packages: { [pkgFor('0.7.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.7.0' }) },
+    dirs: [dshRootFor('0.7.0')],
+    binaries: [binFor('0.7.0')],
+    systemNodeVersion: 'v16.0.0'
+  })
+  const state = await report
+  assert.equal(state.installedVersion, '')
+  assert.equal(state.outdated, false)
+  assert.equal(pool.commands.some((command) => command.includes('--check')), false)
+  assert.equal(pool.commands.some((command) => /(?:npm install|curl |wget |tar -x)/u.test(command)), false)
+})
+
+test('syntax transport failure for a fallback candidate propagates', async () => {
+  const { pool, report } = check('0.6.0', {
+    packages: { [pkgFor('0.7.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.7.0' }) },
+    dirs: [dshRootFor('0.7.0')],
+    binaries: [binFor('0.7.0')],
+    syntaxTransport: [binFor('0.7.0')]
+  })
+  await assert.rejects(report, (error) => {
+    assert.equal(error.code, 'remote-connection-timeout')
+    return true
+  })
+  assert.equal(pool.commands.some((command) => command.includes('dist.unpackedSize')), false)
 })
 
 test('a package whose root version differs is not present and reports the version it really has', async () => {
@@ -162,7 +353,7 @@ test('another deployed version is reported when the requested one is absent', as
   const { report } = check('0.6.0', {
     packages: { [pkgFor('0.4.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.4.0' }) },
     dirs: [dshRootFor('0.4.0')],
-    binaries: []
+    binaries: [binFor('0.4.0')]
   })
   const state = await report
   assert.equal(state.present, false)
@@ -171,11 +362,23 @@ test('another deployed version is reported when the requested one is absent', as
   assert.equal(state.sizeBytes, Number(SIZE), 'the install estimate is still offered for a first install here')
 })
 
+test('a deployed directory with a different root package name is not reported as an installed dsh version', async () => {
+  const { report } = check('0.6.0', {
+    packages: { [pkgFor('0.7.0')]: prettyPkg({ name: '@other/dsh', version: '0.7.0' }) },
+    dirs: [dshRootFor('0.7.0')]
+  })
+  const state = await report
+  assert.equal(state.present, false)
+  assert.equal(state.installedVersion, '')
+  assert.equal(state.outdated, false)
+})
+
+
 test('a lying directory name is not trusted for another version either', async () => {
   const { report } = check('0.6.0', {
     packages: { [pkgFor('0.4.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.3.0' }) },
     dirs: [dshRootFor('0.4.0')],
-    binaries: []
+    binaries: [binFor('0.4.0')]
   })
   const state = await report
   assert.equal(state.installedVersion, '0.3.0', 'the package.json decides, not the directory it sits in')
@@ -277,7 +480,7 @@ test('the preview reports the newest deployed runtime, not the requested directo
       [pkgFor('0.7.0')]: prettyPkg({ name: '@deepseek-ai/dsh', version: '0.7.0' })
     },
     dirs: [dshRootFor('0.6.0'), dshRootFor('0.7.0')],
-    binaries: []
+    binaries: [binFor('0.7.0')]
   })
   const state = await report
   assert.equal(state.present, false, 'the requested version is not deployed under its own name')

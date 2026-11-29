@@ -37,6 +37,9 @@ const NO_STAGE_CODES = [
   'proxy-hop-loop',
   'proxy-jump-missing',
   'route-none',
+  // 0.6.0: a malformed dsh version is refused before any request reaches the
+  // host, so the answer is about request input and names no connection stage.
+  'runtime-version-invalid',
   'terminal-limit',
   // 0.6.0 (W4a): `transfer-busy` is a local queue/session cap (the same answer
   // `terminal-limit` gives) and `transfer-cancelled` is the user's own action,

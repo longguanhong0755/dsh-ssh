@@ -1068,6 +1068,61 @@ test('POSIX shell TERM trap cleans this owner before returning from a paused acq
   await assert.rejects(manager(pool).acquireInstallLock(HOST, runtimeRoot, 'term'), { code: 'source-server-lock-operation-failed' })
 })
 
+test('POSIX shell retries a guard released between the failed mkdir and the path check', async (t) => {
+  if (!(await ensureShellOrSkip(t))) return
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-guard-transfer-'))
+  t.after(async () => { await rm(dir, { recursive: true, force: true }) })
+  const runtimeRoot = join(dir, 'runtime')
+  const lockDir = join(runtimeRoot, 'install.lock')
+  const guardDir = join(runtimeRoot, 'install.lock.guard')
+  await mkdir(lockDir, { recursive: true })
+  await writeFile(join(lockDir, 'holder'), 'started=1\nversion=stale\nowner=stale-owner\n')
+  await writeFile(join(lockDir, 'heartbeat'), '1\n')
+  // The pre-held guard models a winner's live critical section. The shim makes
+  // this contender's `mkdir "$guard"` fail because that guard exists, then
+  // releases it (as the winner's own rmdir would) before the immediately
+  // following `[ ! -d "$guard" ]` check. A guard that disappears between those
+  // two commands was transferred, not an unusable path: the contender has to
+  // retry the loop and take over the now-unlocked stale holder.
+  await mkdir(guardDir, { recursive: true })
+  const flagWin = join(dir, 'guard-transferred.flag')
+  const prefix = [
+    `GUARD_SHIM_GUARD=${posixQuote(toShellPath(guardDir))}`,
+    `GUARD_SHIM_FLAG=${posixQuote(toShellPath(flagWin))}`,
+    'mkdir() {',
+    '  if [ "$1" = "$GUARD_SHIM_GUARD" ] && [ ! -f "$GUARD_SHIM_FLAG" ]; then',
+    '    : > "$GUARD_SHIM_FLAG"',
+    '    rmdir "$GUARD_SHIM_GUARD" 2>/dev/null',
+    '    return 1',
+    '  fi',
+    '  command mkdir "$@"',
+    '}'
+  ].join('\n')
+  const pool = { async exec(_host, command) { return runShell(`${prefix}\n${shellCommand(command, runtimeRoot)}`) } }
+  const lock = await manager(pool).acquireInstallLock(HOST, runtimeRoot, 'transferred')
+  assert.ok(existsSync(flagWin), 'the contender really saw the held guard and the shim released it')
+  const holder = await readFile(join(lockDir, 'holder'), 'utf8')
+  assert.match(holder, /version=transferred/u)
+  assert.match(holder, /owner=[0-9a-f-]{36}/u)
+  await lock.release()
+  await assert.rejects(readFile(join(lockDir, 'holder')), { code: 'ENOENT' })
+  await assert.rejects(readFile(guardDir), { code: 'ENOENT' })
+
+  // A stable non-directory guard path is not contention: retries remain bounded
+  // and the operation fails closed without touching the stale lock path.
+  const nonDirectoryRoot = join(dir, 'non-directory-runtime')
+  await mkdir(nonDirectoryRoot, { recursive: true })
+  const nonDirectoryGuard = join(nonDirectoryRoot, 'install.lock.guard')
+  await writeFile(nonDirectoryGuard, 'not a directory\n')
+  const nonDirectoryPool = { async exec(_host, command) { return runShell(shellCommand(command, nonDirectoryRoot)) } }
+  await assert.rejects(manager(nonDirectoryPool).acquireInstallLock(HOST, nonDirectoryRoot, 'no-entry'), (error) => {
+    assert.equal(error.code, 'source-server-lock-operation-failed')
+    return true
+  })
+  assert.equal(await readFile(nonDirectoryGuard, 'utf8'), 'not a directory\n', 'the invalid guard path must be preserved')
+  assert.equal(existsSync(join(nonDirectoryRoot, 'install.lock')), false, 'a failed guard acquisition must not create a lock')
+})
+
 test('POSIX shell guard rmdir failure cleans only the just-created lock and strands guard', async (t) => {
   if (!(await ensureShellOrSkip(t))) return
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-guard-failure-'))
