@@ -105,7 +105,7 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 413,
+    line: 531,
     reason:
       'one-shot 50ms fallback next to requestAnimationFrame(once); the once() helper self-guards ' +
       'with an early return, so a stray fire after teardown is a no-op and cannot repeat.'
@@ -151,7 +151,7 @@ export const WHITELIST = [
   // --- listeners on nodes that live and die with the row/button they sit on ---
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 232,
+    line: 344,
     reason:
       'click listener on a <button> created per render inside rowTerminalActionButton() and ' +
       'appended into the DSH row. The node is never retained by this module and no ' +
@@ -160,17 +160,17 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 341,
+    line: 458,
     reason:
       'same pattern as line 232 for the row "view files" button: fresh node per render, listener ' +
       'goes with the row DOM, handler holds no disposable resource.'
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 346,
+    line: 463,
     reason:
-      'same pattern as line 232 for the row "new task" button: fresh node per render, listener ' +
-      'goes with the row DOM, handler holds no disposable resource.'
+      'same per-row DOM lifecycle as the view-files button: the new-task listener ' +
+      'dies with its detached button and owns no timer, observer or subscription.'
   }
 ]
 
