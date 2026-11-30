@@ -6,6 +6,10 @@ name: Publish
 # (Publisher: GitHub Actions, user longguanhong0755, repo dsh-ssh,
 # workflow publish.yml). Re-running the job from the Actions UI republishes the
 # same tag, which is what a failed release needs.
+#
+# The dist-tag follows the version: `0.6.0-next.0` goes to `next`, and only a
+# plain `X.Y.Z` moves `latest`. A prerelease tag therefore cannot take over the
+# channel that `npm i -g @looooong/dsh-ssh` follows.
 
 on:
   push:
@@ -53,4 +57,27 @@ jobs:
       # checks the bundle size, and pack:check rejects docs/analysis/test files
       # and the local state files from the published tarball.
       - run: npm run pack:check
-      - run: npm publish --access public
+      # Publishing a prerelease to `latest` would hand the default install
+      # channel a build nobody signed off on, so no prerelease may ever name
+      # `latest`. A stable X.Y.Z (build metadata ignored) publishes to latest.
+      # Any version carrying a `-` prerelease publishes to its channel: the
+      # leading letters of the first prerelease identifier (`0.6.0-next.0` ->
+      # next, `0.6.0-rc.1` -> rc, `0.6.0-beta2` -> beta). When that identifier
+      # yields no usable channel — numeric-only like `1.2.3-1`, or literally
+      # `latest` — the tag falls back to `next` instead of latest.
+      - name: dist-tag follows the version
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            const core = pkg.version.split("+")[0];
+            const dash = core.indexOf("-");
+            let distTag = "latest";
+            if (dash !== -1) {
+              const first = core.slice(dash + 1).split(".")[0];
+              const letters = /^[a-z]+/u.exec(first);
+              distTag = letters && letters[0] !== "latest" ? letters[0] : "next";
+            }
+            require("node:fs").appendFileSync(process.env.GITHUB_ENV, `DIST_TAG=${distTag}\n`);
+            console.log(`dist-tag ${distTag} for ${pkg.version}`);
+          '
+      - run: npm publish --access public --tag "$DIST_TAG"

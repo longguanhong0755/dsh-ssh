@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0-next.0（预发布，2026-11-30）
+
+预发布版本，计划发布到 npm 的 `next` 频道（发布后安装用 `npm i -g @looooong/dsh-ssh@next`）；`latest` 仍指向 0.4.1，`npm i -g @looooong/dsh-ssh` 不会拿到这一版。真正的 0.6.0 正式版仍以断网与长跑验收为准。
+
+### 新建对话的目录选择交回原生流程
+
+- 修复：新建对话时 dsh-ssh 曾以 `priority: -100` 抢占 `conversation.hero.workspace.directoryFlow`。它那套目录流程要等用户再点「创建项目」并确认信任之后才把目录交给 DSH，所以选完文件夹界面仍提示没有选择，消息发不出去。现在这个槽不再注册，新对话的目录选择完全走 DSH 原生 picker；SSH 远程侧栏（`sidebar.workspaces.directoryFlow`）保留自带流程，远程目录浏览不受影响。
+- 先红后绿：新增 `test/0.6.0-directory-flow-isolation.test.mjs`；修复前 **1 通过 / 1 失败**（新对话槽仍被注册），修复后 **2/2 通过**。
+- 门禁：`npm run verify` **1676 项 / 1675 通过 / 0 失败 / 1 跳过**；`node --check lib/client.js`、`npm run styles`（610 used / 655 styled / 0 without a rule）、`npm run pack:check`（117 files）均通过；client bundle **1,116,743 B**（cap 1,258,291 B）。
+- 未覆盖：没有在运行中的 DSH 里点验新建对话的选目录与发送；本版只作为预发布，装到桌面端后仍需一次界面复核。
+
 ## 0.6.0（未发布）
 
 ### W13d 远端 runtime 版本安全校验（2026-11-29；当前快照）

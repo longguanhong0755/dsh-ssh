@@ -11,7 +11,7 @@
 
 A long-running dsh lives on the remote machine; the local app only picks folders, chats and shows state. Quit the local app and the remote agent keeps working — terminals, files and port forwards all stay inside the local dsh.
 
-> **0.5.0 is at beta.2 (release candidate)**: features are frozen and real-host network-drop plus 8-hour soak acceptance are still running, so 0.5.0 is not released yet. This page describes the current candidate, not a GA build.
+> **0.6.0-next.0 is the current candidate pre-release**: it is planned for npm's `next` dist-tag, and `latest` is still 0.4.1. Real-host network-drop and 8-hour soak acceptance are still unfinished, so this is not a GA build.
 >
 > For DeepSeek Harness Desktop 0.2.x (local Node ≥ 22). The remote dsh version follows the one installed locally; you do not pick a version per host.
 > Repository `dsh-ssh`, npm package `@looooong/dsh-ssh` (the plugin ID matches the package name).
@@ -127,7 +127,7 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **Note**: 0.5.0 is not on npm yet; `latest` is still 0.4.1. To use the 0.5.0 candidate described here, install from the repository with option 1.
+> **Note**: `latest` is still 0.4.1. To use the build described here, install from the pre-release channel with `npm i -g @looooong/dsh-ssh@next` once that channel is published, or from the repository with option 1.
 
 Then **fully quit and restart** DeepSeek Harness (quit the process, not the window). An "SSH Remote" panel in the sidebar means it loaded. The installer only edits the profile manifest and a node_modules link; it never touches a remote server.
 
@@ -245,7 +245,7 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 - Text editing is capped at 10 MB and preview at 256 KiB; anything larger is download-only. The local editor is SSH-only;
 - The terminal needs a POSIX shell on the remote, and `-R` forwarding needs `AllowTcpForwarding` in sshd;
 - Port forwards bind loopback only and never `0.0.0.0`;
-- The 0.5.0 real-host 30-second network-drop and 8-hour soak acceptance are not finished; beta.2 is a candidate, not GA.
+- The real-host 30-second network-drop and 8-hour soak acceptance are not finished; 0.6.0-next.0 is a pre-release, not GA.
 
 ---
 

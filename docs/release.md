@@ -4,21 +4,21 @@
 
 ## 0. 版本与目标
 
-| 版本 | 阶段 | 是否发布 |
+| 版本 | 阶段 | 发布目标 |
 |---|---|---|
-| `0.5.0-beta.1` | 内部骨架，功能已齐 | 不发布 |
-| `0.5.0-beta.2` | 候选：稳定性与验收 | 默认不发布到 npm；是否推 tag 由 root 决定 |
-| `0.5.0` | 正式版 | 验收通过后发布 |
+| `0.4.1` | 已发布 | `latest`（2026-11-30 核对，仍是默认安装通道） |
+| `0.6.0-next.0` | 预发布 | `next`，不动 `latest` |
+| `0.6.0` | 正式版 | 验收通过后发 `latest` |
 
-- npm 上当前 `latest` 仍是 `0.4.1`（2026-11-26 核对），`0.5.0-beta.1` 没有发布过。
-- `.github/workflows/publish.yml` 由**任何** `v*` tag 触发，且执行的是不带 `--tag` 的 `npm publish`。给 `0.5.0-beta.2` 推 `v0.5.0-beta.2` 会把 `latest` 指到 beta 上。默认计划是 beta.2 只打本地 tag 或干脆不打，验收通过后直接发 `0.5.0`；若要把 beta.2 作为预发布上 npm，先由 root 决定并改 workflow（例如 `--tag next` 加版本前缀守卫），不要直接推 tag。
-- 版本号只在 `package.json` 改，别的文件不写版本。
+- `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。npm 上现有版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`。
+- `.github/workflows/publish.yml` 由**任何** `v*` tag 触发，dist-tag 由版本自动推导（见 §5）：版本里带 `-` 预发布段的走它自己的频道（`0.6.0-next.0` → `next`），只有纯 `X.Y.Z` 才写 `latest`。所以推预发布 tag **不会**把 `latest` 指到预发布上；万一首个预发布标识拿不到可用频道（纯数字，或字面就是 `latest`），回退到 `next` 而不是 `latest`。
+- 版本号只在 `package.json` 改，别的文件不写版本。`package-lock.json` 顶层的 `version` 由 npm 自己维护，包版本变了它可能滞后；实测（2026-11-30，临时目录里用当前 `package.json` + 旧锁文件跑 `npm ci --dry-run`）`npm ci` 不校验这个字段，退出码 0。要让锁文件跟上就跑一次 `npm install`，不为版本号单独手改它。
 
 ## 1. 准备
 
 - 工作树干净：`git status --short` 无输出（`lib/client.js` 允许是 `npm run build:client` 产生的重建提交）。
 - `CHANGELOG.md` 顶部是本次要发的版本段，日期、条目齐全，没有「待补」。
-- `README.md` 与 `README.en.md` 的版本状态描述与实际一致：beta 阶段不得写成正式版；截图路径都存在。
+- `README.md` 与 `README.en.md` 的版本状态描述与实际一致：**发布成功前不许写成「已发布」**，预发布要写明走 `next` 频道、`latest` 仍是 0.4.1；截图路径都存在。
 - `docs/errors.md` 与 `lib/errors.js` 一致（`npm run verify` 会重生成并比对）。
 - 每个界面样式类都有对应规则（`npm run styles`）。
 - `package.json` 的 `files` 仍包含 `README.md`、`README.en.md`、`CHANGELOG.md`、`LICENSE`、`docs/*.png`、`docs/errors.md`。
@@ -82,17 +82,20 @@ npm run e2e:bridge -- --host <host-a> --cancel
 
 ## 5. 标记与发布（仅 root）
 
-1. 改 `package.json` 的 `version`，单字段改动。
-2. `CHANGELOG.md` 补 `## 0.5.0 — <日期>` 段，写明自 beta.2 起的修复；beta.2 段落保留。
-3. 提交后打 tag `v0.5.0`，确认 tag 与 `package.json` 一致：
+1. 改 `package.json` 的 `version`，单字段改动。预发布用 `X.Y.Z-<channel>.N`（例如 `0.6.0-next.0`），正式版用纯 `X.Y.Z`。
+2. `CHANGELOG.md` 补对应版本段与日期，写清本版修了什么、验证到哪、哪里还没验；上一版的段落保留。
+3. 提交后打 tag `v<版本>`，确认 tag 与 `package.json` 一致：
 
    ```bash
    node -e "const p=require('./package.json');const t=(process.env.TAG||'').replace(/^v/u,'');if(t!==p.version)throw new Error('tag '+t+' != '+p.version);console.log('ok',p.version)"
    ```
 
-4. 推 tag 触发 `publish.yml`：OIDC 可信发布，`permissions.id-token: write`，工作流里再跑一次 `verify`、`pack:check` 和 tag↔版本校验，最后 `npm publish --access public`。
-5. OIDC 不可用时按 AGENTS.md §8 回退：`npm stage publish` + 由用户自己在浏览器完成审批。**不执行 `npm logout`、不碰 2FA/TOTP、不索要一次性验证码。**
-6. 发布后核对 `npm view @looooong/dsh-ssh dist-tags versions`，确认版本与 `latest` 指向正确。
+4. 推 tag 触发 `publish.yml`：OIDC 可信发布（`permissions.id-token: write`），工作流里依次跑 `verify`、tag↔版本校验、`pack:check`，然后由 “dist-tag follows the version” 步骤推出 `DIST_TAG`，最后 `npm publish --access public --tag "$DIST_TAG"`。
+   - 触发条件是仓库里注册给 npm 的 **Trusted Publishing** 连接：Publisher `GitHub Actions`、user `longguanhong0755`、repo `dsh-ssh`、workflow `publish.yml`。这个连接若没注册，workflow 会在 publish 步骤失败，本机也没有 npm token 可替代（2026-11-30 核对：`npm whoami` 返回 401），只能走第 5 步。
+   - dist-tag 规则：版本带 `-` 时取首个预发布标识的前导字母（`next`、`rc`、`beta`）；纯数字标识或字面 `latest` 回退 `next`；不带 `-` 才是 `latest`。改这段逻辑就同步改 `test/0.5.0-release-ci.test.mjs` 覆盖的契约和本地演练用例。
+5. OIDC 不可用时按 AGENTS.md §8 回退：`npm stage publish` + 由用户自己在浏览器完成审批；预发布同样要带 `--tag next`。**不执行 `npm logout`、不碰 2FA/TOTP、不索要一次性验证码。**
+6. 发布后核对 `npm view @looooong/dsh-ssh dist-tags versions`：预发布只应新增对应频道（如 `next`），`latest` 指向不变；正式版才应改 `latest`。
+7. 任何一步失败就停：保留现场、先看是哪一步红（门禁 / tag 校验 / 打包审计 / OIDC 认证 / 版本已存在），修好后重跑同一个 tag 的 workflow 一次；**不重复发同一个版本**，也不为了让它过而放宽门禁。已经发出去的版本只按 §6 处理。
 
 ## 6. 回滚
 
@@ -100,6 +103,7 @@ npm run e2e:bridge -- --host <host-a> --cancel
 - 代码回滚用 `git revert` 或回退到上一个 tag 重新发版；本仓库 `main` 保持 0.4.1 可回退。
 - 远端运行时不用跟着回滚：设备页「重新安装远端服务」按桌面端版本重装，工作区与任务保留。
 - 已推的 tag 不回滚删除再重推；同一版本重跑 `publish.yml` 只会失败在重复版本上，属预期。
+- 预发布发错频道（例如把 `next` 指到了不想要的构建）：先发新的预发布版本号覆盖该频道，不要删版本；必要时 `npm dist-tag add @looooong/dsh-ssh@0.4.1 latest` 把 `latest` 拉回经过验收的版本。
 
 ## 7. 安全与隐私
 
@@ -112,5 +116,5 @@ npm run e2e:bridge -- --host <host-a> --cancel
 ## 8. 发布说明
 
 - GitHub Release 直接使用 `CHANGELOG.md` 对应段落，不另写一套。
-- `README.md` / `README.en.md` 在 0.5.0 发布时把 beta 状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。
+- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。预发布成功前，两份 README 只写「计划发布到 `next`」。
 - 发布说明里点明：真机验收覆盖的是 Linux 主机与 WSL；Docker 链路以本机容器验证为准，没有对应环境的用户不要据此推断。
