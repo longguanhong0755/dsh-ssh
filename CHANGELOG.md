@@ -1,27 +1,34 @@
 # Changelog
 
-## 0.6.0-next.1（预发布，2026-11-30）
+## 0.6.0-next.2（候选版本，待 CI 发布）
 
-预发布版本，计划发布到 npm 的 `next` 频道（发布后安装用 `npm i -g @looooong/dsh-ssh@next`）；`latest` 仍指向 0.4.1，`npm i -g @looooong/dsh-ssh` 不会拿到这一版。真正的 0.6.0 正式版仍以断网与长跑验收为准。
+本版本仍待发布工作流验证与 npm 发布，**尚未发布**；npm `latest` 仍为 0.4.1。发布成功前，不能通过 npm 的 `next` 通道安装本候选。
 
-### 修复：锁文件里的 npm 镜像地址被 CI 拒绝（next.0 因此未发布）
+### 修复：Linux 上 `-R` 转发可能丢失早到数据
 
-- `v0.6.0-next.0` 的 tag 已经推送，但 `publish.yml` 在 `npm ci` 这一步失败：`package-lock.json` 有 8 条 `resolved` 指向 `registry.npmmirror.com`，托管运行器以 EALLOWREMOTE 拒绝了不在白名单里的 registry 主机。已推的 tag 不改写、不删除重推，改发 `0.6.0-next.1`；**next.0 从未出现在 npm 上**。
-- 修复只替换这 8 条的 hostname（asn1、bcrypt-pbkdf、buildcheck、cpu-features、nan、safer-buffer、ssh2、tweetnacl）：`registry.npmmirror.com` → `registry.npmjs.org`。依赖版本、`integrity`、`license`、`engines`、`hasInstallScript` 与依赖树都没有改动——把 `resolved` 字段整体剔除后，新旧锁文件的 JSON 完全相同，文件里 `npmmirror.com` 出现 **0** 次。
-- 包内容与 next.0 相同：唯一的代码改动仍是下面「新建对话的目录选择交回原生流程」，本版没有新增产品改动，只是把发布链路修通。
+- 修复反向端口转发竞态：本机服务连接完成前，提前安装的 `data` 监听器可能让 SSH 通道进入 flowing 模式，吞掉尚未接入管道的数据。现在先安装双向管道，再注册空闲活动监听；`-L` 同样调整监听顺序。
+- 定向的三个转发测试文件 **41/41 通过**；修复提交 `3b0ee7c` 的本机 `npm run verify` **1676 项 / 1675 通过 / 0 失败 / 1 跳过**；含同一修复的 Linux 诊断提交 `3959a90` 在 Ubuntu / Node 24 上 verify 成功。
+- 尚未完成 npm 发布；`latest` 保持 0.4.1。正式版仍需真机断网与长跑验收。
 
-## 0.6.0-next.0（未发布，2026-11-30）
+## 0.6.0-next.1（未发布，2026-11-30）
 
-**本版没有发布到 npm**：tag `v0.6.0-next.0` 已推送，`publish.yml` 的 `npm ci` 因锁文件指向 `registry.npmmirror.com` 被 EALLOWREMOTE 拒绝而失败。修复见上方 next.1；保留本段作为该次尝试的记录。
+**本版没有发布到 npm**：tag `v0.6.0-next.1` 已推送，但 GitHub Actions 的 Ubuntu / Node 24 `npm run verify` 在四个 `-R` 反向转发测试超时处失败。根因是本机服务连接完成前的 `data` 监听器会让 SSH 通道提前进入 flowing 模式，可能丢弃早到数据；修复与后续 Linux 验证记录见上方 0.6.0-next.2。保留本段作为失败发布尝试的记录。
 
-预发布版本，计划发布到 npm 的 `next` 频道（发布后安装用 `npm i -g @looooong/dsh-ssh@next`）；`latest` 仍指向 0.4.1，`npm i -g @looooong/dsh-ssh` 不会拿到这一版。真正的 0.6.0 正式版仍以断网与长跑验收为准。
+### 修复：锁文件里的 npm 镜像地址被 CI 拒绝
+
+- `v0.6.0-next.0` 的 tag 已经推送，但 `publish.yml` 在 `npm ci` 这一步失败：`package-lock.json` 有 8 条 `resolved` 指向 `registry.npmmirror.com`，托管运行器以 EALLOWREMOTE 拒绝了不在白名单里的 registry 主机。已推的 tag 不改写、不删除重推；next.0 从未出现在 npm 上。
+- next.1 修复只替换这 8 条的 hostname（asn1、bcrypt-pbkdf、buildcheck、cpu-features、nan、safer-buffer、ssh2、tweetnacl）：`registry.npmmirror.com` → `registry.npmjs.org`。依赖版本、`integrity`、`license`、`engines`、`hasInstallScript` 与依赖树都没有改动；`npmmirror.com` 在锁文件中为 **0** 次。
 
 ### 新建对话的目录选择交回原生流程
 
 - 修复：新建对话时 dsh-ssh 曾以 `priority: -100` 抢占 `conversation.hero.workspace.directoryFlow`。它那套目录流程要等用户再点「创建项目」并确认信任之后才把目录交给 DSH，所以选完文件夹界面仍提示没有选择，消息发不出去。现在这个槽不再注册，新对话的目录选择完全走 DSH 原生 picker；SSH 远程侧栏（`sidebar.workspaces.directoryFlow`）保留自带流程，远程目录浏览不受影响。
 - 先红后绿：新增 `test/0.6.0-directory-flow-isolation.test.mjs`；修复前 **1 通过 / 1 失败**（新对话槽仍被注册），修复后 **2/2 通过**。
-- 门禁：`npm run verify` **1676 项 / 1675 通过 / 0 失败 / 1 跳过**；`node --check lib/client.js`、`npm run styles`（610 used / 655 styled / 0 without a rule）、`npm run pack:check`（117 files）均通过；client bundle **1,116,743 B**（cap 1,258,291 B）。
-- 未覆盖：没有在运行中的 DSH 里点验新建对话的选目录与发送；本版只作为预发布，装到桌面端后仍需一次界面复核。
+- 本机门禁快照：`npm run verify` **1676 项 / 1675 通过 / 0 失败 / 1 跳过**；`node --check lib/client.js`、`npm run styles`（610 used / 655 styled / 0 without a rule）、`npm run pack:check`（117 files）均通过；client bundle **1,116,743 B**（cap 1,258,291 B）。该快照不改变上文所述 Ubuntu / Node 24 CI 失败事实。
+- 未覆盖：没有在运行中的 DSH 里点验新建对话的选目录与发送；本版未发布。
+
+## 0.6.0-next.0（未发布，2026-11-30）
+
+**本版没有发布到 npm**：tag `v0.6.0-next.0` 已推送，`publish.yml` 的 `npm ci` 因锁文件指向 `registry.npmmirror.com` 被 EALLOWREMOTE 拒绝而失败。保留本段作为该次失败发布尝试的记录。
 
 ## 0.6.0（未发布）
 

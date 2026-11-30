@@ -8,7 +8,8 @@
 |---|---|---|
 | `0.4.1` | 已发布 | `latest`（2026-11-30 核对，仍是默认安装通道） |
 | `0.6.0-next.0` | 未发布 | tag `v0.6.0-next.0` 已推，`publish.yml` 在 `npm ci` 因 EALLOWREMOTE 失败；不改写已推 tag |
-| `0.6.0-next.1` | 预发布 | `next`，不动 `latest`（锁文件 mirror 主机已修正） |
+| `0.6.0-next.1` | 未发布 | tag `v0.6.0-next.1` 已推；Ubuntu / Node 24 的 `npm run verify` 在四个 `-R` 转发测试超时，未执行发布 |
+| `0.6.0-next.2` | 候选，待 CI 发布 | Linux / Node 24 诊断 verify 已通过；npm 尚未发布，`latest` 仍为 0.4.1 |
 | `0.6.0` | 正式版 | 验收通过后发 `latest` |
 
 - `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。npm 上现有版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`。
@@ -84,7 +85,7 @@ npm run e2e:bridge -- --host <host-a> --cancel
 
 ## 5. 标记与发布（仅 root）
 
-1. 改 `package.json` 的 `version`，单字段改动。预发布用 `X.Y.Z-<channel>.N`（例如 `0.6.0-next.1`），正式版用纯 `X.Y.Z`。
+1. 改 `package.json` 的 `version`，单字段改动。预发布用 `X.Y.Z-<channel>.N`（例如 `0.6.0-next.2`），正式版用纯 `X.Y.Z`。
 2. `CHANGELOG.md` 补对应版本段与日期，写清本版修了什么、验证到哪、哪里还没验；上一版的段落保留。
 3. 提交后打 tag `v<版本>`，确认 tag 与 `package.json` 一致：
 
@@ -121,5 +122,5 @@ npm run e2e:bridge -- --host <host-a> --cancel
 ## 8. 发布说明
 
 - GitHub Release 直接使用 `CHANGELOG.md` 对应段落，不另写一套。
-- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。预发布成功前，两份 README 只写「计划发布到 `next`」。
+- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。候选发布成功前，两份 README 必须明确标记为未发布；当前 next.2 候选待 CI 发布，`latest` 仍是 0.4.1。
 - 发布说明里点明：真机验收覆盖的是 Linux 主机与 WSL；Docker 链路以本机容器验证为准，没有对应环境的用户不要据此推断。
