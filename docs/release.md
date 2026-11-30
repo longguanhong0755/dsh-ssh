@@ -7,10 +7,12 @@
 | 版本 | 阶段 | 发布目标 |
 |---|---|---|
 | `0.4.1` | 已发布 | `latest`（2026-11-30 核对，仍是默认安装通道） |
-| `0.6.0-next.0` | 预发布 | `next`，不动 `latest` |
+| `0.6.0-next.0` | 未发布 | tag `v0.6.0-next.0` 已推，`publish.yml` 在 `npm ci` 因 EALLOWREMOTE 失败；不改写已推 tag |
+| `0.6.0-next.1` | 预发布 | `next`，不动 `latest`（锁文件 mirror 主机已修正） |
 | `0.6.0` | 正式版 | 验收通过后发 `latest` |
 
 - `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。npm 上现有版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`。
+- **锁文件必须指向 `registry.npmjs.org`**：`v0.6.0-next.0` 的 `npm ci` 就是因为 8 条 `resolved` 写着 `registry.npmmirror.com` 被托管运行器以 EALLOWREMOTE 拒绝。发布前 grep 一次 `package-lock.json`：`npmmirror` 出现次数必须是 0。本机 `.npmrc` 若把 registry 指向镜像，重跑 `npm install` 会把主机名改回去——要装依赖就临时用 `--registry=https://registry.npmjs.org`，或装完重新检查并只改 hostname。
 - `.github/workflows/publish.yml` 由**任何** `v*` tag 触发，dist-tag 由版本自动推导（见 §5）：版本里带 `-` 预发布段的走它自己的频道（`0.6.0-next.0` → `next`），只有纯 `X.Y.Z` 才写 `latest`。所以推预发布 tag **不会**把 `latest` 指到预发布上；万一首个预发布标识拿不到可用频道（纯数字，或字面就是 `latest`），回退到 `next` 而不是 `latest`。
 - 版本号只在 `package.json` 改，别的文件不写版本。`package-lock.json` 顶层的 `version` 由 npm 自己维护，包版本变了它可能滞后；实测（2026-11-30，临时目录里用当前 `package.json` + 旧锁文件跑 `npm ci --dry-run`）`npm ci` 不校验这个字段，退出码 0。要让锁文件跟上就跑一次 `npm install`，不为版本号单独手改它。
 
@@ -82,7 +84,7 @@ npm run e2e:bridge -- --host <host-a> --cancel
 
 ## 5. 标记与发布（仅 root）
 
-1. 改 `package.json` 的 `version`，单字段改动。预发布用 `X.Y.Z-<channel>.N`（例如 `0.6.0-next.0`），正式版用纯 `X.Y.Z`。
+1. 改 `package.json` 的 `version`，单字段改动。预发布用 `X.Y.Z-<channel>.N`（例如 `0.6.0-next.1`），正式版用纯 `X.Y.Z`。
 2. `CHANGELOG.md` 补对应版本段与日期，写清本版修了什么、验证到哪、哪里还没验；上一版的段落保留。
 3. 提交后打 tag `v<版本>`，确认 tag 与 `package.json` 一致：
 
@@ -95,7 +97,10 @@ npm run e2e:bridge -- --host <host-a> --cancel
    - dist-tag 规则：版本带 `-` 时取首个预发布标识的前导字母（`next`、`rc`、`beta`）；纯数字标识或字面 `latest` 回退 `next`；不带 `-` 才是 `latest`。改这段逻辑就同步改 `test/0.5.0-release-ci.test.mjs` 覆盖的契约和本地演练用例。
 5. OIDC 不可用时按 AGENTS.md §8 回退：`npm stage publish` + 由用户自己在浏览器完成审批；预发布同样要带 `--tag next`。**不执行 `npm logout`、不碰 2FA/TOTP、不索要一次性验证码。**
 6. 发布后核对 `npm view @looooong/dsh-ssh dist-tags versions`：预发布只应新增对应频道（如 `next`），`latest` 指向不变；正式版才应改 `latest`。
-7. 任何一步失败就停：保留现场、先看是哪一步红（门禁 / tag 校验 / 打包审计 / OIDC 认证 / 版本已存在），修好后重跑同一个 tag 的 workflow 一次；**不重复发同一个版本**，也不为了让它过而放宽门禁。已经发出去的版本只按 §6 处理。
+7. 任何一步失败就停：保留现场、先看是哪一步红（门禁 / tag 校验 / 打包审计 / OIDC 认证 / 版本已存在）。修法分两种，别搞混：
+   - 失败只是瞬时的（网络、托管服务、OIDC 抖动），**代码和锁文件都不用改** → 从 Actions 页重跑同一个 tag 的 workflow 一次。
+   - 失败需要改代码、锁文件或文档 → 那个 tag 指向的提交本身就是坏的，重跑没用（`v0.6.0-next.0` 就是这种情况）。**不改写、不删除已推 tag**，改版本号发下一个预发布（`next.1`、`next.2`…）并推新 tag；npm 上同一个版本不能被覆盖，所以也不能复用版本号。
+   - 两种情况都不为了让它过而放宽门禁；已经发出去的版本只按 §6 处理。
 
 ## 6. 回滚
 

@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.6.0-next.0（预发布，2026-11-30）
+## 0.6.0-next.1（预发布，2026-11-30）
+
+预发布版本，计划发布到 npm 的 `next` 频道（发布后安装用 `npm i -g @looooong/dsh-ssh@next`）；`latest` 仍指向 0.4.1，`npm i -g @looooong/dsh-ssh` 不会拿到这一版。真正的 0.6.0 正式版仍以断网与长跑验收为准。
+
+### 修复：锁文件里的 npm 镜像地址被 CI 拒绝（next.0 因此未发布）
+
+- `v0.6.0-next.0` 的 tag 已经推送，但 `publish.yml` 在 `npm ci` 这一步失败：`package-lock.json` 有 8 条 `resolved` 指向 `registry.npmmirror.com`，托管运行器以 EALLOWREMOTE 拒绝了不在白名单里的 registry 主机。已推的 tag 不改写、不删除重推，改发 `0.6.0-next.1`；**next.0 从未出现在 npm 上**。
+- 修复只替换这 8 条的 hostname（asn1、bcrypt-pbkdf、buildcheck、cpu-features、nan、safer-buffer、ssh2、tweetnacl）：`registry.npmmirror.com` → `registry.npmjs.org`。依赖版本、`integrity`、`license`、`engines`、`hasInstallScript` 与依赖树都没有改动——把 `resolved` 字段整体剔除后，新旧锁文件的 JSON 完全相同，文件里 `npmmirror.com` 出现 **0** 次。
+- 包内容与 next.0 相同：唯一的代码改动仍是下面「新建对话的目录选择交回原生流程」，本版没有新增产品改动，只是把发布链路修通。
+
+## 0.6.0-next.0（未发布，2026-11-30）
+
+**本版没有发布到 npm**：tag `v0.6.0-next.0` 已推送，`publish.yml` 的 `npm ci` 因锁文件指向 `registry.npmmirror.com` 被 EALLOWREMOTE 拒绝而失败。修复见上方 next.1；保留本段作为该次尝试的记录。
 
 预发布版本，计划发布到 npm 的 `next` 频道（发布后安装用 `npm i -g @looooong/dsh-ssh@next`）；`latest` 仍指向 0.4.1，`npm i -g @looooong/dsh-ssh` 不会拿到这一版。真正的 0.6.0 正式版仍以断网与长跑验收为准。
 

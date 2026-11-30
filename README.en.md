@@ -11,7 +11,7 @@
 
 A long-running dsh lives on the remote machine; the local app only picks folders, chats and shows state. Quit the local app and the remote agent keeps working — terminals, files and port forwards all stay inside the local dsh.
 
-> **0.6.0-next.0 is the current candidate pre-release**: it is planned for npm's `next` dist-tag, and `latest` is still 0.4.1. Real-host network-drop and 8-hour soak acceptance are still unfinished, so this is not a GA build.
+> **0.6.0-next.1 is the current candidate pre-release**: it is planned for npm's `next` dist-tag, and `latest` is still 0.4.1. Real-host network-drop and 8-hour soak acceptance are still unfinished, so this is not a GA build.
 >
 > For DeepSeek Harness Desktop 0.2.x (local Node ≥ 22). The remote dsh version follows the one installed locally; you do not pick a version per host.
 > Repository `dsh-ssh`, npm package `@looooong/dsh-ssh` (the plugin ID matches the package name).
@@ -245,7 +245,7 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 - Text editing is capped at 10 MB and preview at 256 KiB; anything larger is download-only. The local editor is SSH-only;
 - The terminal needs a POSIX shell on the remote, and `-R` forwarding needs `AllowTcpForwarding` in sshd;
 - Port forwards bind loopback only and never `0.0.0.0`;
-- The real-host 30-second network-drop and 8-hour soak acceptance are not finished; 0.6.0-next.0 is a pre-release, not GA.
+- The real-host 30-second network-drop and 8-hour soak acceptance are not finished; 0.6.0-next.1 is a pre-release, not GA.
 
 ---
 
