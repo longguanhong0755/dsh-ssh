@@ -11,7 +11,7 @@
 
 A long-running dsh lives on the remote machine; the local app only picks folders, chats and shows state. Quit the local app and the remote agent keeps working — terminals, files and port forwards all stay inside the local dsh.
 
-> **0.6.0-next.3 is the current candidate, pending remote publish CI**: it includes the npm 12 pack-JSON compatibility fix, and local `npm run verify` plus `npm run pack:check` pass. Remote publish CI has not yet been verified, so it remains unpublished and npm `latest` is still 0.4.1. Both `0.6.0-next.2` publish-workflow attempts failed in `npm run verify` while parsing `npm pack --dry-run --json`; this was unrelated to the `-R` forwarding fix. Real-host network-drop and 8-hour soak acceptance are also unfinished, so this is not a GA build.
+> **0.6.0-next.3 is the current candidate, not published to npm**: the tag is pushed. GitHub's publish workflow passed `npm ci`, `npm run verify`, tag/version validation, `pack:check`, and dist-tag derivation, but the final `npm publish` step was denied by the registry with E404: “Not found or you do not have permission to access it.” This confirms a registry denial, not its exact configuration cause. npm still lists only `0.0.0-stage`, `0.4.0`, and `0.4.1`, with only `latest: 0.4.1`; next.3 is unpublished and `latest` is unchanged. The code and test repairs are complete, and a separate Ubuntu / Node 24 diagnostic run using `npm@latest` passed verify. Trusted Publishing, account, or permission configuration still needs investigation; staged publishing with user browser approval is another option. Real-host network-drop and 8-hour soak acceptance are unfinished, so this is not a GA build.
 >
 > For DeepSeek Harness Desktop 0.2.x (local Node ≥ 22). The remote dsh version follows the one installed locally; you do not pick a version per host.
 > Repository `dsh-ssh`, npm package `@looooong/dsh-ssh` (the plugin ID matches the package name).
@@ -127,7 +127,7 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **Note**: npm `latest` is still 0.4.1. `0.6.0-next.3` includes the npm 12 pack-JSON compatibility fix and passes local `verify` and `pack:check`, but remote publish CI is still pending; it has not been published. Both `0.6.0-next.2` publish-workflow attempts failed in verify while parsing npm pack JSON. npm's `next` dist-tag does not provide next.3 yet. To use the source described here, clone the repository and install with option 1.
+> **Note**: npm `latest` remains 0.4.1. The next.3 tag is pushed and all GitHub publish-workflow gates through dist-tag derivation passed, but `npm publish` was rejected by the registry with E404; next.3 is not published. npm still lists only `0.0.0-stage`, `0.4.0`, and `0.4.1`, with only `latest: 0.4.1`. The exact account / permission / Trusted Publishing cause is not confirmed; this environment's `npm whoami` returns E401. The code and test repairs are complete, and Ubuntu / Node 24 diagnostic verify with `npm@latest` passed. Investigate the registry publishing configuration or use staged publishing with user browser approval. Option 1 can install from the repository.
 
 Then **fully quit and restart** DeepSeek Harness (quit the process, not the window). An "SSH Remote" panel in the sidebar means it loaded. The installer only edits the profile manifest and a node_modules link; it never touches a remote server.
 
@@ -245,7 +245,7 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 - Text editing is capped at 10 MB and preview at 256 KiB; anything larger is download-only. The local editor is SSH-only;
 - The terminal needs a POSIX shell on the remote, and `-R` forwarding needs `AllowTcpForwarding` in sshd;
 - Port forwards bind loopback only and never `0.0.0.0`;
-- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished; both `0.6.0-next.2` publish-workflow attempts failed at npm 12 pack-JSON parsing and no npm release was made. `0.6.0-next.3` includes the compatibility fix and passes local `verify` and `pack:check`, but remote publish CI is still pending; it remains unpublished and is not GA.
+- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished. The `0.6.0-next.2` publish-workflow attempts failed at npm 12 pack-JSON parsing; next.3 contains that compatibility fix. Its GitHub publish workflow passed all gates through dist-tag derivation, but npm publish was rejected with registry E404; next.3 remains unpublished and is not GA.
 
 ---
 

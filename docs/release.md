@@ -10,11 +10,12 @@
 | `0.6.0-next.0` | 未发布 | tag `v0.6.0-next.0` 已推，`publish.yml` 在 `npm ci` 因 EALLOWREMOTE 失败；不改写已推 tag |
 | `0.6.0-next.1` | 未发布 | tag `v0.6.0-next.1` 已推；Ubuntu / Node 24 的 `npm run verify` 在四个 `-R` 转发测试超时，未执行发布；根因及修复记录见 CHANGELOG next.2 |
 | `0.6.0-next.2` | 未发布，CI 失败 | tag 已推；`publish.yml` 两次都在 `npm run verify` 的 `npm pack --dry-run --json` 解析处失败；发布步骤未执行，`latest` 仍为 0.4.1 |
-| `0.6.0-next.3` | 候选，待远端发布 CI | 已兼容 npm ≤11 数组与 npm 12 包名键控对象两种 pack JSON；本地 `verify` 与 `pack:check` 通过，远端发布 CI 待验证；尚未发布 |
+| `0.6.0-next.3` | 未发布，npm registry 拒绝 | tag 已推；GitHub publish workflow 从 `npm ci` 到 dist-tag 推导的门禁均通过；`npm publish` 收到 E404 `Not found or you do not have permission to access it`，next.3 未发布，npm dist-tags 仍仅 `latest: 0.4.1` |
 | `0.6.0` | 正式版 | 验收通过后发 `latest` |
 
 - `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。npm 上现有版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`。
-- **发布 verify 的 npm 输出格式必须兼容**：`publish.yml` 安装 `npm@latest`（next.2 失败时为 npm 12），而 `npm pack --dry-run --json` 在 npm 12 返回包名键控对象；npm ≤11 返回数组。`scripts/verify.mjs` 只按数组解析时，会在读到 `undefined.files` 时抛出 `TypeError`，导致 verify 阶段失败。`v0.6.0-next.2` 的 workflow 两次均在该步骤失败、没有执行 publish，npm `latest` 仍为 0.4.1；这是 verify 输出解析兼容问题，不是 next.1 的 `-R` 转发故障。next.3 已包含兼容两种形状的修复，root 报告本地 `npm run verify` 与 `npm run pack:check` 通过；远端发布 CI 仍需确认，不能提前记录发布成功。
+- **next.3 当前结果**：tag 已推。GitHub publish workflow 的 `npm ci`、`npm run verify`、tag/version 校验、`pack:check` 与 dist-tag 推导均通过；最终 `npm publish` 被 npm registry 拒绝，错误为 E404 `Not found or you do not have permission to access it`。这只能确认 registry denial，不能单凭该响应断定具体配置原因。核对结果：`npm view` 只列 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅 `latest: 0.4.1`；`npm owner ls @looooong/dsh-ssh` 报维护者 `looooong`；本环境 `npm whoami` 为 E401，没有已认证 npm 账号。next.3 未发布、`latest` 未改变。代码与测试修复已完成，另一个使用 `npm@latest` 的 Ubuntu / Node 24 诊断运行 verify 通过。Trusted Publishing、账号或权限配置仍需核查，也可走 staged publishing 并由用户在浏览器审批；当前候选版本保持 next.3，不升 next.4。
+- **发布 verify 的 npm 输出格式必须兼容**：`publish.yml` 安装 `npm@latest`（next.2 失败时为 npm 12），而 `npm pack --dry-run --json` 在 npm 12 返回包名键控对象；npm ≤11 返回数组。next.2 的 workflow 两次均在该解析步骤失败、没有执行 publish，npm `latest` 仍为 0.4.1；这是 verify 输出解析兼容问题，不是 next.1 的 `-R` 转发故障。next.3 已包含对两种形状的兼容修复；本地 verify / pack:check 以及使用 `npm@latest` 的 Ubuntu / Node 24 诊断 verify 均通过。发布 workflow 的所有发布前门禁也通过，但 npm registry 在最后的 publish 步骤返回 E404；不得把该结果写成成功发布，具体拒绝配置原因尚未确定。
 - **锁文件必须指向 `registry.npmjs.org`**：`v0.6.0-next.0` 的 `npm ci` 就是因为 8 条 `resolved` 写着 `registry.npmmirror.com` 被托管运行器以 EALLOWREMOTE 拒绝。发布前 grep 一次 `package-lock.json`：`npmmirror` 出现次数必须是 0。本机 `.npmrc` 若把 registry 指向镜像，重跑 `npm install` 会把主机名改回去——要装依赖就临时用 `--registry=https://registry.npmjs.org`，或装完重新检查并只改 hostname。
 - `.github/workflows/publish.yml` 由**任何** `v*` tag 触发，dist-tag 由版本自动推导（见 §5）：版本里带 `-` 预发布段的走它自己的频道（`0.6.0-next.0` → `next`），只有纯 `X.Y.Z` 才写 `latest`。所以推预发布 tag **不会**把 `latest` 指到预发布上；万一首个预发布标识拿不到可用频道（纯数字，或字面就是 `latest`），回退到 `next` 而不是 `latest`。
 - 版本号只在 `package.json` 改，别的文件不写版本。`package-lock.json` 顶层的 `version` 由 npm 自己维护，包版本变了它可能滞后；实测（2026-11-30，临时目录里用当前 `package.json` + 旧锁文件跑 `npm ci --dry-run`）`npm ci` 不校验这个字段，退出码 0。要让锁文件跟上就跑一次 `npm install`，不为版本号单独手改它。
@@ -124,5 +125,5 @@ npm run e2e:bridge -- --host <host-a> --cancel
 ## 8. 发布说明
 
 - GitHub Release 直接使用 `CHANGELOG.md` 对应段落，不另写一套。
-- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。候选发布成功前，两份 README 必须明确标记为未发布；next.2 两次在 npm 12 pack JSON 解析处失败、未发布，`latest` 仍为 0.4.1；next.3 已包含 npm 12 兼容修复且本地 `verify`、`pack:check` 通过，尚待远端发布 CI 验证与 npm 发布。
+- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。当前 next.3 tag 已推，发布 workflow 的发布前门禁至 dist-tag 推导通过，但 npm publish 被 registry 以 E404 拒绝；next.3 未发布，npm 只列 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅 `latest: 0.4.1`。本环境 `npm whoami` 返回 E401，npm owner 查询显示维护者 `looooong`；具体 Trusted Publishing / 账号 / 权限原因尚未确认。代码与测试修复已完成，Ubuntu / Node 24、`npm@latest` 的诊断 verify 通过。不得写成已发布；当前候选仍是 next.3，不升 next.4。真机验收仍需完成。
 - 发布说明里点明：真机验收覆盖的是 Linux 主机与 WSL；Docker 链路以本机容器验证为准，没有对应环境的用户不要据此推断。

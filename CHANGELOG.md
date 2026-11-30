@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.6.0-next.3（候选版本，待远端发布 CI）
+## 0.6.0-next.3（候选版本，npm 发布失败）
 
-**候选版本尚未发布到 npm**；远端发布 CI 仍待验证。next.2 的阻塞修复已在本版代码中实现：verify 同时接受 npm ≤11 的数组型和 npm 12 的包名键控对象型 `npm pack --dry-run --json` 输出，避免读取 `undefined.files`。本地 `npm run verify` 与 `npm run pack:check` 已通过；不能据此宣称远端发布 CI 已通过。npm `latest` 仍为 0.4.1，正式版仍需真机断网与长跑验收。
+**next.3 tag 已推送，但未发布到 npm。** GitHub `publish.yml` 的 `npm ci`、`npm run verify`、tag 与 `package.json` 校验、`pack:check` 及 dist-tag 推导均通过；最后的 `npm publish` 收到 registry 错误 `E404: Not found or you do not have permission to access it`。该错误只能确认 registry 拒绝了发布，尚不能据此断定具体配置原因。`npm view` 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅有 `latest: 0.4.1`；next.3 未发布，`latest` 未变。`npm owner ls @looooong/dsh-ssh` 显示维护者为 `looooong`，本环境 `npm whoami` 返回 E401，没有已认证的 npm 账号。需进一步核实 Trusted Publishing、账号或权限配置；也可按发布流程改走 staged publishing 并由用户在浏览器审批。next.3 的代码与测试修复已完成；使用 `npm@latest` 的 Ubuntu / Node 24 诊断工作流已通过 verify。当前候选仍为 next.3，不提升到 next.4。正式版仍需真机断网与长跑验收。
 
 ## 0.6.0-next.2（未发布，CI 失败）
 

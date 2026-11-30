@@ -11,7 +11,7 @@
 
 在远程机器上跑一个常驻的 dsh，本机只负责选目录、聊天、看状态。关掉本机 dsh，远程的 agent 和正在生成的回答继续跑；终端、文件、端口转发都在本机 dsh 里用。
 
-> **当前候选版本 0.6.0-next.3（待远端发布 CI）**：npm 12 的 pack JSON 兼容修复已纳入本版，本地 `npm run verify` 与 `npm run pack:check` 均通过；GitHub 发布 CI 尚待验证，因此尚未发布，`latest` 仍是 0.4.1。next.2 的两次发布尝试均在 verify 的打包输出解析处失败。真机断网与 8 小时长跑验收也尚未完成，因此不是正式版。
+> **当前候选版本 0.6.0-next.3 尚未发布到 npm**：next.3 tag 已推送，GitHub 发布工作流的安装、verify、版本校验、打包审计和 dist-tag 推导均通过，但最后的 npm 发布步骤收到 registry E404（“Not found or you do not have permission to access it”）。这只能确认 registry 拒绝了发布，具体配置原因尚未确认；需继续核查 Trusted Publishing、账号或权限，或改用 staged publishing 并由用户在浏览器审批。npm 目前仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 只有 `latest: 0.4.1`；next.3 尚未发布，`latest` 未变。next.3 的代码与测试修复已完成，使用 `npm@latest` 的 Ubuntu / Node 24 诊断 verify 已通过。真机断网与 8 小时长跑验收也尚未完成，因此不是正式版。
 >
 > 适用 DeepSeek Harness Desktop 0.2.x（本机 Node ≥ 22）。远端 dsh 版本跟随你本机已装的那一个，不需要单独挑版本。
 >
@@ -128,7 +128,7 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **注意**：`latest` 仍是 0.4.1。`0.6.0-next.3` 已包含 npm 12 pack JSON 兼容修复，本地 `verify` 与 `pack:check` 通过，但远端发布 CI 尚待验证，npm 尚未发布；next.2 的两次发布工作流均在 verify 解析 pack JSON 时失败。npm 的 `next` 频道目前不能安装 next.3。可按方式一从仓库安装。
+> **注意**：npm `latest` 仍是 0.4.1。next.3 tag 已推送且 GitHub 发布工作流门禁至 dist-tag 推导均通过，但 `npm publish` 收到 registry E404 拒绝；next.3 尚未发布。npm 仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，仅 `latest: 0.4.1`。具体权限或 Trusted Publishing 配置原因尚未确认；本环境 `npm whoami` 为 E401，需核查账号 / 权限或走 staged publishing 并由用户在浏览器审批。next.3 代码与测试修复已完成，Ubuntu / Node 24（npm@latest）诊断 verify 通过。可按方式一从仓库安装。
 
 装完**完全退出并重启** DeepSeek Harness（不是关窗口，是退出进程），侧边栏出现「SSH 远程」即成功。插件只改 profile 清单和 node_modules 链接，不碰任何远程服务器。
 
