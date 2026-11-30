@@ -11,7 +11,7 @@
 
 在远程机器上跑一个常驻的 dsh，本机只负责选目录、聊天、看状态。关掉本机 dsh，远程的 agent 和正在生成的回答继续跑；终端、文件、端口转发都在本机 dsh 里用。
 
-> **当前候选版本 0.6.0-next.2（待 CI 发布）**：npm 发布尚未完成，`latest` 仍是 0.4.1；请勿把此候选当成已发布的 `next` 版本。Linux / Node 24 诊断验证已通过，但真机断网与 8 小时长跑验收仍未完成，因此它不是正式版。
+> **当前候选版本 0.6.0-next.3（待远端发布 CI）**：npm 12 的 pack JSON 兼容修复已纳入本版，本地 `npm run verify` 与 `npm run pack:check` 均通过；GitHub 发布 CI 尚待验证，因此尚未发布，`latest` 仍是 0.4.1。next.2 的两次发布尝试均在 verify 的打包输出解析处失败。真机断网与 8 小时长跑验收也尚未完成，因此不是正式版。
 >
 > 适用 DeepSeek Harness Desktop 0.2.x（本机 Node ≥ 22）。远端 dsh 版本跟随你本机已装的那一个，不需要单独挑版本。
 >
@@ -128,7 +128,7 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **注意**：`latest` 仍是 0.4.1，0.6.0-next.2 候选版本尚待 CI 发布；发布成功前，npm 的 `next` 频道也不能安装它。可按方式一从仓库安装。
+> **注意**：`latest` 仍是 0.4.1。`0.6.0-next.3` 已包含 npm 12 pack JSON 兼容修复，本地 `verify` 与 `pack:check` 通过，但远端发布 CI 尚待验证，npm 尚未发布；next.2 的两次发布工作流均在 verify 解析 pack JSON 时失败。npm 的 `next` 频道目前不能安装 next.3。可按方式一从仓库安装。
 
 装完**完全退出并重启** DeepSeek Harness（不是关窗口，是退出进程），侧边栏出现「SSH 远程」即成功。插件只改 profile 清单和 node_modules 链接，不碰任何远程服务器。
 
@@ -246,7 +246,7 @@ dsh-ssh-install --profile desktop
 - 文本编辑上限 10 MB，预览上限 256 KiB，超过只能下载；本机编辑器只对 SSH 设备开放；
 - 终端需要远端是 POSIX shell 环境，`-R` 转发需要 sshd 允许 `AllowTcpForwarding`；
 - 端口转发只绑定回环地址，不监听 `0.0.0.0`；
-- 真机 30 秒断网与 8 小时长跑验收还没完成，0.6.0-next.2 是待发布预发布候选，不是正式版。
+- 真机 30 秒断网与 8 小时长跑验收还没完成；next.2 两次发布工作流均在 npm 12 的 pack JSON 解析处失败且未发布。next.3 已含该兼容修复且本地 `verify`、`pack:check` 通过，但远端发布 CI 尚未完成；它仍未发布，不是正式版。
 
 ---
 

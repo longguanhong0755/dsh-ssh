@@ -8,11 +8,13 @@
 |---|---|---|
 | `0.4.1` | 已发布 | `latest`（2026-11-30 核对，仍是默认安装通道） |
 | `0.6.0-next.0` | 未发布 | tag `v0.6.0-next.0` 已推，`publish.yml` 在 `npm ci` 因 EALLOWREMOTE 失败；不改写已推 tag |
-| `0.6.0-next.1` | 未发布 | tag `v0.6.0-next.1` 已推；Ubuntu / Node 24 的 `npm run verify` 在四个 `-R` 转发测试超时，未执行发布 |
-| `0.6.0-next.2` | 候选，待 CI 发布 | Linux / Node 24 诊断 verify 已通过；npm 尚未发布，`latest` 仍为 0.4.1 |
+| `0.6.0-next.1` | 未发布 | tag `v0.6.0-next.1` 已推；Ubuntu / Node 24 的 `npm run verify` 在四个 `-R` 转发测试超时，未执行发布；根因及修复记录见 CHANGELOG next.2 |
+| `0.6.0-next.2` | 未发布，CI 失败 | tag 已推；`publish.yml` 两次都在 `npm run verify` 的 `npm pack --dry-run --json` 解析处失败；发布步骤未执行，`latest` 仍为 0.4.1 |
+| `0.6.0-next.3` | 候选，待远端发布 CI | 已兼容 npm ≤11 数组与 npm 12 包名键控对象两种 pack JSON；本地 `verify` 与 `pack:check` 通过，远端发布 CI 待验证；尚未发布 |
 | `0.6.0` | 正式版 | 验收通过后发 `latest` |
 
 - `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。npm 上现有版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`。
+- **发布 verify 的 npm 输出格式必须兼容**：`publish.yml` 安装 `npm@latest`（next.2 失败时为 npm 12），而 `npm pack --dry-run --json` 在 npm 12 返回包名键控对象；npm ≤11 返回数组。`scripts/verify.mjs` 只按数组解析时，会在读到 `undefined.files` 时抛出 `TypeError`，导致 verify 阶段失败。`v0.6.0-next.2` 的 workflow 两次均在该步骤失败、没有执行 publish，npm `latest` 仍为 0.4.1；这是 verify 输出解析兼容问题，不是 next.1 的 `-R` 转发故障。next.3 已包含兼容两种形状的修复，root 报告本地 `npm run verify` 与 `npm run pack:check` 通过；远端发布 CI 仍需确认，不能提前记录发布成功。
 - **锁文件必须指向 `registry.npmjs.org`**：`v0.6.0-next.0` 的 `npm ci` 就是因为 8 条 `resolved` 写着 `registry.npmmirror.com` 被托管运行器以 EALLOWREMOTE 拒绝。发布前 grep 一次 `package-lock.json`：`npmmirror` 出现次数必须是 0。本机 `.npmrc` 若把 registry 指向镜像，重跑 `npm install` 会把主机名改回去——要装依赖就临时用 `--registry=https://registry.npmjs.org`，或装完重新检查并只改 hostname。
 - `.github/workflows/publish.yml` 由**任何** `v*` tag 触发，dist-tag 由版本自动推导（见 §5）：版本里带 `-` 预发布段的走它自己的频道（`0.6.0-next.0` → `next`），只有纯 `X.Y.Z` 才写 `latest`。所以推预发布 tag **不会**把 `latest` 指到预发布上；万一首个预发布标识拿不到可用频道（纯数字，或字面就是 `latest`），回退到 `next` 而不是 `latest`。
 - 版本号只在 `package.json` 改，别的文件不写版本。`package-lock.json` 顶层的 `version` 由 npm 自己维护，包版本变了它可能滞后；实测（2026-11-30，临时目录里用当前 `package.json` + 旧锁文件跑 `npm ci --dry-run`）`npm ci` 不校验这个字段，退出码 0。要让锁文件跟上就跑一次 `npm install`，不为版本号单独手改它。
@@ -85,7 +87,7 @@ npm run e2e:bridge -- --host <host-a> --cancel
 
 ## 5. 标记与发布（仅 root）
 
-1. 改 `package.json` 的 `version`，单字段改动。预发布用 `X.Y.Z-<channel>.N`（例如 `0.6.0-next.2`），正式版用纯 `X.Y.Z`。
+1. 改 `package.json` 的 `version`，单字段改动。预发布用 `X.Y.Z-<channel>.N`（例如 `0.6.0-next.3`），正式版用纯 `X.Y.Z`。
 2. `CHANGELOG.md` 补对应版本段与日期，写清本版修了什么、验证到哪、哪里还没验；上一版的段落保留。
 3. 提交后打 tag `v<版本>`，确认 tag 与 `package.json` 一致：
 
@@ -100,7 +102,7 @@ npm run e2e:bridge -- --host <host-a> --cancel
 6. 发布后核对 `npm view @looooong/dsh-ssh dist-tags versions`：预发布只应新增对应频道（如 `next`），`latest` 指向不变；正式版才应改 `latest`。
 7. 任何一步失败就停：保留现场、先看是哪一步红（门禁 / tag 校验 / 打包审计 / OIDC 认证 / 版本已存在）。修法分两种，别搞混：
    - 失败只是瞬时的（网络、托管服务、OIDC 抖动），**代码和锁文件都不用改** → 从 Actions 页重跑同一个 tag 的 workflow 一次。
-   - 失败需要改代码、锁文件或文档 → 那个 tag 指向的提交本身就是坏的，重跑没用（`v0.6.0-next.0` 就是这种情况）。**不改写、不删除已推 tag**，改版本号发下一个预发布（`next.1`、`next.2`…）并推新 tag；npm 上同一个版本不能被覆盖，所以也不能复用版本号。
+   - 失败需要改代码、锁文件或文档 → 那个 tag 指向的提交本身就是坏的，重跑没用（`v0.6.0-next.0` 的 registry 主机名与 `v0.6.0-next.2` 的 npm 12 pack JSON 解析都属于此类）。**不改写、不删除已推 tag**，改版本号发下一个预发布（修复 next.2 后用 `next.3`；若 next.3 打 tag 后仍需代码修复，则继续用 `next.4`）并推新 tag；npm 上同一个版本不能被覆盖，所以也不能复用版本号。
    - 两种情况都不为了让它过而放宽门禁；已经发出去的版本只按 §6 处理。
 
 ## 6. 回滚
@@ -122,5 +124,5 @@ npm run e2e:bridge -- --host <host-a> --cancel
 ## 8. 发布说明
 
 - GitHub Release 直接使用 `CHANGELOG.md` 对应段落，不另写一套。
-- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。候选发布成功前，两份 README 必须明确标记为未发布；当前 next.2 候选待 CI 发布，`latest` 仍是 0.4.1。
+- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。候选发布成功前，两份 README 必须明确标记为未发布；next.2 两次在 npm 12 pack JSON 解析处失败、未发布，`latest` 仍为 0.4.1；next.3 已包含 npm 12 兼容修复且本地 `verify`、`pack:check` 通过，尚待远端发布 CI 验证与 npm 发布。
 - 发布说明里点明：真机验收覆盖的是 Linux 主机与 WSL；Docker 链路以本机容器验证为准，没有对应环境的用户不要据此推断。

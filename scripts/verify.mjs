@@ -26,6 +26,7 @@ import { execSync, spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parsePackManifest } from './verify-pack-manifest.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -87,7 +88,8 @@ const packed = execSync('npm pack --dry-run --json', {
   encoding: 'utf8',
   stdio: ['ignore', 'pipe', 'inherit']
 })
-const manifest = JSON.parse(packed)[0]
+const packageName = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).name
+const manifest = parsePackManifest(packed, packageName)
 const forbidden = [
   /(^|\/)analysis\//u,
   /(^|\/)lib\/client\//u,
