@@ -105,7 +105,7 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 531,
+    line: 515,
     reason:
       'one-shot 50ms fallback next to requestAnimationFrame(once); the once() helper self-guards ' +
       'with an early return, so a stray fire after teardown is a no-op and cannot repeat.'
@@ -143,7 +143,7 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/35-ui-primitives.js',
-    line: 646,
+    line: 719,
     reason:
       '1500ms "copied" flash reset. The handle is intentionally not kept: the timer only calls ' +
       'setCopied(false), component unmount already drops that state, and a late fire is a no-op.'
@@ -160,14 +160,14 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 458,
+    line: 442,
     reason:
       'same pattern as line 232 for the row "view files" button: fresh node per render, listener ' +
       'goes with the row DOM, handler holds no disposable resource.'
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 463,
+    line: 447,
     reason:
       'same per-row DOM lifecycle as the view-files button: the new-task listener ' +
       'dies with its detached button and owns no timer, observer or subscription.'

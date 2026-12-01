@@ -8,6 +8,9 @@ import vm from 'node:vm'
 const here = dirname(fileURLToPath(import.meta.url))
 const read = (path) => readFileSync(join(here, '..', path), 'utf8')
 const rowDecoration = read('lib/client/86-row-decoration.js')
+const rowProjection = read('lib/client/82-row-projection.js')
+const styles = read('lib/client/30-styles.js')
+const primitives = read('lib/client/35-ui-primitives.js')
 
 test('remote workspace icons use the allocated native icon slot without changing row flow', () => {
   assert.match(rowDecoration, /const folderSlot = children\[0\]/u)
@@ -112,4 +115,89 @@ test('icon lifecycle restores native styles when a row becomes local or is detac
   restoreDetachedRowDeviceIcons([{ removedNodes: [row] }])
   assert.equal(original.style.opacity, '.5')
   assert.equal(overlays.size, 0)
+})
+
+test('row quick actions use the host glyph through one mapping in 35', () => {
+  // 35 owns kind -> glyph; 82/86 must never spell a glyph id themselves.
+  assert.match(primitives, /terminal: 'IconCodeOutlineRegular'/u)
+  assert.match(primitives, /files: 'IconFolderOpenOutlineRegular'/u)
+  assert.match(primitives, /new: 'IconNewChatOutlineRegular'/u)
+  const pathsBlock = primitives.slice(primitives.indexOf('const ROW_ACTION_ICON_PATHS ='), primitives.indexOf('Icon = function Icon'))
+  for (const kind of ['terminal', 'files', 'new']) assert.match(pathsBlock, new RegExp(`\\b${kind}: \\[`, 'u'))
+  assert.doesNotMatch(rowProjection, /dsw-icon-/u)
+  assert.doesNotMatch(rowDecoration, /dsw-icon-/u)
+  assert.doesNotMatch(rowProjection, /IconCodeOutlineRegular|IconFolderOpenOutlineRegular|IconNewChatOutlineRegular/u)
+  assert.doesNotMatch(rowDecoration, /IconCodeOutlineRegular|IconFolderOpenOutlineRegular|IconNewChatOutlineRegular/u)
+})
+
+test('all three row buttons render an icon through the native helper', () => {
+  assert.match(rowProjection, /button\.appendChild\(rowActionIconNode\(kind, 14\) \|\| rowActionFallbackIcon\(kind, 14\)\)/u)
+  assert.match(rowDecoration, /button\.appendChild\(rowActionIconNode\('terminal', 14\) \|\| rowActionFallbackIcon\('terminal'\)\)/u)
+  // the hand-drawn arrow/plus art is gone from both call sites
+  assert.doesNotMatch(rowProjection, /stroke-width', '2'/u)
+  assert.doesNotMatch(rowDecoration, /m4 17 6-6-6-6|M12 19h8/u)
+  assert.match(rowProjection, /svg\.setAttribute\('width', String\(size\)\)/u)
+  assert.match(rowProjection, /svg\.setAttribute\('data-icon', icon\.symbol\)/u)
+})
+
+test('data-icon format matches the 35 mapping and degrades without a sprite', () => {
+  const snippet = primitives.slice(primitives.indexOf('const DSH_ICON_NAMES ='), primitives.indexOf('// Loading indicator:'))
+  assert.ok(snippet.includes('function rowActionIcon'), 'snippet must contain the helper')
+  const derive = (dshUI) => vm.runInNewContext(`${snippet}\n({ rowActionIcon })`, { DshUI: dshUI })
+  // No primitives package: the id is derived from the same table.
+  const bare = derive(null)
+  assert.equal(bare.rowActionIcon('terminal').symbol, 'dsw-icon-code-outline-regular')
+  assert.equal(bare.rowActionIcon('files').symbol, 'dsw-icon-folder-open-outline-regular')
+  assert.equal(bare.rowActionIcon('new').symbol, 'dsw-icon-new-chat-outline-regular')
+  assert.equal(bare.rowActionIcon('nope'), null)
+  // The host component is authoritative when it can be called.
+  const fakeDshUI = { IconCodeOutlineRegular: () => ({ props: { 'data-icon': 'dsw-icon-code-outline-medium' } }) }
+  assert.equal(derive(fakeDshUI).rowActionIcon('terminal').symbol, 'dsw-icon-code-outline-medium')
+  // A dangling symbol never blanks the button: the artwork travels with it.
+  assert.ok(bare.rowActionIcon('terminal').paths.length > 0)
+  assert.ok(bare.rowActionIcon('files').paths.length > 0)
+  assert.ok(bare.rowActionIcon('new').paths.length > 0)
+})
+
+test('the glyph id is resolved once per action, never per row', () => {
+  const snippet = primitives.slice(primitives.indexOf('const DSH_ICON_NAMES ='), primitives.indexOf('// Loading indicator:'))
+  let calls = 0
+  const counting = { IconCodeOutlineRegular: () => { calls += 1; return { props: { 'data-icon': 'dsw-icon-code-outline-regular' } } } }
+  const { rowActionIcon } = vm.runInNewContext(`${snippet}\n({ rowActionIcon })`, { DshUI: counting })
+  // A long sidebar decorates row after row with the same three actions.
+  for (let i = 0; i < 50; i += 1) {
+    assert.equal(rowActionIcon('terminal').symbol, 'dsw-icon-code-outline-regular')
+    assert.equal(rowActionIcon('files').symbol, 'dsw-icon-folder-open-outline-regular')
+  }
+  assert.equal(calls, 1, 'the host component must be entered once, not once per row')
+})
+
+test('row quick action styling matches the native iconButton metrics', () => {
+  const block = styles.slice(styles.indexOf('.dsh-ssh-row-actions{'), styles.indexOf('.dsh-ssh-files{'))
+  assert.match(block, /\.dsh-ssh-row-actions\{display:inline-flex;flex:none;align-items:center;height:20px;gap:13px;/u)
+  assert.match(block, /\.dsh-ssh-row-btn\{display:inline-flex;flex:none;align-items:center;justify-content:center;width:24px;height:24px;margin:-4px;padding:0;border:none;border-radius:var\(--dsw-radius-xs\);background:transparent;color:var\(--dsw-alias-label-tertiary\);cursor:pointer\}/u)
+  assert.match(block, /@media \(hover:hover\)\{\.dsh-ssh-row-btn:hover\{color:var\(--dsw-alias-label-primary\)\}\}/u)
+  assert.doesNotMatch(block, /\.dsh-ssh-row-btn:hover\{[^}]*background/u)
+  assert.match(block, /\.dsh-ssh-row-btn:focus-visible\{outline:2px solid var\(--dsw-alias-state-business-primary\);outline-offset:-2px\}/u)
+  // the row's own element gap is a different concern and stays 8px
+  assert.match(styles, /\[data-dsh-ssh-row\]\{gap:8px!important\}/u)
+})
+
+test('the native terminal glyph is scoped to the row table, not the global icon map', () => {
+  // A.5 keeps `terminal` on the hand-drawn art for the four unrelated callers
+  // (panel device menu, device detail button/menu, new-task menu); a global
+  // mapping here would silently repaint all of them.
+  const globalBlock = primitives.slice(primitives.indexOf('const DSH_ICON_NAMES ='), primitives.indexOf('const ROW_ACTION_GLYPHS ='))
+  assert.doesNotMatch(globalBlock, /\bterminal:/u)
+  assert.match(primitives, /const ROW_ACTION_GLYPHS = \{\s+terminal: 'IconCodeOutlineRegular',\s+files: 'IconFolderOpenOutlineRegular',\s+new: 'IconNewChatOutlineRegular'\s+\}/u)
+})
+
+test('rowActionIcon resolves the terminal glyph from the row table only', () => {
+  const snippet = primitives.slice(primitives.indexOf('const DSH_ICON_NAMES ='), primitives.indexOf('// Loading indicator:'))
+  const { rowActionIcon, ROW_ACTION_GLYPHS } = vm.runInNewContext(`${snippet}\n({ rowActionIcon, ROW_ACTION_GLYPHS })`, { DshUI: null })
+  assert.equal(ROW_ACTION_GLYPHS.terminal, 'IconCodeOutlineRegular')
+  const icon = rowActionIcon('terminal')
+  assert.deepEqual(Object.keys(icon).sort(), ['paths', 'symbol'])
+  assert.match(icon.symbol, /^dsw-icon-code(?:-[a-z]+)*-regular$/u)
+  assert.ok(icon.paths.length > 0)
 })
