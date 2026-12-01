@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0-next.4（候选版本）
+
+- 侧栏远程工作区现在按设备类型显示图标：SSH 为云朵、WSL 为显示器、Docker 为盒子；本地工作区仍显示原文件夹图标。图标叠加在原生图标槽内，不改变行布局或交互；插件卸载、远程行移除或转成本地行时会清理装饰。若槽内不是且仅不是一个原生 SVG，则跳过替换，避免遮挡未知图标。
+- 新增 `test/0.6.0-remote-row-icon.test.mjs`，覆盖本地行隔离、图标类型及假 DOM 生命周期清理。
+- 门禁快照：`npm run build:client`、`node --check lib/client.js`、`npm run styles` 与 `npm run verify` 均通过；verify 为 **1684 通过 / 0 失败 / 1 跳过**。客户端 bundle **1,121,193 B**（上限 **1,258,291 B**）。
+- npm `latest` 仍为 **0.4.1**；**0.6.0-next.3 从未发布**，next.4 当前也只是候选，未声称已发布。SSH 真机验收（断网恢复与长跑）仍待完成。
+
 ## 0.6.0-next.3（候选版本，npm 发布失败）
 
 **next.3 tag 已推送，但未发布到 npm。** GitHub `publish.yml` 的 `npm ci`、`npm run verify`、tag 与 `package.json` 校验、`pack:check` 及 dist-tag 推导均通过；最后的 `npm publish` 收到 registry 错误 `E404: Not found or you do not have permission to access it`。该错误只能确认 registry 拒绝了发布，尚不能据此断定具体配置原因。`npm view` 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅有 `latest: 0.4.1`；next.3 未发布，`latest` 未变。`npm owner ls @looooong/dsh-ssh` 显示维护者为 `looooong`，本环境 `npm whoami` 返回 E401，没有已认证的 npm 账号。需进一步核实 Trusted Publishing、账号或权限配置；也可按发布流程改走 staged publishing 并由用户在浏览器审批。next.3 的代码与测试修复已完成；使用 `npm@latest` 的 Ubuntu / Node 24 诊断工作流已通过 verify。当前候选仍为 next.3，不提升到 next.4。正式版仍需真机断网与长跑验收。
