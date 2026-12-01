@@ -7,7 +7,7 @@
 - 宿主没有终端字形，行内改用它的 code 字形。该映射只服务侧栏行：`terminal` 仍是 A.5 的手绘缺口，面板与设备详情里的终端图标保持手绘不变。
 - 修复：桥接器在远程 runtime 重启、tail 重放时把本地 step 编号写回绕（或跳号），导致 anchor 会话日志被判 corrupt、历史打不开。同一 turn 内的 step 现在恒为「水位+1」，既不回退也不留空档。真实损坏样本里 turn 18 写入了 **2098** 个 `step/start`，而实际只有 **135** 个 step。
 - 新增 `test/0.6.0-remote-row-icon.test.mjs`（本地行隔离、图标类型、假 DOM 生命周期清理、字形单源与降级、原生度量）与 `test/bridge-step-monotonic.test.mjs`（回绕与跳号两种场景）。
-- 门禁快照：`npm run build:client`、`node --check lib/client.js`、`npm run styles` 通过；`npm test` **1692 通过 / 0 失败 / 1 跳过**（另有 2 条 `0.6.0-sandbox-harness` 在本机 DSH 运行时会因真家目录被改写而红，与本版改动无关，已用干净工作树对照确认）。客户端 bundle **1,124,439 B**（上限 **1,258,291 B**）。
+- 门禁快照：`npm run build:client`、`node --check lib/client.js`、`npm run styles` 通过；`npm test` **1694 项 / 1691 通过 / 1 跳过**，另有 2 条 `0.6.0-sandbox-harness` 红（本机 DSH 运行时会每约 5 秒重写真家目录的 `bridge.json`、`state.json`，测试的真环境快照因此抖动；已用 `git stash` 在干净工作树上复现同一批失败确认与本版改动无关，具体是哪几条会随运行时刻变化）。客户端 bundle **1,124,439 B**（上限 **1,258,291 B**）。
 - npm `latest` 仍为 **0.4.1**；**0.6.0-next.3 从未发布**，next.4 当前也只是候选，未声称已发布。SSH 真机验收（断网恢复与长跑）仍待完成。
 
 ## 0.6.0-next.3（候选版本，npm 发布失败）
