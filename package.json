@@ -18,8 +18,8 @@
     "access": "public"
   },
   "bin": {
-    "dsh-ssh-install": "./bin/install.mjs",
-    "dsh-ssh-uninstall": "./bin/uninstall.mjs"
+    "dsh-ssh-install": "bin/install.mjs",
+    "dsh-ssh-uninstall": "bin/uninstall.mjs"
   },
   "scripts": {
     "check": "node scripts/check.mjs",
