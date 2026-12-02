@@ -52,7 +52,7 @@ const HOSTILE_PAYLOADS = [
   'echo $(id) `id` ${HOME} $((1+2))',
   'echo "; rm -rf /; echo "pwned"; echo \'',
   'echo \\backslash\\ | cat & sleep 0',
-  'echo ünïcode �?中文 �?🙂',
+  'echo ünïcode — 中文 … 🙂',
   'echo "trailing newline"\n'
 ]
 
