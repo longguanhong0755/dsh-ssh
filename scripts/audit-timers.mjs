@@ -146,7 +146,7 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/35-ui-primitives.js',
-    line: 719,
+    line: 744,
     reason:
       '1500ms "copied" flash reset. The handle is intentionally not kept: the timer only calls ' +
       'setCopied(false), component unmount already drops that state, and a late fire is a no-op.'

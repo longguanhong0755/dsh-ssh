@@ -83,7 +83,7 @@ The answer is generated remotely and appears locally word by word, as smooth as 
 - **Remote terminal**: a terminal tab from the workspace row or sidebar, with vim support. An SSH blip keeps the screen and pending keystrokes, and the session resumes; a page refresh restores the screen.
 - **Files page**: browse, preview, upload, download and edit text in place. A save reports either "not executed" or "unknown"; an unknown result is never retried blindly and asks you to check the remote side first.
 - **Port forwarding**: `-L` / `-R` rules per device, loopback only; optional autostart restores only the rules that were really running.
-- **Quick connect**: `Ctrl/Cmd + Shift + P` searches devices, workspaces, forwards and common commands, and remembers recent picks.
+- **Quick connect**: opened from the search icon in the sidebar title row; it searches devices, workspaces, forwards and common commands, and remembers recent picks. The command is `sshRemote.quickConnect` in the command palette and **ships with no default keybinding** (bind it in the DSH shortcut settings if you want one).
 - **Import and multiple routes**: search, preview and multi-select from `~/.ssh/config`; one device can keep several address/account routes and fail over in order.
 - **Native integration**: sidebar title, hover, copy and aria all carry the remote path; the workspace menu is a native menu, and native rename and delete still work.
 - **Errors and diagnostics**: connection failures carry a stage and a next action; diagnostics read environment, runtime, service, fingerprint and recent logs without writing anything.
@@ -95,7 +95,7 @@ The answer is generated remotely and appears locally word by word, as smooth as 
 
 | | |
 |---|---|
-| Targets | SSH (password / private key), WSL distributions on Windows, local Docker containers |
+| Targets | SSH (password / private key / ssh-agent), WSL distributions on Windows, local Docker containers |
 | Add a device | Connection wizard: test before save, fingerprint confirmation, SSH config import |
 | Create a workspace | One form: name, device, folder; native dialog locally, embedded browser remotely |
 | Native integration | Remote workspaces projected into the native sidebar with "device · directory" title, native hover / copy / menu / rename |
@@ -150,7 +150,7 @@ The "SSH Remote" panel manages devices only; workspaces are created in the main 
 
 ### SSH devices
 
-- The remote target needs Linux and password or private-key login. Windows is not supported as an SSH target; use its WSL distribution or a container instead.
+- The remote target needs Linux and password, private-key or ssh-agent login. Windows is not supported as an SSH target; use its WSL distribution or a container instead.
 - The remote Node must satisfy the local dsh's `engines` requirement (current dsh builds ask for 24.9+; when the local version cannot be read, 24.9 is used). If it is older, the plugin can install a portable Node; the host also needs npm registry access, or use "download locally and upload".
 - The host fingerprint is remembered after the first confirmation; a changed fingerprint refuses to connect.
 
@@ -239,7 +239,7 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 
 - The remote target needs Linux, a Node that satisfies the local dsh's `engines` requirement (currently 24.9+, or permission to install the portable Node) and npm registry access or a local upload;
 - Windows is not supported as an SSH target; WSL is visible only on Windows;
-- The UI offers password and private-key login only; there is no ssh-agent option;
+- Login is password, private key (with passphrase), or ssh-agent. Agent auth uses the `SSH_AUTH_SOCK` of the **local DSH process** (`\\.\pipe\openssh-ssh-agent`-style named pipe on Windows): the plugin only borrows a signature from the key already loaded in the agent, and never reads or stores the key or passphrase. When `SSH_AUTH_SOCK` is unset it does not degrade to a password retry — it reports `ssh-agent-unavailable` and tells you to start the agent and run `ssh-add`. **Agent forwarding (`-A`) is not supported**; the agent only authenticates the local-to-remote hop;
 - The first prompt in a session pays one cold runner boot (4-5 s); an idle workspace prewarms the next turn, so follow-ups are effectively immediate. A warm runner holds about 200 MB RSS on the target and only the two most recently used workspaces stay warm; the rest cold-start;
 - No local mirror of remote files — the agent and tools run inside the target;
 - Text editing is capped at 10 MB and preview at 256 KiB; anything larger is download-only. The local editor is SSH-only;

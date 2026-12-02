@@ -63,7 +63,27 @@ test('package.json keeps e2e scripts and excludes analysis/test from the tarball
   const pkg = JSON.parse(read('package.json'))
   assert.ok(pkg.scripts['pack:check'], 'pack:check script must exist')
   assert.ok(pkg.scripts['e2e:live'] && pkg.scripts['e2e:bridge'] && pkg.scripts['e2e:lock'])
-  assert.ok(pkg.files.includes('scripts'), 'helper scripts ship with the plugin')
+  // Only the read-only recovery tools a user is told to run from the installed
+  // package ship (`npm run scan` / `doctor` / `repack`, see README's
+  // troubleshooting section). The build, gate and e2e harnesses are dev-only:
+  // nothing under `lib/`, `bin/` or the client imports them, and the whole
+  // `scripts/` tree was ~500 KB of the tarball.
+  const shipped = pkg.files.filter((entry) => entry.startsWith('scripts/'))
+  for (const script of ['scripts/session-scan.mjs', 'scripts/anchor-doctor.mjs', 'scripts/anchor-repack.mjs']) {
+    assert.ok(shipped.includes(script), `${script} must ship: the README tells users to run it`)
+  }
+  // A shipped script must carry its relative imports, or the tarball copy is
+  // unloadable the moment a user runs it.
+  for (const script of shipped) {
+    for (const [, target] of read(script).matchAll(/from\s+['"]\.\/([A-Za-z0-9._-]+\.mjs)['"]/gu)) {
+      assert.ok(shipped.includes(`scripts/${target}`), `${script} imports ./${target}, which must ship too`)
+    }
+  }
+  // No dev-only tooling, and no blanket `scripts` entry that would let one back in.
+  assert.ok(!pkg.files.some((entry) => entry === 'scripts'), 'dev-only scripts/ must not ship wholesale')
+  for (const devOnly of ['scripts/build-client.mjs', 'scripts/verify.mjs', 'scripts/sandbox.mjs', 'scripts/e2e-fake-ssh.mjs']) {
+    assert.ok(!shipped.includes(devOnly), `${devOnly} is dev-only and must not ship`)
+  }
   assert.ok(pkg.files.includes('!lib/client'), 'client parts must never ship')
   assert.ok(!pkg.files.some((entry) => entry.startsWith('analysis')), 'analysis/ must not ship')
   assert.ok(!pkg.files.some((entry) => entry.startsWith('test')), 'test/ must not ship')

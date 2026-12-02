@@ -23,7 +23,7 @@
 | B-28 | 目录选择器路径输入语义统一 | 输入绝对路径、`~`、相对路径或搜索词时行为可预期，不再「有时跳转、有时搜索」 | 四分支：绝对/`~`/相对=导航，纯词=搜索；`lib/client/62-remote-browser.js`、`80-local-folder-browser.js` 共用规则；测试覆盖 `~` 展开、`..` 消解、Windows 反斜杠 | 两个选择器历史行为不同，统一后老习惯会变；盘符、UNC 等边界要补测试 | P2 | Qoder 逆向 §9 |
 | B-29 | 锚点目录自愈（手机桥接） | 锚点目录被外部删除后，手机侧不再只收到 `INVALID_PARAMS`，能自动恢复或给出可操作提示 | 评估「锚点自愈」：挂接/启动时发现锚点缺失就重建目录并重新投影；先做最小方案，不自动删用户数据。落点 `lib/native.js`、`lib/bridge/sessions.js` | 自动重建可能掩盖真实删除意图；要防重复投影；需要真机确认 agents-anywhere 侧表现 | P2 | M7c R3 |
 | B-30 | 手机端项目名显示不一致 | 记录已知限制，避免把上游 agents-anywhere 的显示问题误判成插件 bug | AA 项目列表用可读 `title`，会话分组/通知却按 CWD 末段（锚点目录 `ws-<id>`）命名；插件侧改不了，只能提上游 AA 加项目名/分组字段，或等其修复 | 依赖上游排期；AA 改之前手机两处可能一直一处显示项目名、一处显示 `ws-...` | P3（上游依赖） | M7c R1 |
-| B-33 | SSH agent 登录入口 | 用 ssh-agent 的用户不必把私钥口令交给插件保存 | 新建/编辑连接增加「使用 ssh-agent」认证类型；`lib/ssh.js` 已能把 `SSH_AUTH_SOCK` 传给 ssh2，补 store 字段、表单与错误码即可 | 需要确认 Windows/macOS 的 agent socket 差异；agent 不可用时要有明确提示，不能退化成密码重试 | P2 | 0.5.0 README 限制 |
+| B-33 | SSH agent 登录入口 | 【已完成·条目不成立】条目点名的三件「待补」在仓库里都已存在：store 字段（`lib/store.js:567` 的 `authKind` 接受 `'agent'`，`:575-576` 落成 `auth: { kind: 'agent' }`）、表单（`lib/client/52-hosts-pane.js:180` 的「使用 ssh-agent」选项、`:187-188` 的说明、`lib/client/69-dialog-body.js:311-313` 的按钮，文案在 `50-settings-section.js:6-11` 中英成对）、错误码（`lib/errors.js:33` 的 `ssh-agent-unavailable` + `:322` 的 PATTERN，`lib/ssh.js:117` 抛出、`:516-520` 读 `SSH_AUTH_SOCK`，阶段 `ssh/auth` 与动作 `edit-credentials` 也已配好）。0.6.0 W1（`afd8e5b`）与 W7-2（`57ec020`）已交付并在 `docs/0.6.0-acceptance.md:167` 记「支持 ssh-agent 登录（`auth.kind='agent'`）」 | 无需再做（原「补 store 字段、表单与错误码即可」的前提已不成立） | 原条目担心的两点已覆盖：agent 不可用时抛 `ssh-agent-unavailable` 并给 `edit-credentials` 动作，不会退化成密码重试；Windows 命名管道 `\\.\pipe\openssh-ssh-agent` 由 `SSH_AUTH_SOCK` 间接支持，README 已写明 | P2 | 0.5.0 README 限制 |
 
 ## 二、工程与发布治理
 

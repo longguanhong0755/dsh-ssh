@@ -138,10 +138,13 @@ test('api() 的失败形状没变：code / reason / hint / retryable 照旧', ()
   assert.match(API_FN, /failure\.hint = \(document\.documentElement\.lang \|\| ''\)/u)
   assert.match(API_FN, /failure\.retryable = data\?\.retryable/u)
   // The whitelist is complete: nothing else is copied onto the failure.
+  // `rawMessage` is the one addition (0.6.0 W5): the message may be rewritten
+  // into English for an English UI, so the sentence the Host actually sent is
+  // kept beside it. It is set only when that rewrite happened.
   const assigned = [...API_FN.matchAll(/failure\.([A-Za-z_$][\w$]*)\s*=/gu)].map((match) => match[1])
   assert.deepEqual(
     [...new Set(assigned)].sort(),
-    ['causeCode', 'code', 'hint', 'hop', 'hopDevice', 'reason', 'retryable'],
+    ['causeCode', 'code', 'hint', 'hop', 'hopDevice', 'rawMessage', 'reason', 'retryable'],
     'api() copies only the documented failure fields'
   )
 })
