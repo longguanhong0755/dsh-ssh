@@ -12,13 +12,16 @@
 //   * every other `lib/**/*.js` -- the host half, where a leaked interval keeps a
 //     Node process (and an SSH pool) alive after the plugin unloads.
 //
-// The three rules (all matched per file, no data-flow analysis)
+// The four rules (all matched per file, no data-flow analysis)
 //   1. `setInterval(...)` / `setTimeout(...)` must have their return value
 //      captured (assigned to a variable/property, returned, or pushed) AND the
 //      file must call the matching `clearInterval(` / `clearTimeout(`.
-//   2. `new MutationObserver(...)` / `ResizeObserver` / `IntersectionObserver`
+//   2. `requestAnimationFrame(...)` is the same shape for the frame queue: the
+//      id must be captured and the file must call `cancelAnimationFrame(`. A
+//      frame requested just before teardown still runs its callback.
+//   3. `new MutationObserver(...)` / `ResizeObserver` / `IntersectionObserver`
 //      require a `.disconnect()` somewhere in the same file.
-//   3. every `addEventListener('name', ...)` needs a `removeEventListener('name'`
+//   4. every `addEventListener('name', ...)` needs a `removeEventListener('name'`
 //      in the same file, matched by event name.
 //
 // Deliberate escapes, all narrow and reasoned (WHITELIST below)
@@ -105,14 +108,14 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 515,
+    line: 528,
     reason:
       'one-shot 50ms fallback next to requestAnimationFrame(once); the once() helper self-guards ' +
       'with an early return, so a stray fire after teardown is a no-op and cannot repeat.'
   },
   {
     file: 'lib/client/87-hover-patch.js',
-    line: 863,
+    line: 867,
     reason:
       'one-shot 0ms defer that re-runs a hover attach on the next macrotask; the scheduled work ' +
       'is idempotent and re-reads live DOM state, so running after teardown is benign.'
@@ -197,6 +200,8 @@ const ARTIFACT_ALLOWED = new Set([
 
 const TIMER_WITH_NAME = /(?:\b(?:window|globalThis)\s*\.\s*)?\b(setInterval|setTimeout)\s*\(/gu
 const CLEAR_FOR = { setInterval: /clearInterval\s*\(/u, setTimeout: /clearTimeout\s*\(/u }
+const FRAME_REQUEST = /(?:\b(?:window|globalThis)\s*\.\s*)?\brequestAnimationFrame\s*\(/gu
+const FRAME_CANCEL = /cancelAnimationFrame\s*\(/u
 const OBSERVER_NEW = /\bnew\s+(MutationObserver|ResizeObserver|IntersectionObserver)\s*\(/gu
 const DISCONNECT = /\.disconnect\s*\(/u
 const ADD_LISTENER = /\.addEventListener\s*\(\s*(['"])([^'"]+)\1/gu
@@ -220,65 +225,273 @@ const CAPTURED_FORMS = [
   /^\S+\.(?:push|add|set)\s*\(/u // timers.push(...), liveTimers.add(...)
 ]
 
-/** Mask comments so prose mentioning `setTimeout` never reads as a call site. */
-function maskComments(text) {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//gu, (comment) => comment.replace(/[^\n]/gu, ' '))
-    .replace(/(^|[^:])\/\/[^\n]*/gu, (match, prefix) => prefix + ' '.repeat(match.length - prefix.length))
+/**
+ * Tokens after which a `/` opens a regular expression literal rather than a
+ * division. Same table and reasoning as `scanMultilineLiteral` in
+ * scripts/build-client.mjs: `)` and `]` are operands (division), while `}` is
+ * read as the end of a block, the more common case in this codebase.
+ */
+const REGEX_AFTER = new Set([
+  '(', '[', '{', '}', ';', ',', ':', '?', '!', '&', '|',
+  '=', '+', '-', '*', '/', '%', '^', '~', '<', '>', '=>'
+])
+
+/** Keywords after which a `/` opens a regular expression literal. */
+const REGEX_AFTER_WORD = new Set([
+  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
+  'throw', 'case', 'do', 'else', 'yield', 'await'
+])
+
+/** Whether a `/` seen right after `token` can begin a regex literal. */
+function regexCanStart(token) {
+  return token === '' || REGEX_AFTER.has(token) || REGEX_AFTER_WORD.has(token)
 }
 
 /**
- * Mask string and template literals, keeping newlines so line numbers stay put.
+ * One pass over the source that classifies every byte as code, comment,
+ * string/template or regex, and returns the two views the rules need:
  *
- * `lib/preflight.js` builds a *remote* shell command whose text embeds
- * `r.setTimeout(8000, ...)`: that is Node code running on the far side of an SSH
- * connection, not a local timer, and the same applies to `lib/remote/deploy.js`.
- * Without this the gate would demand clearTimeout for a timer this process never
- * created -- an unfixable finding, which is the fastest way to get a gate muted.
+ *   * `prose` -- comments blanked, literals intact. Event names have to survive
+ *     for the listener rule: `addEventListener('focusin')` is matched by name.
+ *   * `code`  -- comments *and* literals blanked. A `setTimeout` spelled inside a
+ *     remote-command template (lib/preflight.js, lib/remote/deploy.js) is Node
+ *     code running on the far side of an SSH connection, not a timer this
+ *     process creates; demanding a clearTimeout for it would be an unfixable
+ *     finding, which is the fastest way to get a gate muted.
+ *
+ * Masking used to be two independent regex passes (comments, then strings), and
+ * whichever ran first the other one's syntax could forge it. A `'//'` inside a
+ * real string -- 87-hover-patch.js builds a terminal address with one -- read as
+ * a line comment, which blanked the closing quote, left the string open and
+ * blinded every rule for the rest of the file; running strings first instead
+ * lets an apostrophe in prose ("don't", "client's") do the same. A single
+ * scanner cannot be forged from either side, because it never looks at a `//` or
+ * a quote out of context.
+ *
+ * Both outputs are the same length as `source` and keep every newline, so
+ * reported line numbers and the column offsets used by the rules stay exact.
+ *
+ * Regex literals are tracked (with `[...]` classes, so a `/` inside a class does
+ * not end them) because a quote in a character class -- `/['()*]/gu` in
+ * lib/routes/files-extra.js -- otherwise opens a phantom string. A misparse of
+ * regex-versus-division is bounded to its own line: both strings and regexes are
+ * closed at an unescaped newline, which JavaScript requires anyway, so a stray
+ * quote can no longer swallow the rest of the file.
+ *
+ * @param {string} source
+ * @returns {{ prose: string, code: string }}
  */
-function maskStrings(text) {
-  let out = ''
-  let quote = null
-  let depth = 0 // `${` interpolation nesting inside a template literal
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index]
-    if (quote) {
-      if (char === '\\') {
-        out += text[index + 1] === '\n' ? ' \n' : '  '
-        index += 1
-        continue
-      }
-      if (char === quote && depth === 0) {
-        quote = null
-        out += char
-        continue
-      }
-      // Inside a template literal, `${` switches back to real code so nested
-      // calls are still recognised as code (see lib/preflight.js).
-      if (quote === '`' && char === '$' && text[index + 1] === '{') {
-        depth += 1
-        out += '${'
-        index += 1
-        continue
-      }
-      if (quote === '`' && depth > 0) {
-        if (char === '{') depth += 1
-        else if (char === '}') depth -= 1
-        out += char
-        continue
-      }
-      out += char === '\n' ? '\n' : ' '
-      continue
-    }
-    if (char === '"' || char === "'" || char === '`') {
-      quote = char
-      depth = 0
-      out += char
-      continue
-    }
-    out += char
+function maskSource(source) {
+  const prose = []
+  const code = []
+  const exprStack = [] // `${` interpolation nesting inside template literals
+  let mode = 'code' // code | line | block | single | double | template | regex
+  let regexClass = false
+  let lastToken = ''
+  let at = 0
+
+  const blank = (char) => (char === '\n' ? '\n' : ' ')
+  /** Code: visible in both views. */
+  const keep = (char) => {
+    prose.push(char)
+    code.push(char)
   }
-  return out
+  /** Comment: blanked for every rule. */
+  const hide = (char) => {
+    prose.push(blank(char))
+    code.push(blank(char))
+  }
+  /** Literal payload: prose keeps it, the code view does not. */
+  const literal = (char) => {
+    prose.push(char)
+    code.push(blank(char))
+  }
+  /** Consume `\x` inside a literal as one unit, newline included. */
+  const escapePair = () => {
+    literal(source[at])
+    if (at + 1 < source.length) literal(source[at + 1])
+    at += 2
+  }
+  const closeLiteral = (char) => {
+    keep(char)
+    mode = 'code'
+    lastToken = '<value>'
+    at += 1
+  }
+
+  while (at < source.length) {
+    const char = source[at]
+
+    if (mode === 'line') {
+      if (char === '\n') {
+        keep(char)
+        mode = 'code'
+      } else hide(char)
+      at += 1
+      continue
+    }
+    if (mode === 'block') {
+      if (char === '*' && source[at + 1] === '/') {
+        hide(char)
+        hide(source[at + 1])
+        mode = 'code'
+        at += 2
+        continue
+      }
+      hide(char)
+      at += 1
+      continue
+    }
+    if (mode === 'single' || mode === 'double') {
+      if (char === '\\') {
+        escapePair()
+        continue
+      }
+      // A quoted string cannot span a raw newline, so closing it here is what
+      // JavaScript does too -- and it keeps one stray apostrophe from blinding
+      // the rest of the file.
+      if (char === (mode === 'single' ? "'" : '"') || char === '\n') {
+        closeLiteral(char)
+        continue
+      }
+      literal(char)
+      at += 1
+      continue
+    }
+    if (mode === 'template') {
+      if (char === '\\') {
+        escapePair()
+        continue
+      }
+      if (char === '`') {
+        closeLiteral(char)
+        continue
+      }
+      // `${ ... }` is ordinary code again: lib/preflight.js interpolates real
+      // local values into remote-command text and those must stay visible.
+      if (char === '$' && source[at + 1] === '{') {
+        keep(char)
+        keep(source[at + 1])
+        exprStack.push(1)
+        mode = 'code'
+        lastToken = ''
+        at += 2
+        continue
+      }
+      literal(char)
+      at += 1
+      continue
+    }
+    if (mode === 'regex') {
+      if (char === '\\') {
+        escapePair()
+        continue
+      }
+      if (char === '\n') {
+        // Unterminated: almost certainly a division read as a regex. Recover at
+        // the line end so the misparse costs one line, not the whole file.
+        regexClass = false
+        closeLiteral(char)
+        continue
+      }
+      if (char === '[') {
+        regexClass = true
+        literal(char)
+        at += 1
+        continue
+      }
+      if (char === ']') {
+        regexClass = false
+        literal(char)
+        at += 1
+        continue
+      }
+      if (char === '/' && !regexClass) {
+        closeLiteral(char)
+        continue
+      }
+      literal(char)
+      at += 1
+      continue
+    }
+
+    // Ordinary code.
+    if (char === '\n' || char === ' ' || char === '\t' || char === '\r') {
+      keep(char)
+      at += 1
+      continue
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      keep(char)
+      mode = char === "'" ? 'single' : char === '"' ? 'double' : 'template'
+      at += 1
+      continue
+    }
+    if (char === '/') {
+      if (source[at + 1] === '/') {
+        hide(char)
+        hide(source[at + 1])
+        mode = 'line'
+        at += 2
+        continue
+      }
+      if (source[at + 1] === '*') {
+        hide(char)
+        hide(source[at + 1])
+        mode = 'block'
+        at += 2
+        continue
+      }
+      if (regexCanStart(lastToken)) {
+        keep(char)
+        mode = 'regex'
+        regexClass = false
+        at += 1
+        continue
+      }
+      keep(char)
+      lastToken = '/'
+      at += 1
+      continue
+    }
+    if (char === '=' && source[at + 1] === '>') {
+      keep(char)
+      keep(source[at + 1])
+      lastToken = '=>'
+      at += 2
+      continue
+    }
+    if (/[A-Za-z_$]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[A-Za-z0-9_$]/u.test(source[end])) end += 1
+      for (let index = at; index < end; index += 1) keep(source[index])
+      lastToken = source.slice(at, end)
+      at = end
+      continue
+    }
+    if (/[0-9]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[0-9A-Za-z_.]/u.test(source[end])) end += 1
+      for (let index = at; index < end; index += 1) keep(source[index])
+      lastToken = '<value>'
+      at = end
+      continue
+    }
+    if (exprStack.length > 0) {
+      if (char === '{') exprStack[exprStack.length - 1] += 1
+      else if (char === '}') {
+        if (exprStack[exprStack.length - 1] === 1) {
+          exprStack.pop()
+          mode = 'template'
+        } else exprStack[exprStack.length - 1] -= 1
+      }
+    }
+    keep(char)
+    lastToken = char
+    at += 1
+  }
+
+  return { prose: prose.join(''), code: code.join('') }
 }
 
 /**
@@ -313,19 +526,21 @@ export function scanSource(file, source) {
   const violations = []
   const exempt = []
   // Comments are blanked for every rule; strings only for the timer rule, so
-  // event names inside `addEventListener('focusin')` survive (see maskStrings).
-  // Order matters: comments MUST go first. An apostrophe in prose ("don't",
-  // "client's") otherwise opens a phantom string literal that swallows the rest
-  // of the file, which made this gate blind past the first such comment.
-  const lines = maskComments(source).split('\n')
-  const codeLines = maskStrings(lines.join('\n')).split('\n')
+  // event names inside `addEventListener('focusin')` survive. Both views come
+  // out of one scan (see maskSource): masking comments and strings in two
+  // independent passes let whichever ran second be forged by the other's
+  // syntax, and the gate went blind for the rest of the file.
+  const masked = maskSource(source)
+  const all = masked.prose
+  const codeAll = masked.code
+  const lines = all.split('\n')
+  const codeLines = codeAll.split('\n')
   const rawLines = source.split('\n')
-  const all = lines.join('\n')
-  const codeAll = codeLines.join('\n')
 
   // A file that never clears anything can be rejected in one pass; the per-line
   // rules below still run so every offending line is reported, not just the first.
   const hasAnyClear = /clear(?:Interval|Timeout)\s*\(/u.test(codeAll)
+  const hasFrameCancel = FRAME_CANCEL.test(codeAll)
   const hasDisconnect = DISCONNECT.test(all)
   const removedEvents = new Set()
   for (const match of all.matchAll(REMOVE_LISTENER)) removedEvents.add(match[2])
@@ -396,6 +611,26 @@ export function scanSource(file, source) {
       } else {
         report(lineNo, 'timer', kind, `return value is discarded (bare ${kind}); the handle can never be cleared`)
       }
+    }
+
+    // Same reasoning as the timer rule, for the frame queue: a pending frame
+    // fires once, but a request made just before teardown still runs its
+    // callback against a disposed module (86-row-decoration.js re-ran a fetch
+    // and wrote into detached rows). A kept handle plus a cancelAnimationFrame
+    // in the file is the disposer; a bare request can never be cancelled.
+    for (const match of codeLine.matchAll(FRAME_REQUEST)) {
+      if (codeLine[match.index - 1] === '.') continue
+      const head = codeLine.slice(0, match.index).trim()
+      const captured = CAPTURED_FORMS.some((pattern) => pattern.test(head)) || capturesAnywhere(head)
+      if (captured && hasFrameCancel) continue
+      report(
+        lineNo,
+        'frame',
+        'requestAnimationFrame',
+        captured
+          ? 'handle is kept but the file never calls cancelAnimationFrame()'
+          : 'return value is discarded (bare requestAnimationFrame); the frame can never be cancelled'
+      )
     }
 
     for (const match of line.matchAll(OBSERVER_NEW)) {
@@ -478,7 +713,7 @@ export function auditTimers({ root = repoRoot, clientDir, hostDir } = {}) {
   return { files: relPaths, violations, exempt }
 }
 
-const LABEL = { timer: 'timer', observer: 'observer', listener: 'listener' }
+const LABEL = { timer: 'timer', frame: 'frame', observer: 'observer', listener: 'listener' }
 
 export function formatFindings(violations) {
   return violations

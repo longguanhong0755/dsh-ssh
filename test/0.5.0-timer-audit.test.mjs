@@ -13,7 +13,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -125,6 +125,55 @@ test('a newly added timer is caught even when the file already clears an older o
   assert.match(violations[0].snippet, /setTimeout\(/u)
 })
 
+// A requested frame fires once, so the leak is not a repeating handle: it is the
+// callback running against a module that has already been disposed. That is what
+// installRemoteRowDecorator did -- the disposer cleared the interval, the
+// observer and the listener, but not the pending frame, so after unload the
+// callback still issued an HTTP request and wrote into detached rows.
+
+test('a bare requestAnimationFrame is reported; capturing the id and cancelling it passes', async () => {
+  const bare = await fixture({
+    '60-frame-bare.js': [
+      '// part: 60-frame-bare -- fixture',
+      'function schedule() {',
+      '  requestAnimationFrame(() => { void refresh() })',
+      '}'
+    ].join('\n')
+  })
+  assert.deepEqual(
+    bare.violations.map((item) => [item.line, item.kind, item.name]),
+    [[3, 'frame', 'requestAnimationFrame']],
+    `expected the bare frame request to be reported, got ${JSON.stringify(bare.violations)}`
+  )
+  assert.match(bare.violations[0].detail, /discarded|never be cancelled/u)
+
+  const kept = await fixture({
+    '60-frame-kept.js': [
+      '// part: 60-frame-kept -- fixture',
+      'let frame = 0',
+      'function schedule() {',
+      '  frame = requestAnimationFrame(() => { frame = 0; void refresh() })',
+      '}',
+      'function dispose() { if (frame) cancelAnimationFrame(frame) }'
+    ].join('\n')
+  })
+  assert.deepEqual(kept.violations, [])
+})
+
+test('a frame id that is kept but never cancelled is reported too', async () => {
+  const { violations } = await fixture({
+    '60-frame-half.js': [
+      '// part: 60-frame-half -- fixture',
+      'let frame = 0',
+      'function schedule() {',
+      '  frame = requestAnimationFrame(() => { void refresh() })',
+      '}'
+    ].join('\n')
+  })
+  assert.equal(violations.length, 1)
+  assert.match(violations[0].detail, /never calls cancelAnimationFrame/u)
+})
+
 test('an observer without .disconnect() is reported', async () => {
   const { violations } = await fixture({
     '60-observer.js': [
@@ -234,4 +283,192 @@ test('comments and remote-code strings do not read as call sites', () => {
   ].join('\n')
   const { violations } = scanSource('lib/client/60-prose.js', source)
   assert.deepEqual(violations, [])
+})
+
+// --- masking: neither comments nor literals may forge the other -------------
+//
+// Masking used to be two independent regex passes (comments blanked first, then
+// string literals). Whichever ran first, the other one's syntax could forge it:
+// a real `'//'` inside a string literal read as a line comment, which blanked
+// the closing quote, left the string open, and blinded every rule for the rest
+// of the file -- and that is not hypothetical, 87-hover-patch.js builds a
+// terminal address with exactly that literal, which hid two uncleaned timers
+// 40 lines below it. Running literals first instead lets an apostrophe in prose
+// do the same thing. These fixtures pin both directions: a scanner that can be
+// forged from either side reports nothing after the forged line, so each test
+// asserts a timer *below* the trap is still found.
+
+test('a string literal containing // does not blind the rest of the file', () => {
+  const source = [
+    '// part: 60-slash -- fixture',
+    'function address(hostId, cwd) {',
+    "  return PREFIX + encodeURIComponent(String(hostId)) + '//' + encodeURIComponent(String(cwd))",
+    '}',
+    'function tick() {',
+    '  setInterval(() => { void refresh() }, 1000)',
+    '}'
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-slash.js', source)
+  assert.deepEqual(
+    violations.map((item) => [item.line, item.name]),
+    [[6, 'setInterval']],
+    `the timer below the '//' literal must still be reported, got ${JSON.stringify(violations)}`
+  )
+})
+
+test('an unmatched apostrophe inside a string does not blind the rest of the file', () => {
+  const source = [
+    '// part: 60-apostrophe -- fixture',
+    `const label = "don't"`,
+    'function tick() {',
+    '  setInterval(() => { void refresh() }, 1000)',
+    '}'
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-apostrophe.js', source)
+  assert.deepEqual(
+    violations.map((item) => [item.line, item.name]),
+    [[4, 'setInterval']],
+    `the timer below the apostrophe must still be reported, got ${JSON.stringify(violations)}`
+  )
+})
+
+test('a // inside a string is not a comment: the rest of that same line is still scanned', () => {
+  const source = [
+    '// part: 60-inline -- fixture',
+    "const sep = 'a//b'; setInterval(() => { void refresh() }, 1000)"
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-inline.js', source)
+  assert.deepEqual(
+    violations.map((item) => [item.line, item.name]),
+    [[2, 'setInterval']],
+    `code after the '//' literal on the same line must still be scanned, got ${JSON.stringify(violations)}`
+  )
+})
+
+test('a quote inside a // comment does not open a string literal', () => {
+  const source = [
+    '// part: 60-quote -- fixture',
+    "// the client's retry loop is described here, apostrophe and all",
+    '/* and so is the host\'s half */',
+    'function tick() {',
+    '  setInterval(() => { void refresh() }, 1000)',
+    '}'
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-quote.js', source)
+  assert.deepEqual(
+    violations.map((item) => [item.line, item.name]),
+    [[5, 'setInterval']],
+    `the timer below the apostrophe-bearing comments must still be reported, got ${JSON.stringify(violations)}`
+  )
+})
+
+test('a timer spelled inside remote-command text stays masked', () => {
+  // Shaped like lib/preflight.js: an outer template holds the shell line, `${q(`
+  // switches back to code, and the inner template is the Node program that runs
+  // on the far side of the SSH connection. `setTimeout` there is bare (no
+  // receiver), so only the literal masking can keep it out of the findings.
+  const source = [
+    '// part: 60-remote -- fixture',
+    'const registry = String(target)',
+    'export const probe = [',
+    '  `if command -v node >/dev/null 2>&1; then node -e ${q(`setTimeout(() => done(), 8000); m.get(${JSON.stringify(registry)})`)}`,',
+    '  `else printf 000`',
+    "].join('\\n')"
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-remote.js', source)
+  assert.deepEqual(violations, [], `remote-command text must not read as a local timer, got ${JSON.stringify(violations)}`)
+})
+
+test('a timer inside a template interpolation is still local code', () => {
+  // The flip side of the test above: `${ ... }` is this process's own code, so
+  // masking must stop at the interpolation instead of swallowing the whole
+  // template (lib/preflight.js and lib/remote/deploy.js both rely on that).
+  const source = [
+    '// part: 60-interp -- fixture',
+    'export const line = `delay ${setInterval(() => { void refresh() }, 1000)} done`'
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-interp.js', source)
+  assert.deepEqual(
+    violations.map((item) => [item.line, item.name]),
+    [[2, 'setInterval']],
+    `an interpolation is code, not literal text, got ${JSON.stringify(violations)}`
+  )
+})
+
+test('event names survive masking, so the listener rule still matches by name', () => {
+  // Timers read the literal-masked view, listeners read the comment-only view.
+  // One scan produces both; collapsing them would make every event name vanish.
+  const source = [
+    '// part: 60-events -- fixture',
+    "host.addEventListener('focusin', onFocusIn)",
+    "host.addEventListener('contextmenu', onContextMenu)",
+    "host.removeEventListener('contextmenu', onContextMenu)"
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-events.js', source)
+  assert.deepEqual(violations.map((item) => [item.line, item.name]), [[2, 'focusin']])
+})
+
+test('a regex literal holding a quote or a slash does not break the scan', () => {
+  // lib/routes/files-extra.js has `/['()*]/gu`: the quote inside the character
+  // class used to open a phantom string literal. The slash inside a class must
+  // not end the regex either.
+  const source = [
+    '// part: 60-regex -- fixture',
+    "const quoted = (value) => String(value).replace(/['()*]/gu, '-')",
+    'const paths = (value) => String(value).split(/[\\\\/]+/u)',
+    'function tick() {',
+    '  setInterval(() => { void refresh() }, 1000)',
+    '}'
+  ].join('\n')
+  const { violations } = scanSource('lib/client/60-regex.js', source)
+  assert.deepEqual(
+    violations.map((item) => [item.line, item.name]),
+    [[5, 'setInterval']],
+    `the timer below the regex literals must still be reported, got ${JSON.stringify(violations)}`
+  )
+})
+
+test('no audited file ends with the scanner stuck inside a literal or comment', () => {
+  // The cheap, repo-wide form of the blindness check. Masking state that is
+  // still "inside a string" at the end of a file means every rule saw blanks for
+  // the tail of it -- which is exactly how two uncleaned timers in
+  // 87-hover-patch.js survived a green gate, and 50-panel-store.js was in the
+  // same state from a backtick at line 675. Appending a bare timer to each real
+  // file and requiring it to be reported proves the scan reached the end.
+  const probe = 'function probeTail() { setInterval(function probeTick(){}, 5) }'
+  const skip = new Set(WHOLE_FILE_WHITELIST.map((entry) => entry.file))
+  const blind = []
+  const { files } = auditTimers()
+  for (const file of files) {
+    if (skip.has(file)) continue
+    const source = readFileSync(join(repoRoot, file), 'utf8')
+    const probeLine = source.split('\n').length + 1
+    const injected = `${source}\n${probe}\n`
+    const found = scanSource(file, injected).violations.some((item) => item.line === probeLine)
+    if (!found) blind.push(file)
+  }
+  assert.deepEqual(blind, [], `the scanner is blind at the end of: ${blind.join(', ')}`)
+})
+
+test('the region that used to be blind in 87-hover-patch.js is reachable line by line', () => {
+  // The specific regression: a real `'//'` literal at line 1171 blanked the rest
+  // of the file, hiding the bare `setTimeout(show, 120)` retries ~40 lines below
+  // it. Inject a bare timer at every line from the literal to the end of the
+  // file and require each one to be reported.
+  const file = 'lib/client/87-hover-patch.js'
+  const probe = '    setInterval(function probeTick(){}, 5)'
+  const lines = readFileSync(join(repoRoot, file), 'utf8').split('\n')
+  const start = lines.findIndex((line) => line.includes("+ '//' +")) + 1
+  assert.ok(start > 0, `${file}: the '//' literal this test guards is gone -- re-point or drop this test`)
+  const excused = new Set(WHITELIST.filter((entry) => entry.file === file).map((entry) => entry.line))
+  const missed = []
+  for (let at = start; at <= lines.length; at += 1) {
+    const injected = lines.slice()
+    injected.splice(at, 0, probe)
+    const probeLine = at + 1
+    if (excused.has(probeLine)) continue
+    if (/^\s*(?:\/\*|\*)/u.test(lines[at - 1] ?? '')) continue
+    if (!scanSource(file, injected.join('\n')).violations.some((item) => item.line === probeLine)) missed.push(probeLine)
+  }
+  assert.deepEqual(missed, [], `${file}: the scanner is blind at line(s) ${missed.join(', ')}`)
 })
