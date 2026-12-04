@@ -11,7 +11,7 @@
 
 A long-running dsh lives on the remote machine; the local app only picks folders, chats and shows state. Quit the local app and the remote agent keeps working — terminals, files and port forwards all stay inside the local dsh.
 
-> **0.6.0-next.6 is the current candidate, staged for maintainer approval in the browser and not yet publicly published to npm**: it updates remote workspace sidebar icons by device type (cloud for SSH, monitor for WSL, box for Docker) while leaving local folder icons unchanged, with regression coverage for isolation and cleanup. npm `latest` remains 0.4.1; installation from the `next` channel will be available only after approval and public publication. 0.6.0-next.3 / next.4 / next.5 were never published. Real-host SSH disconnect/recovery and soak acceptance are still outstanding, so this is not a GA release.
+> **0.6.0-next.6 is publicly published on npm's `next` channel (confirmed by root on 2026-12-04)**: it updates remote workspace sidebar icons by device type (cloud for SSH, monitor for WSL, box for Docker) while leaving local folder icons unchanged, with regression coverage for isolation and cleanup. npm `next` is 0.6.0-next.6, installable with `npm i -g @looooong/dsh-ssh@next`; the default `latest` remains 0.4.1. 0.6.0-next.3 / next.4 / next.5 were never published. Real-host SSH disconnect/recovery and soak acceptance are still outstanding, so this remains a prerelease, not a GA release.
 >
 > For DeepSeek Harness Desktop 0.2.x (local Node ≥ 22). The remote dsh version follows the one installed locally; you do not pick a version per host.
 > Repository `dsh-ssh`, npm package `@looooong/dsh-ssh` (the plugin ID matches the package name).
@@ -127,7 +127,14 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **Note**: npm `latest` remains 0.4.1 and 0.6.0-next.6 is staged, awaiting maintainer approval in the browser and not yet publicly published; next.3 / next.4 / next.5 were never published. The next.6 candidate includes the remote-device sidebar icon fix, but installing from npm still installs `latest`; installation from the `next` channel will be available only after approval and public publication. To try the current candidate now, use option 1 to install from the repository. Real-host SSH disconnect/recovery and soak acceptance remain outstanding.
+> **Note**: the default npm command above still installs `latest` (0.4.1), not a prerelease. 0.6.0-next.6 is publicly published on `next` and includes the remote-device sidebar icon fix; next.3 / next.4 / next.5 were never published. To try the prerelease, explicitly select `next`:
+
+```bash
+npm i -g @looooong/dsh-ssh@next
+dsh-ssh-install --profile desktop
+```
+
+> `next` remains a prerelease, not a GA release; real-host SSH disconnect/recovery and soak acceptance are still outstanding.
 
 Then **fully quit and restart** DeepSeek Harness (quit the process, not the window). An "SSH Remote" panel in the sidebar means it loaded. The installer only edits the profile manifest and a node_modules link; it never touches a remote server.
 
@@ -245,7 +252,7 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 - Text editing is capped at 10 MB and preview at 256 KiB; anything larger is download-only. The local editor is SSH-only;
 - The terminal needs a POSIX shell on the remote, and `-R` forwarding needs `AllowTcpForwarding` in sshd;
 - Port forwards bind loopback only and never `0.0.0.0`;
-- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished; 0.6.0-next.6 remains a prerelease candidate, not a GA release. The staged-publish fallback succeeded: next.6 is staged, awaiting maintainer approval in the browser and not yet publicly published to npm. Installation from the `next` channel will be available only after approval and public publication. npm `latest` remains 0.4.1; next.3 / next.4 / next.5 were never published.
+- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished; 0.6.0-next.6 remains a prerelease, not a GA release. Root confirmed npm `next` is 0.6.0-next.6 and can be explicitly installed; the default `latest` remains 0.4.1, and next.3 / next.4 / next.5 were never published. The historical stage success and direct E403 remain on record; the actual source of public publication is still unconfirmed. Public availability does not establish that direct OIDC is fixed or will work in future, and does not establish user approval.
 
 ---
 
