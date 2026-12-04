@@ -1,68 +1,130 @@
 name: OIDC doctor
 
-# Read-only diagnostics for npm Trusted Publishing. Nothing is published here:
-# every step only asks the registry who we are and whether this workflow's OIDC
-# token can be exchanged for a publish token. Use it when `publish.yml` reaches
-# `npm publish` and the registry answers 404, which cannot distinguish "the
-# Trusted Publishing connection does not match this repo/workflow" from "the
-# account may not write".
+# Read-only diagnostics for npm Trusted Publishing. Nothing is published here.
+#
+# Why separate jobs instead of one script: workflow logs need authentication even
+# for a public repository, but job conclusions are readable anonymously through
+# the REST API. Each job below therefore asserts exactly one hypothesis and
+# encodes its answer as green/red, which is readable without the log text.
 #
 # Deliberately no `registry-url` on setup-node: that option writes an .npmrc
-# with `_authToken=${NODE_AUTH_TOKEN}` and `always-auth=true`, and we want to
-# see what npm does when there is no placeholder token to fall back to.
+# with a placeholder `_authToken`, and npm then never attempts the OIDC
+# exchange. This workflow must exercise the same credential-free path that
+# publish.yml now uses.
 #
-# Trigger it by hand from the Actions tab. It takes no tag and changes nothing.
+# Triggered by a push that touches this file, so the diagnosis runs without
+# anyone having to click anything.
 
 on:
   workflow_dispatch:
+  push:
+    branches: [iter/0.6.0]
+    paths: ['.github/workflows/oidc-doctor.yml']
 
 permissions:
   contents: read
   id-token: write
 
+env:
+  PKG: '@looooong/dsh-ssh'
+
 jobs:
-  doctor:
-    name: oidc doctor
+  # Green means GitHub hands the workflow an OIDC endpoint to mint tokens from.
+  id-token-endpoint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: the id-token endpoint is present
+        run: |
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            echo "id-token endpoint present"
+          else
+            echo "::error::no id-token endpoint: permissions.id-token is not effective"
+            exit 1
+          fi
+
+  # Green means npm turned the OIDC token into an identity, i.e. the Trusted
+  # Publishing connection matched this repository and workflow.
+  whoami-succeeds:
+    runs-on: ubuntu-latest
+    steps:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: npm install --global npm@latest
-
-      - name: context
+      - name: npm whoami succeeds
         run: |
-          node -e '
-            const pkg = require("./package.json");
-            console.log("package:", pkg.name, "@", pkg.version);
-            console.log("repository:", JSON.stringify(pkg.repository));
-          '
-          echo "workflow_ref: $GITHUB_WORKFLOW_REF"
-          echo "repository:   $GITHUB_REPOSITORY"
-          echo "ref:          $GITHUB_REF"
-          echo "sha:          $GITHUB_SHA"
-          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
-            echo "id-token endpoint: present"
+          if name="$(npm whoami 2>/tmp/err)"; then
+            echo "identity: $name"
           else
-            echo "id-token endpoint: MISSING (permissions.id-token is not set)"
+            echo "whoami failed:"; cat /tmp/err
+            exit 1
           fi
-          echo "npmrc in cwd:"; if [ -f .npmrc ]; then cat .npmrc; else echo "  (none)"; fi
-          npm --version
 
-      # If Trusted Publishing is wired up, this prints the npm account the OIDC
-      # token resolves to. A failure here means the connection is missing or does
-      # not match this repository/workflow, not that publishing is forbidden.
-      - name: whoami via OIDC
-        continue-on-error: true
-        run: npm whoami --loglevel http
-
-      # Confirms whether that identity is allowed to publish this package.
-      - name: collaborators
-        continue-on-error: true
-        run: npm access list collaborators @looooong/dsh-ssh --loglevel http
-
-      - name: public registry view
-        continue-on-error: true
+  # Green means the OIDC identity is the account that owns the package.
+  whoami-is-the-owner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@latest
+      - name: the resolved identity is looooong
         run: |
-          npm view @looooong/dsh-ssh version dist-tags maintainers --json
+          name="$(npm whoami 2>&1)" || { echo "whoami failed: $name"; exit 1; }
+          echo "identity: $name"
+          test "$name" = "looooong" || { echo "::error::OIDC resolved to $name, not looooong"; exit 1; }
+
+  # Green means the exchange itself is being rejected as unknown/mismatched,
+  # which is a configuration problem on npmjs.com, not an account restriction.
+  failure-is-404:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@latest
+      - name: the failure looks like a missing connection
+        run: |
+          set +e
+          err="$(npm whoami 2>&1 >/dev/null)"; code=$?
+          set -e
+          echo "$err"
+          if [ $code -eq 0 ]; then
+            echo "::error::whoami succeeded, so this hypothesis does not apply"
+            exit 1
+          fi
+          echo "$err" | grep -qiE 'E404|not found' || { echo "::error::failure is not a 404"; exit 1; }
+
+  # Green means there is no credential at all, i.e. npm never tried OIDC.
+  failure-is-missing-auth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@latest
+      - name: the failure looks like absent credentials
+        run: |
+          set +e
+          err="$(npm whoami 2>&1 >/dev/null)"; code=$?
+          set -e
+          echo "$err"
+          if [ $code -eq 0 ]; then
+            echo "::error::whoami succeeded, so this hypothesis does not apply"
+            exit 1
+          fi
+          echo "$err" | grep -qiE 'ENEEDAUTH|need auth|requires you to be logged in' || { echo "::error::failure is not a missing-auth error"; exit 1; }
+
+  # Green means the OIDC identity can administer the package.
+  collaborators-include-owner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@latest
+      - name: the package lists looooong as a collaborator
+        run: |
+          out="$(npm access list collaborators "$PKG" 2>&1 || npm access ls-collaborators "$PKG" 2>&1)"
+          echo "$out"
+          echo "$out" | grep -q 'looooong' || { echo "::error::looooong is not listed as a collaborator"; exit 1; }
