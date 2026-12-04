@@ -29,11 +29,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # `registry-url` is deliberately absent. It makes setup-node write an
+      # .npmrc containing an `_authToken` line whose value is an unset-env
+      # placeholder, plus `always-auth=true`. npm treats any configured
+      # credential as authoritative, so it never attempts the Trusted Publishing
+      # OIDC exchange: the PUT goes out unauthenticated and the registry answers
+      # `E404 ... could not be found or you do not have permission`, which reads
+      # like a permissions problem while OIDC was never tried. The
+      # `npm warn Unknown user config "always-auth"` line in the log is this
+      # file's fingerprint. npm already defaults to registry.npmjs.org, so
+      # nothing needs to be set here.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
-          registry-url: https://registry.npmjs.org
       # Trusted publishing needs a CLI that speaks OIDC (npm >= 11.5.1), and the
       # npm bundled with the runner image can lag behind.
       - run: npm install --global npm@latest

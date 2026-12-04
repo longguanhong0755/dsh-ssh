@@ -99,6 +99,8 @@ npm run e2e:bridge -- --host <host-a> --cancel
 
 4. 推 tag 触发 `publish.yml`：OIDC 可信发布（`permissions.id-token: write`），工作流里依次跑 `verify`、tag↔版本校验、`pack:check`，然后由 “dist-tag follows the version” 步骤推出 `DIST_TAG`，最后 `npm publish --access public --tag "$DIST_TAG"`。
    - 触发条件是仓库里注册给 npm 的 **Trusted Publishing** 连接：Publisher `GitHub Actions`、user `longguanhong0755`、repo `dsh-ssh`、workflow `publish.yml`。这个连接若没注册，workflow 会在 publish 步骤失败，本机也没有 npm token 可替代（2026-11-30 核对：`npm whoami` 返回 401），只能走第 5 步。
+   - **别给 `actions/setup-node` 设 `registry-url`。** 它会往 runner 的 `.npmrc` 写 `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` 和 `always-auth=true`；没有 `NODE_AUTH_TOKEN` secret 时这是空凭据，而 npm 一旦认为「已配凭据」就不会再尝试 Trusted Publishing 的 OIDC 交换，`npm publish` 最终返回 `E404 ... could not be found or you do not have permission`——看着像权限问题，实际是 OIDC 从未启用。日志里出现 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。npm 默认就发往 registry.npmjs.org，无需此项。`v0.6.0-next.4` 的发布失败即此原因，修复随 `next.5` 发布。
+   - 分不清「连接没配好」还是「账号没写权限」时，手动跑只读的 `.github/workflows/oidc-doctor.yml`（`workflow_dispatch`，不发布任何东西）：它打印 id-token 端点、`npm whoami` 解析出的 npm 账号、包协作者与公开 registry 视图。
    - dist-tag 规则：版本带 `-` 时取首个预发布标识的前导字母（`next`、`rc`、`beta`）；纯数字标识或字面 `latest` 回退 `next`；不带 `-` 才是 `latest`。改这段逻辑就同步改 `test/0.5.0-release-ci.test.mjs` 覆盖的契约和本地演练用例。
 5. OIDC 不可用时按 AGENTS.md §8 回退：`npm stage publish` + 由用户自己在浏览器完成审批；预发布同样要带 `--tag next`。**不执行 `npm logout`、不碰 2FA/TOTP、不索要一次性验证码。**
 6. 发布后核对 `npm view @looooong/dsh-ssh dist-tags versions`：预发布只应新增对应频道（如 `next`），`latest` 指向不变；正式版才应改 `latest`。

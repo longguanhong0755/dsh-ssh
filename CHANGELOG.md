@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0-next.5（候选版本）
+
+- 修复 npm 发布失败（`E404 Not Found - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh`）：`publish.yml` 里的 `actions/setup-node` 去掉了 `registry-url`。该选项会让 setup-node 往 runner 的 `.npmrc` 写入 `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` 与 `always-auth=true`；本仓库没有 `NODE_AUTH_TOKEN` secret，占位符就成了空凭据，而 npm 一旦认为「已有凭据」就不会再走 Trusted Publishing 的 OIDC 交换，PUT 以空身份发出，registry 返回 404——看着像权限问题，实际是 OIDC 从未被尝试。失败日志里的 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。npm 默认就发往 registry.npmjs.org，此项本就不需要。
+- 新增 `.github/workflows/oidc-doctor.yml`（仅 `workflow_dispatch`，只读、不发布）：打印 id-token 端点是否存在、`npm whoami` 解析出的 npm 账号、包协作者与公开 registry 视图；它同样不设 `registry-url`，用于把「Trusted Publishing 连接不匹配」和「账号无写权限」区分开。
+- 版本号只改 `package.json`（仓库约定）；`package-lock.json` 的根版本保持 `0.6.0-dev.0` 不变，`npm ci` 不校验该字段。
+- 本版源码与 next.4 相同，差异只有发布工作流、新增的诊断工作流与版本号。next.4 因上述 OIDC 问题未发布：registry 仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`。
+
 ## 0.6.0-next.4（候选版本）
 
 - 侧栏远程工作区现在按设备类型显示图标：SSH 为云朵、WSL 为显示器、Docker 为盒子；本地工作区仍显示原文件夹图标。图标叠加在原生图标槽内，不改变行布局或交互；插件卸载、远程行移除或转成本地行时会清理装饰。若槽内不是且仅不是一个原生 SVG，则跳过替换，避免遮挡未知图标。
@@ -22,7 +29,7 @@
 - 新增 `test/0.6.0-ui-unification.test.mjs`、`test/0.6.0-files-terminal.test.mjs`、`test/0.6.0-client-error-locale.test.mjs`。
 - 门禁快照：`npm run verify` 全绿（**1742 项 / 1741 通过 / 0 失败 / 1 跳过**）；`npm run build:client`、`node --check lib/client.js`、`npm run styles`（609 used / 654 styled / 0 without a rule）、`npm run docs:errors`（无 diff）、`npm run pack:check`（97 files）均通过；客户端 bundle **1,131,016 B**（上限 **1,258,291 B**）。
 - npm `latest` 仍为 **0.4.1**；**0.6.0-next.3 从未发布**。SSH 真机验收（断网恢复与长跑）仍待完成。
-- **发布状态（2026-12-04）**：`v0.6.0-next.4` tag 已推送，`publish.yml` 的前 9 步（`npm ci`、`npm run verify`、tag 与 `package.json` 校验、`npm run pack:check`、dist-tag 推导）全部通过，仅在最后的 `npm publish` 步骤失败，与 next.3 是同一失败点。registry 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`，next.4 未发布。本机 `npm whoami` 返回 401（此前的 npm token 已按安全建议吊销），所以无法改走本机发布，且本机无权下载 CI 日志。下一步要核对 npm 包上的 Trusted Publishing 连接（Publisher GitHub Actions、user `longguanhong0755`、repo `dsh-ssh`、workflow `publish.yml`）与账号状态；配置修正后从 Actions 页重跑同一 tag 即可，不必新开 tag。
+- **发布状态（2026-12-04）**：`v0.6.0-next.4` tag 已推送，`publish.yml` 的前 9 步（`npm ci`、`npm run verify`、tag 与 `package.json` 校验、`npm run pack:check`、dist-tag 推导）全部通过，仅在最后的 `npm publish` 步骤失败，与 next.3 是同一失败点。registry 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`，next.4 未发布。本机 `npm whoami` 返回 401（此前的 npm token 已按安全建议吊销），所以无法改走本机发布，且本机无权下载 CI 日志。下一步要核对 npm 包上的 Trusted Publishing 连接（Publisher GitHub Actions、user `longguanhong0755`、repo `dsh-ssh`、workflow `publish.yml`）与账号状态；配置修正后从 Actions 页重跑同一 tag 即可，不必新开 tag。**（事后更正：重跑同一 tag 并不能修复此问题——工作流文件按 tag 快照，改好的工作流必须随新 tag 发布；真正原因是 setup-node 的 `registry-url` 抑制了 OIDC 交换，详见 0.6.0-next.5。）**
 
 ## 0.6.0-next.3（候选版本，npm 发布失败）
 

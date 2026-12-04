@@ -1,0 +1,68 @@
+name: OIDC doctor
+
+# Read-only diagnostics for npm Trusted Publishing. Nothing is published here:
+# every step only asks the registry who we are and whether this workflow's OIDC
+# token can be exchanged for a publish token. Use it when `publish.yml` reaches
+# `npm publish` and the registry answers 404, which cannot distinguish "the
+# Trusted Publishing connection does not match this repo/workflow" from "the
+# account may not write".
+#
+# Deliberately no `registry-url` on setup-node: that option writes an .npmrc
+# with `_authToken=${NODE_AUTH_TOKEN}` and `always-auth=true`, and we want to
+# see what npm does when there is no placeholder token to fall back to.
+#
+# Trigger it by hand from the Actions tab. It takes no tag and changes nothing.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  doctor:
+    name: oidc doctor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@latest
+
+      - name: context
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            console.log("package:", pkg.name, "@", pkg.version);
+            console.log("repository:", JSON.stringify(pkg.repository));
+          '
+          echo "workflow_ref: $GITHUB_WORKFLOW_REF"
+          echo "repository:   $GITHUB_REPOSITORY"
+          echo "ref:          $GITHUB_REF"
+          echo "sha:          $GITHUB_SHA"
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            echo "id-token endpoint: present"
+          else
+            echo "id-token endpoint: MISSING (permissions.id-token is not set)"
+          fi
+          echo "npmrc in cwd:"; if [ -f .npmrc ]; then cat .npmrc; else echo "  (none)"; fi
+          npm --version
+
+      # If Trusted Publishing is wired up, this prints the npm account the OIDC
+      # token resolves to. A failure here means the connection is missing or does
+      # not match this repository/workflow, not that publishing is forbidden.
+      - name: whoami via OIDC
+        continue-on-error: true
+        run: npm whoami --loglevel http
+
+      # Confirms whether that identity is allowed to publish this package.
+      - name: collaborators
+        continue-on-error: true
+        run: npm access list collaborators @looooong/dsh-ssh --loglevel http
+
+      - name: public registry view
+        continue-on-error: true
+        run: |
+          npm view @looooong/dsh-ssh version dist-tags maintainers --json
