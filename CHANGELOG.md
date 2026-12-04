@@ -1,9 +1,18 @@
 # Changelog
 
-## 0.6.0-next.5（候选版本）
+## 0.6.0-next.6（候选版本）
 
-- 修复 npm 发布失败（`E404 Not Found - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh`）：`publish.yml` 里的 `actions/setup-node` 去掉了 `registry-url`。该选项会让 setup-node 往 runner 的 `.npmrc` 写入 `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` 与 `always-auth=true`；本仓库没有 `NODE_AUTH_TOKEN` secret，占位符就成了空凭据，而 npm 一旦认为「已有凭据」就不会再走 Trusted Publishing 的 OIDC 交换，PUT 以空身份发出，registry 返回 404——看着像权限问题，实际是 OIDC 从未被尝试。失败日志里的 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。npm 默认就发往 registry.npmjs.org，此项本就不需要。
-- 新增 `.github/workflows/oidc-doctor.yml`（仅 `workflow_dispatch`，只读、不发布）：打印 id-token 端点是否存在、`npm whoami` 解析出的 npm 账号、包协作者与公开 registry 视图；它同样不设 `registry-url`，用于把「Trusted Publishing 连接不匹配」和「账号无写权限」区分开。
+- **修复 npm 发布的真正原因：tag 必须打在默认分支上。** npm 的 Trusted Publishing 只接受与默认分支相关的 ref；`v0.4.1` 打在 `main` 上所以发布成功，而 `v0.6.0-next.3/.4/.5` 都打在 `iter/0.6.0` 上，OIDC 端点虽存在、token 交换却被拒，`npm publish` 最终报 `E404`（看着像权限问题）。已在 GitHub 侧把 `main` 快进（fast-forward）到与 `iter/0.6.0` 一致，`main` 与发布分支从此同源；后续发版从 `main` 打 tag。
+- `publish.yml` 去掉 `actions/setup-node` 的 `registry-url`。该选项会往 runner 的 `.npmrc` 写入占位 `_authToken` 与 `always-auth=true`；npm 一旦认为「已有凭据」就不会再尝试 OIDC 交换，PUT 以空身份发出、返回 404。失败日志里的 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。npm 默认就发往 registry.npmjs.org，此项本不需要。
+- 移除临时的 `.github/workflows/oidc-doctor.yml` 诊断工作流。它的作用是定位本次问题（把「OIDC 端点缺失 / 换不到凭据 / 拿到凭据但无写权限」区分开），现在只剩 `publish.yml` 一个工作流会执行 `npm publish`，避免第二个发布入口与 npm 上登记的 trusted-publisher 条目错配。
+- next.4 与 next.5 均未发布成功，registry 仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`。
+- 版本号只改 `package.json`（仓库约定）；`package-lock.json` 的根版本保持 `0.6.0-dev.0` 不变，`npm ci` 不校验该字段。
+- 本版源码与 next.5 相同，差异只有版本号、`publish.yml`、CHANGELOG 与文档。
+
+## 0.6.0-next.5（候选版本，未发布）
+
+- 修复 npm 发布失败（`E404 Not Found - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh`）的第一步：`publish.yml` 里的 `actions/setup-node` 去掉了 `registry-url`。该选项会让 setup-node 往 runner 的 `.npmrc` 写入占位 `_authToken` 与 `always-auth=true`；npm 一旦认为「已有凭据」就不会再走 Trusted Publishing 的 OIDC 交换，PUT 以空身份发出、返回 404。失败日志里的 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。**（事后更正：这一步是必要但不充分的；真正的原因是 tag 打在非默认分支上，详见 0.6.0-next.6。）**
+- 新增 `.github/workflows/oidc-doctor.yml`（仅 `workflow_dispatch`，只读、不发布）用于定位问题。**（该工作流在 next.6 已移除。）**
 - 版本号只改 `package.json`（仓库约定）；`package-lock.json` 的根版本保持 `0.6.0-dev.0` 不变，`npm ci` 不校验该字段。
 - 本版源码与 next.4 相同，差异只有发布工作流、新增的诊断工作流与版本号。next.4 因上述 OIDC 问题未发布：registry 仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`。
 
