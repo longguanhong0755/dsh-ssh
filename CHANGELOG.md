@@ -7,8 +7,21 @@
 - 宿主没有终端字形，行内改用它的 code 字形。该映射只服务侧栏行：`terminal` 仍是 A.5 的手绘缺口，面板与设备详情里的终端图标保持手绘不变。
 - 修复：桥接器在远程 runtime 重启、tail 重放时把本地 step 编号写回绕（或跳号），导致 anchor 会话日志被判 corrupt、历史打不开。同一 turn 内的 step 现在恒为「水位+1」，既不回退也不留空档。真实损坏样本里 turn 18 写入了 **2098** 个 `step/start`，而实际只有 **135** 个 step。
 - 新增 `test/0.6.0-remote-row-icon.test.mjs`（本地行隔离、图标类型、假 DOM 生命周期清理、字形单源与降级、原生度量）与 `test/bridge-step-monotonic.test.mjs`（回绕与跳号两种场景）。
-- 门禁快照：`npm run build:client`、`node --check lib/client.js`、`npm run styles` 通过；`npm test` **1694 项 / 1691 通过 / 1 跳过**，另有 2 条 `0.6.0-sandbox-harness` 红（本机 DSH 运行时会每约 5 秒重写真家目录的 `bridge.json`、`state.json`，测试的真环境快照因此抖动；已用 `git stash` 在干净工作树上复现同一批失败确认与本版改动无关，具体是哪几条会随运行时刻变化）。客户端 bundle **1,124,439 B**（上限 **1,258,291 B**）。
-- npm `latest` 仍为 **0.4.1**；**0.6.0-next.3 从未发布**，next.4 当前也只是候选，未声称已发布。SSH 真机验收（断网恢复与长跑）仍待完成。
+- 界面统一：字段标签原来有三种写法（`.rem-label` 12px 无字重、`.rem-create-label` 12px/500、Field primitive 13px/500），收敛到 `.sshR-fieldLabel`（13px、6px 间距、次要色），12 处调用点随之迁移；三种关闭按钮字形（12/14/16px）收敛到 `IconBtn`（14px 字形、28×28 盒）。`70-dialog-shell.js` 通过改基础规则修好，未编辑该文件。
+- 补齐控件缺失状态：`.rem-folder-add:disabled`、文件夹列表 `:focus-visible`、`.rem-select-item` 的 hover 与选中分离、`chevronUp` 字形降级。`.rem-select-trigger` 由 36px / `radius-sm` / 1px 收敛到 `.rem-input` 的 32px / `radius-md` / 0.5px。
+- `SegmentedControl` 新增 opt-in 的 `group` 模式（`role=group` + 每键 `aria-pressed`，对齐原生 `UP` 语义），三个手写 `.rem-seg` 站点迁移；该模式刻意不委托 DshUI，否则生产环境会拿到描边样式、等于偷偷换视觉语言。`Btn`/`IconBtn` 现在两条渲染通道都透传 `data-testid` 与 aria 词汇（此前 shell 通道会静默吞掉）。认证方式那一行因测试锁定源码形状而保持内联。
+- 移除设计系统外的裸色 `--dsw-static-violet-400`，Docker 类型族改用 `--dsw-alias-state-done-primary`。删除已证明为死的样式规则；`.rem-device-menu` 经核实仍被 `51-panel-list.js` 渲染，保留。
+- 文件面板从「树与传输队列共用一个滚动区」拆成上下两段：树自己滚动，队列钉在下方（45% 上限），传输进行中不会再被滚走。文件行采用原生 `e7` 度量（30px 行高、`radius-md`、16px 字形、每级 18px 缩进），当前预览的文件带 `aria-current`。此前队列的 `@container` 规则从未命中，因为文件页渲染在 `.sshR-panel-page` 之外、没有容器上下文。
+- 设备详情头按原生 `Jot` 重排：裸 16px 状态色图标、可换行且不截断的名称、状态胶囊同处一行，去掉图标底块（底块让页面标题读起来像卡片）。传输进度条统一到设计系统的 4px 胶囊。
+- 终端字体栈改为像原生终端那样追加应用栈（空值仍走默认栈），并按缺口去重；背景/前景改读 `--dsw-alias-bg-base` / `--dsw-alias-label-primary`，不再自带私有深色调色板。`TERMINAL_ANSI_PALETTE` 保留，并注明它是 xterm 的 16 色数据而非主题——外壳不发布 ANSI 颜色 token，删表会让所有彩色提示符被重绘。
+- 英文界面的错误提示不再中英混杂（英文 hint 上方顶着一句中文）：23 个真正带中文产出的错误码映射到英文，其余回退一句通用英文。wire、规格与中文路径零改动，原文案保留在 `rawMessage`，仅在发生改写时设置；`docs/errors.md` 无 diff。
+- README（中英）修正两处与实现不符的说法：快速连接没有默认快捷键（原写作 `Ctrl/Cmd+Shift+P`）；ssh-agent 已随包提供（原写作只有密码与密钥）。`docs/BACKLOG.md` 的 B-33 改为「已完成·条目不成立」，保留原文。
+- 修复两处自文件创建起就存在的编码损坏：`lib/routes/support.js` 的看门狗注释与 `test/0.5.0-release-isolation.test.mjs` 的一条 unicode 载荷。真实字节是 `e2 80 3f`（em dash 的 UTF-8 前缀被截断成 `?`），文件在字节层面非法，且每个损坏序列还吞掉了后随空格；因 git 历史里不存在干净版本，按语义重建。全仓 307 个产品文本文件现均为合法 UTF-8，无 BOM / U+FFFD / PUA。
+- 沙箱门禁不再误红：活 DSH 每约 5 秒重写 `state.json`、每约 10 秒重写 `bridge.json`，此前只放行前者，导致 teardown 稳定报「真环境被改动」并拖红 5–6 条用例。两个文件按名放行，忽略清单与匹配正则现在同源，不会再次漂移；规则对其它文件、以及新增/删除仍失败。
+- npm 包收窄 `scripts/`：从 26 个文件 / 513 KB 收窄为三个用户可见恢复工具实际需要的 5 个，包内容 97 个文件；新增断言保证随包脚本的相对 import 闭包完整，并禁止空白名单式 `scripts` 条目。
+- 新增 `test/0.6.0-ui-unification.test.mjs`、`test/0.6.0-files-terminal.test.mjs`、`test/0.6.0-client-error-locale.test.mjs`。
+- 门禁快照：`npm run verify` 全绿（**1742 项 / 1741 通过 / 0 失败 / 1 跳过**）；`npm run build:client`、`node --check lib/client.js`、`npm run styles`（609 used / 654 styled / 0 without a rule）、`npm run docs:errors`（无 diff）、`npm run pack:check`（97 files）均通过；客户端 bundle **1,131,016 B**（上限 **1,258,291 B**）。
+- npm `latest` 仍为 **0.4.1**；**0.6.0-next.3 从未发布**。SSH 真机验收（断网恢复与长跑）仍待完成。
 
 ## 0.6.0-next.3（候选版本，npm 发布失败）
 
