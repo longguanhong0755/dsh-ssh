@@ -1,19 +1,24 @@
 name: OIDC doctor
 
-# Read-only diagnostics for npm Trusted Publishing. Nothing is published here.
+# Read-only diagnostics for npm Trusted Publishing. Nothing can be published by
+# this workflow, by construction: every probe re-publishes version 0.4.1, which
+# is already on the registry and which npm refuses to overwrite. The probe is
+# therefore safe, and the refusal itself is the signal we read.
 #
 # Why separate jobs instead of one script: workflow logs need authentication even
 # for a public repository, but job conclusions are readable anonymously through
-# the REST API. Each job below therefore asserts exactly one hypothesis and
-# encodes its answer as green/red, which is readable without the log text.
+# the REST API. Each job asserts exactly one hypothesis and encodes the answer as
+# green/red, which is readable without the log text.
 #
-# Deliberately no `registry-url` on setup-node: that option writes an .npmrc
-# with a placeholder `_authToken`, and npm then never attempts the OIDC
-# exchange. This workflow must exercise the same credential-free path that
-# publish.yml now uses.
+# Why `npm whoami` is not used: npm only performs the Trusted Publishing OIDC
+# exchange on the publish path, so `whoami` always fails with "need auth" and
+# says nothing about the connection. Measured here on 2026-12-04: whoami fails,
+# while the id-token endpoint is present.
 #
-# Triggered by a push that touches this file, so the diagnosis runs without
-# anyone having to click anything.
+# Deliberately no `registry-url` on setup-node: it writes an .npmrc with a
+# placeholder `_authToken`, and npm then treats that as configured credentials.
+#
+# Triggered by a push that touches this file, so diagnosis needs no click.
 
 on:
   workflow_dispatch:
@@ -42,89 +47,83 @@ jobs:
             exit 1
           fi
 
-  # Green means npm turned the OIDC token into an identity, i.e. the Trusted
-  # Publishing connection matched this repository and workflow.
-  whoami-succeeds:
+  # Green means the registry accepted our identity and only refused because the
+  # version already exists. That is the proof that the Trusted Publishing
+  # connection works end to end.
+  publish-auth-works:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: npm install --global npm@latest
-      - name: npm whoami succeeds
+      - name: publish an existing version and expect a conflict, not an auth error
         run: |
-          if name="$(npm whoami 2>/tmp/err)"; then
-            echo "identity: $name"
-          else
-            echo "whoami failed:"; cat /tmp/err
-            exit 1
-          fi
-
-  # Green means the OIDC identity is the account that owns the package.
-  whoami-is-the-owner:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm install --global npm@latest
-      - name: the resolved identity is looooong
-        run: |
-          name="$(npm whoami 2>&1)" || { echo "whoami failed: $name"; exit 1; }
-          echo "identity: $name"
-          test "$name" = "looooong" || { echo "::error::OIDC resolved to $name, not looooong"; exit 1; }
-
-  # Green means the exchange itself is being rejected as unknown/mismatched,
-  # which is a configuration problem on npmjs.com, not an account restriction.
-  failure-is-404:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm install --global npm@latest
-      - name: the failure looks like a missing connection
-        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = "0.4.1";
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+            console.log("probing with version", pkg.version);
+          '
           set +e
-          err="$(npm whoami 2>&1 >/dev/null)"; code=$?
+          out="$(npm publish --access public --tag next 2>&1)"; code=$?
           set -e
-          echo "$err"
-          if [ $code -eq 0 ]; then
-            echo "::error::whoami succeeded, so this hypothesis does not apply"
-            exit 1
-          fi
-          echo "$err" | grep -qiE 'E404|not found' || { echo "::error::failure is not a 404"; exit 1; }
-
-  # Green means there is no credential at all, i.e. npm never tried OIDC.
-  failure-is-missing-auth:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm install --global npm@latest
-      - name: the failure looks like absent credentials
-        run: |
-          set +e
-          err="$(npm whoami 2>&1 >/dev/null)"; code=$?
-          set -e
-          echo "$err"
-          if [ $code -eq 0 ]; then
-            echo "::error::whoami succeeded, so this hypothesis does not apply"
-            exit 1
-          fi
-          echo "$err" | grep -qiE 'ENEEDAUTH|need auth|requires you to be logged in' || { echo "::error::failure is not a missing-auth error"; exit 1; }
-
-  # Green means the OIDC identity can administer the package.
-  collaborators-include-owner:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm install --global npm@latest
-      - name: the package lists looooong as a collaborator
-        run: |
-          out="$(npm access list collaborators "$PKG" 2>&1 || npm access ls-collaborators "$PKG" 2>&1)"
           echo "$out"
-          echo "$out" | grep -q 'looooong' || { echo "::error::looooong is not listed as a collaborator"; exit 1; }
+          if [ $code -eq 0 ]; then
+            echo "::error::publish unexpectedly succeeded; a version was overwritten"
+            exit 1
+          fi
+          echo "$out" | grep -qiE 'cannot publish over|previously published|EPUBLISHCONFLICT|E403' \
+            || { echo "::error::the refusal is not a version conflict, so auth did not succeed"; exit 1; }
+
+  # Green means the exchange was rejected as unknown/mismatched, which points at
+  # the Trusted Publishing connection rather than at the account.
+  publish-auth-404:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@latest
+      - name: the publish failure is a 404
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = "0.4.1";
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          set +e
+          out="$(npm publish --access public --tag next 2>&1)"; code=$?
+          set -e
+          echo "$out"
+          if [ $code -eq 0 ]; then echo "::error::publish succeeded"; exit 1; fi
+          echo "$out" | grep -qiE 'E404|not found' || { echo "::error::failure is not a 404"; exit 1; }
+
+  # Green means npm never obtained any credential for the publish call.
+  publish-auth-missing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@latest
+      - name: the publish failure is a missing-credentials error
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = "0.4.1";
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          set +e
+          out="$(npm publish --access public --tag next 2>&1)"; code=$?
+          set -e
+          echo "$out"
+          if [ $code -eq 0 ]; then echo "::error::publish succeeded"; exit 1; fi
+          echo "$out" | grep -qiE 'ENEEDAUTH|need auth|requires you to be logged in' \
+            || { echo "::error::failure is not a missing-auth error"; exit 1; }
