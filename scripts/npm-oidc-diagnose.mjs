@@ -14,6 +14,26 @@ const CLAIM_RULES = {
   runner_environment: /^(?:github-hosted|self-hosted)$/u
 }
 
+function endpointShape(value, credentials) {
+  try {
+    const url = new URL(value)
+    const hostname = url.hostname
+    const safeDns = hostname.length <= 253 && hostname.includes('.') &&
+      hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label)) &&
+      !credentials.some(secret => secret && hostname.includes(secret.toLowerCase()))
+    return {
+      hostname: safeDns ? hostname : 'suppressed',
+      pathType: url.pathname === '/' ? 'root' : /\/idtoken$/iu.test(url.pathname) ? 'ends-idtoken' : /\/token$/iu.test(url.pathname) ? 'ends-token' : 'other',
+      https: url.protocol === 'https:',
+      portPresent: Boolean(url.port),
+      userinfoPresent: Boolean(url.username || url.password),
+      fragmentPresent: Boolean(url.hash)
+    }
+  } catch {
+    return { category: 'invalid-url' }
+  }
+}
+
 function trustedRequestUrl(value) {
   try {
     const url = new URL(value)
@@ -109,6 +129,9 @@ export async function diagnose({ env = process.env, fetchImpl = globalThis.fetch
     report('preflight', { category: 'unexpected-id-token-override' })
     return false
   }
+  // Metadata is observational only: a syntactically safe unknown hostname does
+  // not become trusted. Never emit the URL, path, query, userinfo or exception.
+  report('endpoint-shape', endpointShape(env.ACTIONS_ID_TOKEN_REQUEST_URL, [env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, env.NPM_ID_TOKEN]), true)
   const url = trustedRequestUrl(env.ACTIONS_ID_TOKEN_REQUEST_URL)
   if (!url) {
     report('preflight', { category: 'untrusted-oidc-endpoint' })

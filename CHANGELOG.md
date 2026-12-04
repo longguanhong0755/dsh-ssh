@@ -1,12 +1,14 @@
 # Changelog
 
-## 0.6.0-next.6（候选版本，未发布）
+## 0.6.0-next.6（候选版本，已暂存待审批，未公开发布）
 
 - **发布状态与诊断更正（2026-12-04）**：远端 `main` 已快进到发布提交 `9f207f7`，与 `v0.6.0-next.6` 同源；`publish.yml` 的 run `47287972769` attempt 1 在 `npm publish` 失败。撤回此前「npm Trusted Publishing 只接受默认分支 tag」及将默认分支位置认定为根因的断言；同源后仍失败，不能将合并写成发布修复。
 - **同一发布运行的明确错误**：用户在 npm Trusted Publisher 的 Allowed actions 中允许 `publish` 和 `stage` 后，root 通过 GitHub API 重跑 run `47287972769` attempt 2。发布前门禁全部 success，但官方日志明确记录 `npm error code E403`、`npm error 403 Forbidden - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh - OIDC permission denied for this action`。已明确定位到 OIDC 直接发布（direct action）请求的认证/权限拒绝；具体 npm 配置为何未生效仍未确定。next.6 仍未发布。
-- 沿用 next.5 对 `publish.yml` 的调整：不设置 `actions/setup-node` 的 `registry-url`，减少它生成的 `.npmrc` 认证配置干扰。`registry-url`、占位 `_authToken` 与 `npm warn Unknown user config "always-auth"` 只能作为配置排查线索；警告本身不能证明 OIDC 交换被跳过、请求没有身份，更不能证明它是发布失败的唯一原因。移除该配置后 next.5、next.6 仍未成功。
+- 沿用 next.5 对 `publish.yml` 的调整：不设置 `actions/setup-node` 的 `registry-url`，减少它生成的 `.npmrc` 认证配置干扰。`registry-url`、占位 `_authToken` 与 `npm warn Unknown user config "always-auth"` 只能作为配置排查线索；警告本身不能证明 OIDC 交换被跳过、请求没有身份，更不能证明它是发布失败的唯一原因。移除该配置后 next.5、next.6 的直接发布仍失败；next.6 后续暂存结果见下。
 - 移除临时的 `.github/workflows/oidc-doctor.yml`。它与 `publish.yml` 是不同工作流，身份与 publisher 匹配条件不能直接互代；其认证失败不能证明 `publish.yml` 的 OIDC 交换失败。本机或诊断运行中的 `npm whoami` 失败也不能作为可信发布交换失败的证据。多个工作流可以分别配置匹配的 trusted publisher，不是只能存在一个工作流。
-- root 本轮实查 registry：版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`；next.4、next.5、next.6 均未发布成功。当前准备按仓库回退流程，从 `main` 的 `publish.yml` 手动选择 stage 模式，检出不可变 tag `v0.6.0-next.6`；尚未执行 stage，也未 publish，不升版本、不改 tag。stage 仍需要有效认证，不能无认证替代 OIDC；需要网页登录或审批时由用户自己在浏览器完成，不索取或记录一次性验证码。后续预发布仍使用 `next`，已推 tag 不改写、不删除重推。
+- **暂存成功，待用户网页审批**：root 从 `main` 的 `publish.yml` 手动选择 stage 模式，检出不可变 tag `v0.6.0-next.6`。[run `47299577624`](https://github.com/longguanhong0755/dsh-ssh/actions/runs/47299577624) 的 job `144927461671` 全部步骤 success；npm 日志为 `+ @looooong/dsh-ssh@0.6.0-next.6 (staged with id 4f8d3280-218c-4f61-9e07-acc596457834)`，并确认暂存 tag 为 `next`。**已暂存不等于公开发布**：等待用户自己在浏览器审批；root 暂存后实查公开 registry，版本仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仍仅 `latest: 0.4.1`，公开 `next` 尚未新增。
+- 门禁分清快照：上述 stage 检出原 tag，verify 为 **1742 项 / 1741 通过 / 0 失败 / 1 跳过**；root 最终集成树 verify 全绿，为 **1859 项 / 1858 通过 / 0 失败 / 1 跳过**，不代表这些后续改动进入已暂存的原 tag 包。不升版本、不改 tag。stage 仍需要有效认证，不能无认证替代 OIDC；网页登录和审批由用户自己完成，不索取或记录一次性验证码。预发布目标已锁为 `next`，不改 `latest`；已推 tag 不改写、不删除重推。
+- 安全辅助探针首次遇到未知端点，被端点守卫拒绝并安全停止（fail-closed）。该探针仅用于手动诊断，不用于判定 trusted publisher 是否有效；不替代上面的官方 direct 发布与 stage 日志证据。
 - 版本号只改 `package.json`（仓库约定）；`package-lock.json` 的根版本保持 `0.6.0-dev.0` 不变，`npm ci` 不校验该字段。
 - 本版源码与 next.5 相同，差异只有版本号、`publish.yml`、CHANGELOG 与文档。
 

@@ -141,6 +141,39 @@ test('nested GitHub-hosted endpoint is allowed; redirects are never followed', a
   assert.equal(probe.calls[0].opts.redirect, 'error')
 })
 
+test('unknown endpoint emits DNS-safe metadata only and never forwards a credential', async () => {
+  const host = 'new-service.example.com'
+  const privatePath = 'private-path-do-not-print'
+  const probe = await run([], { env: { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: `https://${host}/${privatePath}/token?secret=${BODY_SECRET}` } })
+  assert.equal(probe.result, false)
+  assert.equal(probe.calls.length, 0)
+  assert.match(probe.text, /"step":"endpoint-shape"/u)
+  assert.match(probe.text, /"hostname":"new-service.example.com"/u)
+  assert.match(probe.text, /"pathType":"ends-token"/u)
+  assert.match(probe.text, /untrusted-oidc-endpoint/u)
+  assert.ok(!probe.text.includes(privatePath))
+  assert.ok(!probe.text.includes('https://'))
+})
+
+for (const [url, hostname, pathType] of [
+  [`https://${REQUEST_SECRET}.example.com/private`, 'suppressed', 'other'],
+  ['https://bad_label.example.com/', 'suppressed', 'root'],
+  [`https://${'a'.repeat(64)}.example.com/path`, 'suppressed', 'other'],
+  ['https://user:password@unknown.example.com:444/private/path/idtoken?secret=query-secret-do-not-print#private-fragment', 'unknown.example.com', 'ends-idtoken'],
+  ['https://unknown.example.com/private/path', 'unknown.example.com', 'other'],
+  ['not a URL', undefined, undefined]
+]) {
+  test('endpoint metadata suppresses credential copies, invalid DNS and private URL components', async () => {
+    const probe = await run([], { env: { ...env, ACTIONS_ID_TOKEN_REQUEST_URL: url } })
+    assert.equal(probe.result, false)
+    assert.equal(probe.calls.length, 0)
+    const shape = JSON.parse(probe.lines.find(line => line.includes('"step":"endpoint-shape"')).split('::').at(-1))
+    assert.equal(shape.hostname, hostname)
+    assert.equal(shape.pathType, pathType)
+    assert.ok(!probe.text.includes('password') && !probe.text.includes('private/path') && !probe.text.includes('private-fragment'))
+  })
+}
+
 test('HTTP redirect only prints status, not location or body', async () => {
   const probe = await run([response(302, { location: endpoint, message: BODY_SECRET })])
   assert.equal(probe.result, false)
@@ -175,14 +208,14 @@ test('probe has no filesystem/npm config access, subprocess, publish or stage co
   assert.doesNotMatch(source, /npm (?:publish|stage)\b/u)
 })
 
-test('registered workflow probes main/dispatch only; real release stays v-tag push only', () => {
+test('registered workflow probes manual diagnostics only; real release stays v-tag push only', () => {
   const workflow = readFileSync(new URL('../.github/workflows/publish.yml', import.meta.url), 'utf8')
-  assert.match(workflow, /branches: \[main\]/u)
+  assert.doesNotMatch(workflow, /branches:|paths:/u)
   assert.match(workflow, /workflow_dispatch:/u)
-  assert.match(workflow, /paths:\s*\n\s*- '\.github\/workflows\/publish\.yml'\s*\n\s*- 'scripts\/npm-oidc-diagnose\.mjs'/u)
   const diagnostics = workflow.split('  diagnostics:')[1].split('\n  stage:')[0]
   const publish = workflow.split('\n  publish:')[1]
-  assert.match(diagnostics, /if: \(github\.event_name == 'workflow_dispatch' && inputs\.mode == 'diagnostics'\) \|\| \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)/u)
+  assert.match(diagnostics, /if: github\.event_name == 'workflow_dispatch' && inputs\.mode == 'diagnostics'/u)
+  assert.doesNotMatch(diagnostics, /github\.event_name == 'push'/u)
   assert.match(diagnostics, /id-token: write/u)
   assert.match(diagnostics, /run: node scripts\/npm-oidc-diagnose\.mjs/u)
   assert.doesNotMatch(diagnostics, /npm (?:publish|stage|ci|install|run)|pack:check|upload-artifact/u)

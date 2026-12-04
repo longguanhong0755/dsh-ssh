@@ -70,7 +70,7 @@ for (const event of ['push', 'workflow_dispatch', 'pull_request', 'schedule']) {
       test(`job isolation ${event} ${ref} ${mode}`, () => {
         const context = { github: { event_name: event, ref }, inputs: { mode } }
         assert.equal(stageAllowed(context), event === 'workflow_dispatch' && mode === 'stage' && ref === 'refs/heads/main')
-        assert.equal(diagnosticsAllowed(context), (event === 'workflow_dispatch' && mode === 'diagnostics') || (event === 'push' && ref === 'refs/heads/main'))
+        assert.equal(diagnosticsAllowed(context), event === 'workflow_dispatch' && mode === 'diagnostics')
         assert.equal(publishAllowed(context), event === 'push' && ref.startsWith('refs/tags/v'))
         if (stageAllowed(context)) {
           assert.equal(diagnosticsAllowed(context), false)
