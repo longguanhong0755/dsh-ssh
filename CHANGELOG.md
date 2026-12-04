@@ -1,20 +1,21 @@
 # Changelog
 
-## 0.6.0-next.6（候选版本）
+## 0.6.0-next.6（候选版本，未发布）
 
-- **修复 npm 发布的真正原因：tag 必须打在默认分支上。** npm 的 Trusted Publishing 只接受与默认分支相关的 ref；`v0.4.1` 打在 `main` 上所以发布成功，而 `v0.6.0-next.3/.4/.5` 都打在 `iter/0.6.0` 上，OIDC 端点虽存在、token 交换却被拒，`npm publish` 最终报 `E404`（看着像权限问题）。已在 GitHub 侧把 `main` 快进（fast-forward）到与 `iter/0.6.0` 一致，`main` 与发布分支从此同源；后续发版从 `main` 打 tag。
-- `publish.yml` 去掉 `actions/setup-node` 的 `registry-url`。该选项会往 runner 的 `.npmrc` 写入占位 `_authToken` 与 `always-auth=true`；npm 一旦认为「已有凭据」就不会再尝试 OIDC 交换，PUT 以空身份发出、返回 404。失败日志里的 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。npm 默认就发往 registry.npmjs.org，此项本不需要。
-- 移除临时的 `.github/workflows/oidc-doctor.yml` 诊断工作流。它的作用是定位本次问题（把「OIDC 端点缺失 / 换不到凭据 / 拿到凭据但无写权限」区分开），现在只剩 `publish.yml` 一个工作流会执行 `npm publish`，避免第二个发布入口与 npm 上登记的 trusted-publisher 条目错配。
-- next.4 与 next.5 均未发布成功，registry 仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`。
+- **发布状态与诊断更正（2026-12-04）**：远端 `main` 已快进到发布提交 `9f207f7`，与 `v0.6.0-next.6` 同源；`publish.yml` 的 run `47287972769` attempt 1 在 `npm publish` 失败。撤回此前「npm Trusted Publishing 只接受默认分支 tag」及将默认分支位置认定为根因的断言；同源后仍失败，不能将合并写成发布修复。
+- **同一发布运行的明确错误**：用户在 npm Trusted Publisher 的 Allowed actions 中允许 `publish` 和 `stage` 后，root 通过 GitHub API 重跑 run `47287972769` attempt 2。发布前门禁全部 success，但官方日志明确记录 `npm error code E403`、`npm error 403 Forbidden - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh - OIDC permission denied for this action`。已明确定位到 OIDC 直接发布（direct action）请求的认证/权限拒绝；具体 npm 配置为何未生效仍未确定。next.6 仍未发布。
+- 沿用 next.5 对 `publish.yml` 的调整：不设置 `actions/setup-node` 的 `registry-url`，减少它生成的 `.npmrc` 认证配置干扰。`registry-url`、占位 `_authToken` 与 `npm warn Unknown user config "always-auth"` 只能作为配置排查线索；警告本身不能证明 OIDC 交换被跳过、请求没有身份，更不能证明它是发布失败的唯一原因。移除该配置后 next.5、next.6 仍未成功。
+- 移除临时的 `.github/workflows/oidc-doctor.yml`。它与 `publish.yml` 是不同工作流，身份与 publisher 匹配条件不能直接互代；其认证失败不能证明 `publish.yml` 的 OIDC 交换失败。本机或诊断运行中的 `npm whoami` 失败也不能作为可信发布交换失败的证据。多个工作流可以分别配置匹配的 trusted publisher，不是只能存在一个工作流。
+- root 本轮实查 registry：版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`；next.4、next.5、next.6 均未发布成功。当前准备按仓库回退流程，从 `main` 的 `publish.yml` 手动选择 stage 模式，检出不可变 tag `v0.6.0-next.6`；尚未执行 stage，也未 publish，不升版本、不改 tag。stage 仍需要有效认证，不能无认证替代 OIDC；需要网页登录或审批时由用户自己在浏览器完成，不索取或记录一次性验证码。后续预发布仍使用 `next`，已推 tag 不改写、不删除重推。
 - 版本号只改 `package.json`（仓库约定）；`package-lock.json` 的根版本保持 `0.6.0-dev.0` 不变，`npm ci` 不校验该字段。
 - 本版源码与 next.5 相同，差异只有版本号、`publish.yml`、CHANGELOG 与文档。
 
 ## 0.6.0-next.5（候选版本，未发布）
 
-- 修复 npm 发布失败（`E404 Not Found - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh`）的第一步：`publish.yml` 里的 `actions/setup-node` 去掉了 `registry-url`。该选项会让 setup-node 往 runner 的 `.npmrc` 写入占位 `_authToken` 与 `always-auth=true`；npm 一旦认为「已有凭据」就不会再走 Trusted Publishing 的 OIDC 交换，PUT 以空身份发出、返回 404。失败日志里的 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。**（事后更正：这一步是必要但不充分的；真正的原因是 tag 打在非默认分支上，详见 0.6.0-next.6。）**
+- 为排查 npm 发布失败（`E404 Not Found - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh`），`publish.yml` 里的 `actions/setup-node` 去掉了 `registry-url`，减少生成的 `.npmrc` 认证配置干扰。**事后更正**：这是一项排查调整，不是已证实的修复，也不能称为必要条件；`always-auth` 警告不能证明发布时的 OIDC 交换或请求身份。next.5 仍在发布步骤失败；next.6 在远端 `main` 同源后也失败，其 attempt 2 已明确报告 OIDC direct action 权限拒绝，具体配置原因仍未确定（见顶部）。
 - 新增 `.github/workflows/oidc-doctor.yml`（仅 `workflow_dispatch`，只读、不发布）用于定位问题。**（该工作流在 next.6 已移除。）**
 - 版本号只改 `package.json`（仓库约定）；`package-lock.json` 的根版本保持 `0.6.0-dev.0` 不变，`npm ci` 不校验该字段。
-- 本版源码与 next.4 相同，差异只有发布工作流、新增的诊断工作流与版本号。next.4 因上述 OIDC 问题未发布：registry 仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`。
+- 本版源码与 next.4 相同，差异只有发布工作流、新增的诊断工作流与版本号。next.4 与 next.5 均在 npm 发布步骤失败，具体原因未确认；当时 registry 仍只有 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`。
 
 ## 0.6.0-next.4（候选版本）
 
@@ -38,11 +39,11 @@
 - 新增 `test/0.6.0-ui-unification.test.mjs`、`test/0.6.0-files-terminal.test.mjs`、`test/0.6.0-client-error-locale.test.mjs`。
 - 门禁快照：`npm run verify` 全绿（**1742 项 / 1741 通过 / 0 失败 / 1 跳过**）；`npm run build:client`、`node --check lib/client.js`、`npm run styles`（609 used / 654 styled / 0 without a rule）、`npm run docs:errors`（无 diff）、`npm run pack:check`（97 files）均通过；客户端 bundle **1,131,016 B**（上限 **1,258,291 B**）。
 - npm `latest` 仍为 **0.4.1**；**0.6.0-next.3 从未发布**。SSH 真机验收（断网恢复与长跑）仍待完成。
-- **发布状态（2026-12-04）**：`v0.6.0-next.4` tag 已推送，`publish.yml` 的前 9 步（`npm ci`、`npm run verify`、tag 与 `package.json` 校验、`npm run pack:check`、dist-tag 推导）全部通过，仅在最后的 `npm publish` 步骤失败，与 next.3 是同一失败点。registry 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`，next.4 未发布。本机 `npm whoami` 返回 401（此前的 npm token 已按安全建议吊销），所以无法改走本机发布，且本机无权下载 CI 日志。下一步要核对 npm 包上的 Trusted Publishing 连接（Publisher GitHub Actions、user `longguanhong0755`、repo `dsh-ssh`、workflow `publish.yml`）与账号状态；配置修正后从 Actions 页重跑同一 tag 即可，不必新开 tag。**（事后更正：重跑同一 tag 并不能修复此问题——工作流文件按 tag 快照，改好的工作流必须随新 tag 发布；真正原因是 setup-node 的 `registry-url` 抑制了 OIDC 交换，详见 0.6.0-next.5。）**
+- **发布状态（2026-12-04；next.4 历史记录）**：`v0.6.0-next.4` tag 已推送，`publish.yml` 的前 9 步（`npm ci`、`npm run verify`、tag 与 `package.json` 校验、`npm run pack:check`、dist-tag 推导）全部通过，仅在最后的 `npm publish` 步骤失败，与 next.3 是同一失败点。registry 当时仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`，next.4 未发布。本机 `npm whoami` 返回 401，只说明本机未认证，不证明 `publish.yml` 的 OIDC 交换失败。需核对发布工作流实际身份、npm 上匹配的 trusted publisher 与账号或权限状态。**事后更正**：若修复只涉及 npm 侧配置或瞬时服务故障，且确认该版本未发布，可以重跑同一 tag；若要改 tag 快照内的工作流、代码或锁文件，则必须使用新版本与新 tag，不改写、不删除重推已推 tag。不能把 `registry-url` 或默认分支位置写成已证实根因，详见 next.6。
 
 ## 0.6.0-next.3（候选版本，npm 发布失败）
 
-**next.3 tag 已推送，但未发布到 npm。** GitHub `publish.yml` 的 `npm ci`、`npm run verify`、tag 与 `package.json` 校验、`pack:check` 及 dist-tag 推导均通过；最后的 `npm publish` 收到 registry 错误 `E404: Not found or you do not have permission to access it`。该错误只能确认 registry 拒绝了发布，尚不能据此断定具体配置原因。`npm view` 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅有 `latest: 0.4.1`；next.3 未发布，`latest` 未变。`npm owner ls @looooong/dsh-ssh` 显示维护者为 `looooong`，本环境 `npm whoami` 返回 E401，没有已认证的 npm 账号。需进一步核实 Trusted Publishing、账号或权限配置；也可按发布流程改走 staged publishing 并由用户在浏览器审批。next.3 的代码与测试修复已完成；使用 `npm@latest` 的 Ubuntu / Node 24 诊断工作流已通过 verify。当前候选仍为 next.3，不提升到 next.4。正式版仍需真机断网与长跑验收。
+**next.3 tag 已推送，但未发布到 npm。** GitHub `publish.yml` 的 `npm ci`、`npm run verify`、tag 与 `package.json` 校验、`pack:check` 及 dist-tag 推导均通过；最后的 `npm publish` 收到 registry 错误 `E404: Not found or you do not have permission to access it`。该错误只能确认 registry 拒绝了发布，尚不能据此断定具体配置原因。`npm view` 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅有 `latest: 0.4.1`；next.3 未发布，`latest` 未变。`npm owner ls @looooong/dsh-ssh` 显示维护者为 `looooong`，本环境 `npm whoami` 返回 E401，没有已认证的 npm 账号。需进一步核实 Trusted Publishing、账号或权限配置；也可按发布流程改走 staged publishing 并由用户在浏览器审批。next.3 的代码与测试修复已完成；使用 `npm@latest` 的 Ubuntu / Node 24 诊断工作流已通过 verify。以上保留 next.3 发布失败时的历史状态；当前 next.6 仍未发布，见顶部更正。正式版仍需真机断网与长跑验收。
 
 ## 0.6.0-next.2（未发布，CI 失败）
 

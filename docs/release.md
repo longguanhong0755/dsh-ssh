@@ -6,17 +6,28 @@
 
 | 版本 | 阶段 | 发布目标 |
 |---|---|---|
-| `0.4.1` | 已发布 | `latest`（2026-11-30 核对，仍是默认安装通道） |
+| `0.4.1` | 已发布 | `latest`（2026-12-04 root 本轮核对，仍是默认安装通道） |
 | `0.6.0-next.0` | 未发布 | tag `v0.6.0-next.0` 已推，`publish.yml` 在 `npm ci` 因 EALLOWREMOTE 失败；不改写已推 tag |
 | `0.6.0-next.1` | 未发布 | tag `v0.6.0-next.1` 已推；Ubuntu / Node 24 的 `npm run verify` 在四个 `-R` 转发测试超时，未执行发布；根因及修复记录见 CHANGELOG next.2 |
 | `0.6.0-next.2` | 未发布，CI 失败 | tag 已推；`publish.yml` 两次都在 `npm run verify` 的 `npm pack --dry-run --json` 解析处失败；发布步骤未执行，`latest` 仍为 0.4.1 |
 | `0.6.0-next.3` | 未发布，npm registry 拒绝 | tag 已推；GitHub publish workflow 从 `npm ci` 到 dist-tag 推导的门禁均通过；`npm publish` 收到 E404 `Not found or you do not have permission to access it`，next.3 未发布，npm dist-tags 仍仅 `latest: 0.4.1` |
-| `0.6.0-next.4` | 候选版本，未发布 | 本地材料已准备；含侧栏远程设备图标修复；`latest` 仍为 0.4.1；真机验收未完成 |
+| `0.6.0-next.4` | 未发布，npm 发布失败 | tag 已推；含侧栏远程设备图标修复；发布前门禁通过，最后的 `npm publish` 失败；`latest` 未变 |
+| `0.6.0-next.5` | 未发布，npm 发布失败 | tag 已推；移除 `registry-url` 后仍在发布步骤失败，不能将该调整写成已证实修复 |
+| `0.6.0-next.6` | 当前候选，未暂存、未发布 | 不可变 tag 对应 `9f207f7`；run `47287972769` attempt 1 发布失败，attempt 2 发布前门禁全部 success，但官方日志明确为 E403 `OIDC permission denied for this action`；准备从 `main` 的 `publish.yml` 手动 stage，尚未执行 |
 | `0.6.0` | 正式版 | 验收通过后发 `latest` |
 
 - `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。npm 上现有版本只有 `0.0.0-stage`、`0.4.0`、`0.4.1`。
-- **next.3 当前结果**：tag 已推。GitHub publish workflow 的 `npm ci`、`npm run verify`、tag/version 校验、`pack:check` 与 dist-tag 推导均通过；最终 `npm publish` 被 npm registry 拒绝，错误为 E404 `Not found or you do not have permission to access it`。这只能确认 registry denial，不能单凭该响应断定具体配置原因。核对结果：`npm view` 只列 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅 `latest: 0.4.1`；`npm owner ls @looooong/dsh-ssh` 报维护者 `looooong`；本环境 `npm whoami` 为 E401，没有已认证 npm 账号。next.3 未发布、`latest` 未改变。代码与测试修复已完成，另一个使用 `npm@latest` 的 Ubuntu / Node 24 诊断运行 verify 通过。Trusted Publishing、账号或权限配置仍需核查，也可走 staged publishing 并由用户在浏览器审批；**以上是 next.3 发布失败时的状态记录**，后续 next.4 候选见下方发布状态。
-- **发布 verify 的 npm 输出格式必须兼容**：`publish.yml` 安装 `npm@latest`（next.2 失败时为 npm 12），而 `npm pack --dry-run --json` 在 npm 12 返回包名键控对象；npm ≤11 返回数组。next.2 的 workflow 两次均在该解析步骤失败、没有执行 publish，npm `latest` 仍为 0.4.1；这是 verify 输出解析兼容问题，不是 next.1 的 `-R` 转发故障。next.3 已包含对两种形状的兼容修复；本地 verify / pack:check 以及使用 `npm@latest` 的 Ubuntu / Node 24 诊断 verify 均通过。发布 workflow 的所有发布前门禁也通过，但 npm registry 在最后的 publish 步骤返回 E404；不得把该结果写成成功发布，具体拒绝配置原因尚未确定。
+- **next.3 历史结果**：tag 已推。GitHub publish workflow 的 `npm ci`、`npm run verify`、tag/version 校验、`pack:check` 与 dist-tag 推导均通过；最终 `npm publish` 被 npm registry 拒绝，错误为 E404 `Not found or you do not have permission to access it`。这只能确认 registry denial，不能单凭该响应断定具体配置原因。核对结果：`npm view` 只列 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅 `latest: 0.4.1`；`npm owner ls @looooong/dsh-ssh` 报维护者 `looooong`；本环境 `npm whoami` 为 E401，没有已认证 npm 账号。next.3 未发布、`latest` 未改变。代码与测试修复已完成，另一个使用 `npm@latest` 的 Ubuntu / Node 24 诊断运行 verify 通过。当时 Trusted Publishing、账号或权限配置仍需核查，也可走 staged publishing 并由用户在浏览器审批；**以上仅为 next.3 历史记录**，当前 next.6 的明确 OIDC 权限拒绝与 root 本轮 registry 核对见下方。
+- **next.6 状态与诊断更正（2026-12-04）**：远端 `main` 已快进到 `v0.6.0-next.6` 对应发布提交 `9f207f7`。run `47287972769` attempt 1 在 `npm publish` 失败；用户随后在 npm Trusted Publisher 的 Allowed actions 中允许 `publish` 和 `stage`，root 通过 GitHub API 重跑 attempt 2。发布前门禁全部 success，真实官方日志明确记录：
+
+  ```text
+  npm error code E403
+  npm error 403 Forbidden - PUT https://registry.npmjs.org/@looooong%2fdsh-ssh - OIDC permission denied for this action
+  ```
+
+  已确认 OIDC 直接发布（direct action）请求被权限拒绝；具体 npm 配置为何未生效仍未确定，不推断某个配置项就是根因。next.6 仍未发布。撤回「npm Trusted Publishing 只接受默认分支 tag」的强制断言；同源后仍失败，不能将默认分支合并写成已证实修复。`registry-url` 调整、`always-auth` 警告、旧的 `npm whoami` 失败或不同 `oidc-doctor.yml` 工作流的认证失败仍不能替代本次 `publish.yml` 的实际证据。
+- **registry 与下一步（root 本轮实查）**：版本仅 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅 `latest: 0.4.1`。当前准备按 §5 第 5 步从 `main` 的 `publish.yml` 手动 stage，检出不可变 `v0.6.0-next.6`；尚未执行 stage、未 publish，不升版本、不改 tag。暂存同样需要有效认证，不能把它描述成无认证绕过 OIDC。
+- **发布 verify 的 npm 输出格式必须兼容**：`publish.yml` 安装 `npm@latest`（next.2 失败时为 npm 12），而 `npm pack --dry-run --json` 在 npm 12 返回包名键控对象；npm ≤11 返回数组。next.2 的 workflow 两次均在该解析步骤失败、没有执行 publish，npm `latest` 仍为 0.4.1；这是 verify 输出解析兼容问题，不是 next.1 的 `-R` 转发故障。next.3 已包含对两种形状的兼容修复；本地 verify / pack:check 以及使用 `npm@latest` 的 Ubuntu / Node 24 诊断 verify 均通过。next.3 发布 workflow 的所有发布前门禁也通过，但 npm registry 在最后的 publish 步骤返回 E404；这属于 next.3 历史记录，不得把该结果写成成功发布；当前 next.6 attempt 2 的明确 E403 权限拒绝见上。
 - **锁文件必须指向 `registry.npmjs.org`**：`v0.6.0-next.0` 的 `npm ci` 就是因为 8 条 `resolved` 写着 `registry.npmmirror.com` 被托管运行器以 EALLOWREMOTE 拒绝。发布前 grep 一次 `package-lock.json`：`npmmirror` 出现次数必须是 0。本机 `.npmrc` 若把 registry 指向镜像，重跑 `npm install` 会把主机名改回去——要装依赖就临时用 `--registry=https://registry.npmjs.org`，或装完重新检查并只改 hostname。
 - `.github/workflows/publish.yml` 由**任何** `v*` tag 触发，dist-tag 由版本自动推导（见 §5）：版本里带 `-` 预发布段的走它自己的频道（`0.6.0-next.0` → `next`），只有纯 `X.Y.Z` 才写 `latest`。所以推预发布 tag **不会**把 `latest` 指到预发布上；万一首个预发布标识拿不到可用频道（纯数字，或字面就是 `latest`），回退到 `next` 而不是 `latest`。
 - 版本号只在 `package.json` 改，别的文件不写版本。`package-lock.json` 顶层的 `version` 由 npm 自己维护，包版本变了它可能滞后；实测（2026-11-30，临时目录里用当前 `package.json` + 旧锁文件跑 `npm ci --dry-run`）`npm ci` 不校验这个字段，退出码 0。要让锁文件跟上就跑一次 `npm install`，不为版本号单独手改它。
@@ -98,25 +109,28 @@ npm run e2e:bridge -- --host <host-a> --cancel
    ```
 
 4. 推 tag 触发 `publish.yml`：OIDC 可信发布（`permissions.id-token: write`），工作流里依次跑 `verify`、tag↔版本校验、`pack:check`，然后由 “dist-tag follows the version” 步骤推出 `DIST_TAG`，最后 `npm publish --access public --tag "$DIST_TAG"`。
-   - 触发条件是仓库里注册给 npm 的 **Trusted Publishing** 连接：Publisher `GitHub Actions`、user `longguanhong0755`、repo `dsh-ssh`、workflow `publish.yml`。这个连接若没注册，workflow 会在 publish 步骤失败，本机也没有 npm token 可替代（2026-11-30 核对：`npm whoami` 返回 401），只能走第 5 步。
-   - **tag 必须打在默认分支（`main`）上。** npm 的 Trusted Publishing 只接受与默认分支相关的 ref。打在功能分支 tag 上时，OIDC 端点存在、token 交换却被拒，`npm publish` 报 `E404 ... could not be found or you do not have permission`（`v0.6.0-next.3/.4/.5` 都是这样失败的，而打在 `main` 上的 `v0.4.1` 成功）。发版前先确认 `main` 已包含要发布的提交：`git rev-list --left-right --count origin/main...<branch>` 左侧必须是 0。
-   - **别给 `actions/setup-node` 设 `registry-url`。** 它会往 runner 的 `.npmrc` 写占位 `_authToken` 和 `always-auth=true`；npm 一旦认为已配凭据就不再尝试 OIDC 交换，同样得到 `E404`。日志里出现 `npm warn Unknown user config "always-auth"` 就是这条 .npmrc 的指纹。
-   - 一次失败可能同时叠加上面两条；排查顺序：先看 tag 是否在 `main` 上，再看工作流有没有 `registry-url`。
-   - 仓库里只应有一个工作流执行 `npm publish`。新增第二个发布入口（哪怕只是 `workflow_dispatch`）都会和 npm 上登记的 trusted-publisher 条目错配。
+   - 可信发布需要 npm 包设置中的 **Trusted Publishing** 连接与实际执行身份匹配：Publisher `GitHub Actions`、仓库 owner/repo、workflow `publish.yml`，以及配置了 environment 时的相应条件；还需核对 Allowed actions。最新 npm 的默认 Allowed actions 可能仅允许 `stage`，不能默认已允许直接 `publish`。但本轮用户已勾选 `publish` 和 `stage`，attempt 2 的 direct action 仍收到 E403；不能将「默认仅 stage」写成此次已证实根因。规则与配置入口见 [npm Trusted Publishers 官方文档](https://docs.npmjs.com/trusted-publishers/)。不把「OIDC 端点存在」等同于「npm 已接受身份」；本机 `npm whoami` 返回 401 只说明本机未认证，不代表 Actions 的可信发布状态。OIDC 无法恢复时按第 5 步回退。
+   - **不把默认分支位置当作 npm 的强制条件或已证实根因。** next.6 在远端 `main` 与 tag 同源后仍发布失败；`v0.4.1` 的成功与 next.3–next.5 tag 的失败也不足以推导出默认分支限制。核对 tag 指向的提交与实际 workflow 快照，不能仅凭分支名称判断认证结果。
+   - 当前 `publish.yml` 不设置 `actions/setup-node` 的 `registry-url`，减少生成的 `.npmrc` 认证配置干扰。排查时检查 npm/Node 版本、registry 与认证配置是否冲突，不输出 token；占位 `_authToken` 或 `npm warn Unknown user config "always-auth"` 是线索，不是 OIDC 交换被跳过或唯一根因的证据。next.5、next.6 在移除该配置后仍失败。
+   - **诊断证据必须来自同一发布运行。** 保留 run 与 attempt、tag、实际 workflow、npm 版本及 publish 错误，区分端点可用、身份交换、发布授权与 registry 拒绝；旧 E404 本身不能证明其中哪一层失败。本轮 run `47287972769` attempt 2 的官方 E403 `OIDC permission denied for this action` 已明确指向 OIDC direct action 的权限拒绝，但不能进一步推断 npm 配置为何未生效。`npm whoami` 不是可信发布的判定门禁，另一个 `oidc-doctor.yml` 的认证失败也不能直接替代 `publish.yml` 的交换证据。
+   - 多个工作流可以分别配置匹配的 trusted publisher；不存在「只能有一个工作流」的普遍限制。新增或诊断工作流要核对它自己的匹配条件与权限，不借用其他工作流的成功或失败作结论。当前已移除临时诊断工作流，只保留 `publish.yml` 作为发布入口。
    - dist-tag 规则：版本带 `-` 时取首个预发布标识的前导字母（`next`、`rc`、`beta`）；纯数字标识或字面 `latest` 回退 `next`；不带 `-` 才是 `latest`。改这段逻辑就同步改 `test/0.5.0-release-ci.test.mjs` 覆盖的契约和本地演练用例。
-5. OIDC 不可用时按 AGENTS.md §8 回退：`npm stage publish` + 由用户自己在浏览器完成审批；预发布同样要带 `--tag next`。**不执行 `npm logout`、不碰 2FA/TOTP、不索要一次性验证码。**
+5. 直接 OIDC 发布不可用时按 AGENTS.md §8 回退 staged publishing：`npm stage publish --access public --tag next`，暂存成功后再由用户自己在浏览器完成审批；详见 [npm stage 官方文档](https://docs.npmjs.com/cli/v11/commands/npm-stage/)。**stage 也需要有效认证与相应权限**：可以使用匹配且允许 `stage` 的 Trusted Publisher OIDC 身份，或其他有效 npm 认证；它不是无认证替代 OIDC，direct action 被拒绝也不证明 stage 一定成功。
+   - 当前只准备从 `main` 的 `publish.yml` 手动选择 stage 模式，并以不可变 `v0.6.0-next.6` 为 checkout ref；尚未执行 stage、未 publish，不升版本、不改 tag，也不把当前工作树文档混入该 tag 的包。暂存成功不等于公开发布，必须等用户完成浏览器审批并核对 registry 后才能写成已发布。
+   - 若有效认证需要网页登录，让用户自己在自己的浏览器完成登录及审批；agent 不代填密码或验证码，不索取、不记录、不转发 OTP。**不执行 `npm logout`、不碰 2FA/TOTP、不索要一次性验证码。**
 6. 发布后核对 `npm view @looooong/dsh-ssh dist-tags versions`：预发布只应新增对应频道（如 `next`），`latest` 指向不变；正式版才应改 `latest`。
 7. 任何一步失败就停：保留现场、先看是哪一步红（门禁 / tag 校验 / 打包审计 / OIDC 认证 / 版本已存在）。修法分两种，别搞混：
-   - 失败只是瞬时的（网络、托管服务、OIDC 抖动），**代码和锁文件都不用改** → 从 Actions 页重跑同一个 tag 的 workflow 一次。
-   - 失败需要改代码、锁文件或文档 → 那个 tag 指向的提交本身就是坏的，重跑没用（`v0.6.0-next.0` 的 registry 主机名与 `v0.6.0-next.2` 的 npm 12 pack JSON 解析都属于此类）。**不改写、不删除已推 tag**，改版本号发下一个预发布（修复 next.2 后用 `next.3`；若 next.3 打 tag 后仍需代码修复，则继续用 `next.4`）并推新 tag；npm 上同一个版本不能被覆盖，所以也不能复用版本号。
+   - 失败只是瞬时服务问题，或只需修正 npm 侧 publisher/权限配置，**tag 快照内的工作流、代码和锁文件都不用改** → 先核对 registry，确认该版本未发布，再从 Actions 页重跑同一个 tag 的 workflow 一次；不能未诊断就反复重跑。
+   - 失败需要改工作流、代码、锁文件或随包文档 → 重跑仍使用原 tag 快照，不会带上这些修改（`v0.6.0-next.0` 的 registry 主机名与 `v0.6.0-next.2` 的 npm 12 pack JSON 解析都属于此类）。**不改写、不删除已推 tag**，改版本号发下一个预发布并推新 tag；npm 上已发布的同一版本不能被覆盖。
+   - 第 5 步从 `main` 手动 stage 是切换发布入口、检出既有不可变 tag，不是改写 tag 快照；若包内容保持 `v0.6.0-next.6` 原样且 registry 确认未发布，不因切换入口就升版本。上述新版本规则适用于确实要修改 tag 内工作流或随包内容的情况。
    - 两种情况都不为了让它过而放宽门禁；已经发出去的版本只按 §6 处理。
 
 ## 6. 回滚
 
 - 发错或门禁漏项：先 `npm deprecate` 说明问题，再发 patch 版本。**不删已发布的版本**，别人可能已经拉过。
-- 代码回滚用 `git revert` 或回退到上一个 tag 重新发版；本仓库 `main` 保持 0.4.1 可回退。
+- 代码回滚用 `git revert` 或基于经过验收的 tag 准备新版本；远端 `main` 已快进到 next.6，不再把它描述为 0.4.1 回退点。稳定版回退基线保留为 `v0.4.1`，不改写已推 tag。
 - 远端运行时不用跟着回滚：设备页「重新安装远端服务」按桌面端版本重装，工作区与任务保留。
-- 已推的 tag 不回滚删除再重推；同一版本重跑 `publish.yml` 只会失败在重复版本上，属预期。
+- 已推的 tag 不回滚删除再重推；已发布版本重跑 `publish.yml` 会因重复版本失败。未发布版本只有满足 §5 第 7 步的条件才能重跑。
 - 预发布发错频道（例如把 `next` 指到了不想要的构建）：先发新的预发布版本号覆盖该频道，不要删版本；必要时 `npm dist-tag add @looooong/dsh-ssh@0.4.1 latest` 把 `latest` 拉回经过验收的版本。
 
 ## 7. 安全与隐私
@@ -130,5 +144,5 @@ npm run e2e:bridge -- --host <host-a> --cancel
 ## 8. 发布说明
 
 - GitHub Release 直接使用 `CHANGELOG.md` 对应段落，不另写一套。
-- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。**当前候选为 0.6.0-next.4，尚未发布**：侧栏 SSH/WSL/Docker 远程工作区图标分别为云朵/显示器/盒子，本地文件夹图标保持不变；回归测试覆盖本地隔离与清理。门禁快照为 verify 1684 pass / 0 fail / 1 skip，bundle 1,121,193 B（上限 1,258,291 B）。npm `latest` 仍为 0.4.1；next.3 从未发布。真机断网恢复与长跑验收仍未完成。next.0–next.3 的历史发布状态见上方版本表及记录，不得写成已发布。
+- `README.md` / `README.en.md` 在 0.6.0 正式发布时把预发布状态段改成正式版，并重拍或替换仍显示旧术语（项目）的截图。**当前候选为 0.6.0-next.6，尚未暂存、未公开发布**：run `47287972769` attempt 2 的发布前门禁全部 success，但 `npm publish` 明确返回 E403 `OIDC permission denied for this action`。已确认 direct action 权限拒绝，具体 npm 配置原因仍待核查；当前只准备 stage 回退，不宣称已执行或成功。侧栏 SSH/WSL/Docker 远程工作区图标分别为云朵/显示器/盒子，本地文件夹图标保持不变；回归测试覆盖本地隔离与清理。next.4 的历史门禁快照见 CHANGELOG，不冒充本轮实测。root 本轮 registry 核对仍仅 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest: 0.4.1`；next.0–next.6 均未发布。后续预发布仍走 `next`；真机断网恢复与长跑验收仍未完成。
 - 发布说明里点明：真机验收覆盖的是 Linux 主机与 WSL；Docker 链路以本机容器验证为准，没有对应环境的用户不要据此推断。

@@ -11,7 +11,7 @@
 
 在远程机器上跑一个常驻的 dsh，本机只负责选目录、聊天、看状态。关掉本机 dsh，远程的 agent 和正在生成的回答继续跑；终端、文件、端口转发都在本机 dsh 里用。
 
-> **当前候选版本 0.6.0-next.4，尚未发布到 npm**：本版改进侧栏远程工作区图标，SSH 显示云朵、WSL 显示器、Docker 盒子；本地工作区文件夹图标不变，并有回归测试覆盖图标隔离与清理。npm `latest` 仍为 0.4.1，0.6.0-next.3 从未发布。SSH 真机断网恢复与长跑验收仍未完成，因此这不是正式版。
+> **当前候选版本 0.6.0-next.6，尚未发布到 npm**：本版改进侧栏远程工作区图标，SSH 显示云朵、WSL 显示器、Docker 盒子；本地工作区文件夹图标不变，并有回归测试覆盖图标隔离与清理。npm `latest` 仍为 0.4.1，0.6.0-next.3 / next.4 / next.5 均未发布。SSH 真机断网恢复与长跑验收仍未完成，因此这不是正式版。
 >
 > 适用 DeepSeek Harness Desktop 0.2.x（本机 Node ≥ 22）。远端 dsh 版本跟随你本机已装的那一个，不需要单独挑版本。
 >
@@ -128,7 +128,7 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **注意**：npm `latest` 仍是 0.4.1，next.4 尚未发布；0.6.0-next.3 从未发布。next.4 候选含侧栏远程设备图标修复，但 npm 安装方式目前仍会安装 latest。若要试用当前候选，请按方式一从仓库安装；SSH 真机断网恢复与长跑验收仍待完成。
+> **注意**：npm `latest` 仍是 0.4.1，0.6.0-next.6 尚未发布；next.3 / next.4 / next.5 均未发布。next.6 候选含侧栏远程设备图标修复，但 npm 安装方式目前仍会安装 latest。若要试用当前候选，请按方式一从仓库安装；SSH 真机断网恢复与长跑验收仍待完成。
 
 装完**完全退出并重启** DeepSeek Harness（不是关窗口，是退出进程），侧边栏出现「SSH 远程」即成功。插件只改 profile 清单和 node_modules 链接，不碰任何远程服务器。
 
@@ -246,7 +246,7 @@ dsh-ssh-install --profile desktop
 - 文本编辑上限 10 MB，预览上限 256 KiB，超过只能下载；本机编辑器只对 SSH 设备开放；
 - 终端需要远端是 POSIX shell 环境，`-R` 转发需要 sshd 允许 `AllowTcpForwarding`；
 - 端口转发只绑定回环地址，不监听 `0.0.0.0`；
-- 真机 30 秒断网与 8 小时长跑验收还没完成；next.2 两次发布工作流均在 npm 12 的 pack JSON 解析处失败且未发布。next.3 修复了该兼容问题且 Ubuntu / Node 24 诊断 verify 通过，但其发布工作流最终在 npm publish 阶段收到 registry E404，next.3 未发布；当前 next.4 仍是未发布候选，不是正式版。
+- 真机 30 秒断网与 8 小时长跑验收还没完成，0.6.0-next.6 仍是预发布候选，不是正式版。最近发布工作流第 2 次尝试的门禁均通过，但实际发布收到 E403（`OIDC permission denied for this action`），未发布到 npm。暂存发布回退仅在准备中，尚未执行；npm `latest` 仍为 0.4.1，next.3 / next.4 / next.5 均未发布。
 
 ---
 

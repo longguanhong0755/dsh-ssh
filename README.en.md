@@ -11,7 +11,7 @@
 
 A long-running dsh lives on the remote machine; the local app only picks folders, chats and shows state. Quit the local app and the remote agent keeps working — terminals, files and port forwards all stay inside the local dsh.
 
-> **0.6.0-next.4 is the current candidate and has not been published to npm**: it updates remote workspace sidebar icons by device type (cloud for SSH, monitor for WSL, box for Docker) while leaving local folder icons unchanged, with regression coverage for isolation and cleanup. npm `latest` remains 0.4.1; 0.6.0-next.3 was never published. Real-host SSH disconnect/recovery and soak acceptance are still outstanding, so this is not a GA release.
+> **0.6.0-next.6 is the current candidate and has not been published to npm**: it updates remote workspace sidebar icons by device type (cloud for SSH, monitor for WSL, box for Docker) while leaving local folder icons unchanged, with regression coverage for isolation and cleanup. npm `latest` remains 0.4.1; 0.6.0-next.3 / next.4 / next.5 were never published. Real-host SSH disconnect/recovery and soak acceptance are still outstanding, so this is not a GA release.
 >
 > For DeepSeek Harness Desktop 0.2.x (local Node ≥ 22). The remote dsh version follows the one installed locally; you do not pick a version per host.
 > Repository `dsh-ssh`, npm package `@looooong/dsh-ssh` (the plugin ID matches the package name).
@@ -127,7 +127,7 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **Note**: npm `latest` remains 0.4.1 and next.4 is not published; 0.6.0-next.3 was never published. The next.4 candidate includes the remote-device sidebar icon fix, but installing from npm still installs `latest`. To try the current candidate, use option 1 to install from the repository. Real-host SSH disconnect/recovery and soak acceptance remain outstanding.
+> **Note**: npm `latest` remains 0.4.1 and 0.6.0-next.6 is not published; next.3 / next.4 / next.5 were never published. The next.6 candidate includes the remote-device sidebar icon fix, but installing from npm still installs `latest`. To try the current candidate, use option 1 to install from the repository. Real-host SSH disconnect/recovery and soak acceptance remain outstanding.
 
 Then **fully quit and restart** DeepSeek Harness (quit the process, not the window). An "SSH Remote" panel in the sidebar means it loaded. The installer only edits the profile manifest and a node_modules link; it never touches a remote server.
 
@@ -245,7 +245,7 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 - Text editing is capped at 10 MB and preview at 256 KiB; anything larger is download-only. The local editor is SSH-only;
 - The terminal needs a POSIX shell on the remote, and `-R` forwarding needs `AllowTcpForwarding` in sshd;
 - Port forwards bind loopback only and never `0.0.0.0`;
-- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished. The `0.6.0-next.2` publish-workflow attempts failed at npm 12 pack-JSON parsing; next.3 fixed that compatibility issue and passed Ubuntu / Node 24 diagnostic verify, but its publish workflow ended with registry E404 at `npm publish`, so next.3 was not published. The current next.4 is still an unpublished candidate, not a GA release.
+- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished; 0.6.0-next.6 remains a prerelease candidate, not a GA release. All gates passed in the latest workflow's second attempt, but the actual publish failed with E403 (`OIDC permission denied for this action`); it was not published to npm. The staged-publish fallback is only being prepared and has not run. npm `latest` remains 0.4.1; next.3 / next.4 / next.5 were never published.
 
 ---
 

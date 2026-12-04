@@ -13,7 +13,24 @@ name: Publish
 
 on:
   push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish.yml'
+      - 'scripts/npm-oidc-diagnose.mjs'
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Exchange-only diagnostics or manually stage an existing next tag'
+        type: choice
+        required: true
+        default: diagnostics
+        options: [diagnostics, stage]
+      release_tag:
+        description: 'Existing next prerelease tag to stage; never a branch or stable release'
+        type: string
+        required: true
+        default: v0.6.0-next.6
 
 permissions:
   contents: read
@@ -24,21 +41,105 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  diagnostics:
+    name: OIDC exchange only (no package upload)
+    if: (github.event_name == 'workflow_dispatch' && inputs.mode == 'diagnostics') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # This is the registered workflow identity, not a separate doctor workflow.
+      # It requests one GitHub ID token and exchanges it once with npm. No package
+      # upload, lifecycle script, version change, or npm configuration is involved.
+      # Success proves exchange only, not direct-publication permission or the
+      # first successful publish required to validate a new trust configuration.
+      - name: probe registered workflow identity without uploading
+        run: node scripts/npm-oidc-diagnose.mjs
+
+  stage:
+    name: manually stage an existing next prerelease
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'stage' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Validate before checkout. Input is data in env, never shell source.
+      - name: validate next release tag input
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          node -e '
+            const tag = process.env.RELEASE_TAG || "";
+            const core = "(?:0|[1-9][0-9]*)";
+            const numeric = "(?:0|[1-9][0-9]*)";
+            const nonNumeric = "(?:[0-9]*[A-Za-z-][0-9A-Za-z-]*)";
+            const identifier = `(?:${numeric}|${nonNumeric})`;
+            const pattern = new RegExp(`^v${core}\\.${core}\\.${core}-next(?:\\.${identifier})*$`, "u");
+            if (tag.length > 128 || /[\s\x00-\x1f\x7f]/u.test(tag) || !pattern.test(tag)) {
+              throw new Error("release_tag must be a strict vX.Y.Z-next prerelease tag");
+            }
+            console.log(`validated next prerelease tag ${tag}`);
+          '
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # The workflow identity stays on main; the package is the existing tag.
+      # Resolve a commit, not a branch-like expression, and require it to remain
+      # an ancestor of the current remote main before any package scripts run.
+      - name: validate immutable tagged candidate
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const tag = process.env.RELEASE_TAG;
+            const commit = execFileSync("git", ["rev-parse", "--verify", `refs/tags/${tag}^{commit}`], { encoding: "utf8" }).trim();
+            const head = execFileSync("git", ["rev-parse", "--verify", "HEAD"], { encoding: "utf8" }).trim();
+            if (!/^[a-f0-9]{40}$/u.test(commit) || head !== commit) {
+              throw new Error("checkout HEAD must equal the resolved release tag commit");
+            }
+            if (tag === "v0.6.0-next.6" && commit !== "9f207f7f7877d6777d67dd5608718a3f599fbfeb") {
+              throw new Error("next.6 must remain pinned to the approved immutable candidate commit");
+            }
+            execFileSync("git", ["merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"], { stdio: "inherit" });
+            const pkg = require("./package.json");
+            if (pkg.name !== "@looooong/dsh-ssh" || pkg.version !== tag.slice(1)) {
+              throw new Error("candidate package name/version must match the requested next release tag");
+            }
+            console.log(`staging candidate ${pkg.name}@${pkg.version} at ${commit}`);
+          '
+      - run: npm install --global npm@latest
+      - run: npm ci
+      - run: npm run verify
+      - run: npm run pack:check
+      # This uploads only to staging; a maintainer must separately approve it.
+      - run: npm stage publish --access public --tag next
+
   publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     name: publish ${{ github.ref_name }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # `registry-url` is deliberately absent. It makes setup-node write an
-      # .npmrc containing an `_authToken` line whose value is an unset-env
-      # placeholder, plus `always-auth=true`. npm treats any configured
-      # credential as authoritative, so it never attempts the Trusted Publishing
-      # OIDC exchange: the PUT goes out unauthenticated and the registry answers
-      # `E404 ... could not be found or you do not have permission`, which reads
-      # like a permissions problem while OIDC was never tried. The
-      # `npm warn Unknown user config "always-auth"` line in the log is this
-      # file's fingerprint. npm already defaults to registry.npmjs.org, so
-      # nothing needs to be set here.
+      # npm already defaults to registry.npmjs.org, so registry-url is unnecessary.
+      # npm 11.19.1 and 12.2.3 attempt OIDC before checking fallback credentials;
+      # an existing auth configuration does not itself skip that exchange.
+      # Exchange failures are swallowed by the CLI and can surface as ENEEDAUTH
+      # or a later registry error. Use the exchange-only diagnostics above to
+      # distinguish GitHub token acquisition from npm exchange failure.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
