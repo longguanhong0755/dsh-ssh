@@ -22,6 +22,7 @@
 - 新增 `test/0.6.0-ui-unification.test.mjs`、`test/0.6.0-files-terminal.test.mjs`、`test/0.6.0-client-error-locale.test.mjs`。
 - 门禁快照：`npm run verify` 全绿（**1742 项 / 1741 通过 / 0 失败 / 1 跳过**）；`npm run build:client`、`node --check lib/client.js`、`npm run styles`（609 used / 654 styled / 0 without a rule）、`npm run docs:errors`（无 diff）、`npm run pack:check`（97 files）均通过；客户端 bundle **1,131,016 B**（上限 **1,258,291 B**）。
 - npm `latest` 仍为 **0.4.1**；**0.6.0-next.3 从未发布**。SSH 真机验收（断网恢复与长跑）仍待完成。
+- **发布状态（2026-12-04）**：`v0.6.0-next.4` tag 已推送，`publish.yml` 的前 9 步（`npm ci`、`npm run verify`、tag 与 `package.json` 校验、`npm run pack:check`、dist-tag 推导）全部通过，仅在最后的 `npm publish` 步骤失败，与 next.3 是同一失败点。registry 仍只列出 `0.0.0-stage`、`0.4.0`、`0.4.1`，`latest` 保持 `0.4.1`，next.4 未发布。本机 `npm whoami` 返回 401（此前的 npm token 已按安全建议吊销），所以无法改走本机发布，且本机无权下载 CI 日志。下一步要核对 npm 包上的 Trusted Publishing 连接（Publisher GitHub Actions、user `longguanhong0755`、repo `dsh-ssh`、workflow `publish.yml`）与账号状态；配置修正后从 Actions 页重跑同一 tag 即可，不必新开 tag。
 
 ## 0.6.0-next.3（候选版本，npm 发布失败）
 
