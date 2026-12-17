@@ -41,7 +41,7 @@
 // `node --check` (Node's `--check` only accepts one file). Failures are collected
 // and printed sorted by path so the output is stable.
 import { execFile } from 'node:child_process'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -57,6 +57,12 @@ const GATE_TEST_FILE = /^gate-[^/]+\.test\.mjs$/u
 // Node startup + AV scanning dominates a single-file `--check`; a small bounded
 // pool is the sweet spot (more only adds scheduler noise on a low-core CI runner).
 const MAX_CONCURRENCY = 8
+// Node bug #65202: before Node 24, `node --check` exits 0 for an ambiguous .js
+// file (no nearest package.json "type") that mixes ESM syntax with a genuine
+// syntax error. --experimental-default-type=module makes the parser read it as
+// ESM so the error surfaces; Node 24 fixed the bug and removed the flag.
+const NODE_MAJOR = Number(process.versions.node.split('.')[0])
+const CHECK_ARGS = NODE_MAJOR < 24 ? ['--experimental-default-type=module', '--check'] : ['--check']
 
 /** POSIX path of `abs` under `root`, for messages and stable sorting. */
 function relPath(root, abs) {
@@ -172,7 +178,7 @@ export async function checkFiles(files, { concurrency = Math.min(MAX_CONCURRENCY
       const file = files[next]
       next += 1
       await new Promise((resolve) => {
-        execFile(process.execPath, ['--check', file], { encoding: 'utf8' }, (error, _stdout, stderr) => {
+        execFile(process.execPath, [...CHECK_ARGS, file], { encoding: 'utf8' }, (error, _stdout, stderr) => {
           if (error) failures.push({ file: relPath(root, file), detail: (stderr || error.message || '').trim() })
           resolve()
         })
@@ -184,7 +190,19 @@ export async function checkFiles(files, { concurrency = Math.min(MAX_CONCURRENCY
   return failures
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Compare canonical paths: on macOS tmpdir is /var/folders (a symlink to
+// /private/var), so argv[1] and import.meta.url can spell the same file
+// differently and a copied gate script would silently skip its main block.
+function isCliEntry() {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync.native(fileURLToPath(import.meta.url)) === realpathSync.native(process.argv[1])
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href
+  }
+}
+
+if (isCliEntry()) {
   for (const dir of partDirs()) checkPartHeaders(dir, repoRoot)
   const files = collectFiles()
   if (files.length === 0) {

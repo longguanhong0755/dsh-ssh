@@ -434,14 +434,28 @@ test('A9 快照遍历确定性处理条目消失，保留后续清单，其它�
     }
     const originalStat = fs.lstatSync
     const originalRead = fs.readdirSync
-    const rel = (path) => relative(target, path).split(sep).join('/')
+    // Node 22 fs internals may hand a Buffer path to the mocked calls; normalize
+    // only for the path arithmetic, the originals always get the original path.
+    const text = (path) => (typeof path === 'string' ? path : path instanceof Uint8Array ? Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString('utf8') : path)
+    const rel = (path) => relative(target, text(path)).split(sep).join('/')
     let mode = null
+    let removing = false
     const hits = []
     const inject = (operation, path) => {
+      // Node 22's fs.rmSync calls the mocked lstatSync/readdirSync itself while
+      // deleting the injected target; those internal calls are not new hits.
+      if (removing) return
       const name = rel(path)
       if (mode && mode.operation === operation && mode.path === name) {
         hits.push(operation + ':' + name)
-        if (mode.remove) fs.rmSync(path, { recursive: true, force: true })
+        if (mode.remove) {
+          removing = true
+          try {
+            fs.rmSync(path, { recursive: true, force: true })
+          } finally {
+            removing = false
+          }
+        }
         throw Object.assign(new Error('injected ' + mode.code + ' at ' + name), { code: mode.code })
       }
     }
@@ -452,7 +466,9 @@ test('A9 快照遍历确定性处理条目消失，保留后续清单，其它�
     mock.method(fs, 'readdirSync', (path, ...args) => {
       inject('readdir', path)
       // 顺序固定，确保消失点之前和之后都真的有已检查/待检查的条目。
-      return originalRead(path, ...args).sort((a, b) => a.name.localeCompare(b.name))
+      // Node 22's fs.rmSync calls readdirSync without withFileTypes (plain
+      // names, not Dirents); sort both shapes without dropping either.
+      return originalRead(path, ...args).sort((a, b) => String(a?.name ?? a).localeCompare(String(b?.name ?? b)))
     })
     syncBuiltinESMExports()
     try {
@@ -891,8 +907,11 @@ test('C6d 真驱动仅放行 state/bridge 数字原子写形状，未知路径�
     const target = join(process.env.HOME, '.dsh', 'ssh-remote')
     const original = fs.readdirSync
     let reads = 0
+    // Node 22 fs internals may pass a Buffer path; compare its text form but
+    // hand the original path to the original readdirSync.
+    const text = (path) => (typeof path === 'string' ? path : path instanceof Uint8Array ? Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString('utf8') : path)
     mock.method(fs, 'readdirSync', (path, ...args) => {
-      if (resolve(path) === resolve(target)) {
+      if (resolve(text(path)) === resolve(target)) {
         reads += 1
         if (reads === 2) {
           const file = join(target, scenario.path)

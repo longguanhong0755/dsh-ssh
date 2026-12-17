@@ -796,10 +796,13 @@ export class RemoteStore {
     const pending = this.secretsPending()
     if (pending.length === 0) return null
     this.secretHydration = new Promise((resolve) => {
+      // Not unref'd on purpose: this 0ms defer is what settles the awaited
+      // secretHydration promise, and Node 22's node:test would cancel the test
+      // if an unref'd timer were the only live handle. The handle stays captured
+      // (not bare) so the timer audit sees it as kept; it fires once.
       const timer = setTimeout(() => {
         void this.hydrateSecretsBatch(pending).then(resolve).catch(() => resolve(0))
       }, 0)
-      if (typeof timer.unref === 'function') timer.unref()
     })
     return this.secretHydration
   }

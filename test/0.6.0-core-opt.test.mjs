@@ -702,17 +702,26 @@ test('ST-01: a failing hydration keeps the existing "enter the password again" m
     log: (level, message) => warnings.push([level, message]),
     hydrateSecret: async () => { throw new Error('vault locked') }
   })
-  await assert.rejects(
-    () => pool.connectConfig({
-      id: 'h1',
-      host: 'vault.example',
-      port: 22,
-      username: 'deploy',
-      hostKeyMode: 'off',
-      auth: { kind: 'password', password: '', passphrase: '', secretBackend: 'windows' }
-    }),
-    /系统凭据库中没有该设备的密码/u
-  )
+  // CI runners (notably macOS) export SSH_AUTH_SOCK; connectConfig would then
+  // fall back to the agent instead of rejecting for the missing password.
+  const savedAuthSock = process.env.SSH_AUTH_SOCK
+  delete process.env.SSH_AUTH_SOCK
+  try {
+    await assert.rejects(
+      () => pool.connectConfig({
+        id: 'h1',
+        host: 'vault.example',
+        port: 22,
+        username: 'deploy',
+        hostKeyMode: 'off',
+        auth: { kind: 'password', password: '', passphrase: '', secretBackend: 'windows' }
+      }),
+      /系统凭据库中没有该设备的密码/u
+    )
+  } finally {
+    if (savedAuthSock === undefined) delete process.env.SSH_AUTH_SOCK
+    else process.env.SSH_AUTH_SOCK = savedAuthSock
+  }
   assert.equal(warnings.some(([level, message]) => level === 'warn' && message.includes('vault locked')), true)
 })
 

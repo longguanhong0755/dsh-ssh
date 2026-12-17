@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -152,9 +153,18 @@ test('displayConfigPath: case differences still count as home on Windows', async
     assert.equal(displayConfigPath(join(home, '.SSH', 'config'), home), '~/.ssh/config')
     assert.equal(displayConfigPath(slashes(home).toLowerCase(), home.toUpperCase()), '~')
   } else {
-    // POSIX filesystems are case-sensitive, so upper-casing a real home is a
-    // different directory and must not inherit its `~`.
-    assert.equal(displayConfigPath(config, home.toUpperCase()), OTHER_FILE_LABEL)
+    // POSIX filesystems are usually case-sensitive, but macOS's default APFS
+    // volume is case-insensitive: upper-casing a real home can still name the
+    // same existing directory. Ask the filesystem which behavior this volume
+    // has instead of assuming.
+    let sameDir = false
+    try {
+      sameDir = realpathSync.native(home.toUpperCase()) === realpathSync.native(home)
+    } catch {
+      sameDir = false
+    }
+    const expected = sameDir ? '~/.ssh/config' : OTHER_FILE_LABEL
+    assert.equal(displayConfigPath(config, home.toUpperCase()), expected)
   }
 })
 

@@ -68,7 +68,7 @@
 //
 // Usage
 //   node scripts/check-fire-and-forget.mjs       # exit 1 on findings or stale entries
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -720,7 +720,19 @@ export function formatFindings(findings) {
     .join('\n')
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Compare canonical paths: on macOS tmpdir is /var/folders (a symlink to
+// /private/var), so argv[1] and import.meta.url can spell the same file
+// differently and a copied gate script would silently skip its main block.
+function isCliEntry() {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync.native(fileURLToPath(import.meta.url)) === realpathSync.native(process.argv[1])
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href
+  }
+}
+
+if (isCliEntry()) {
   const shapeErrors = [...checkWhitelistShape(), ...checkWhitelistShape(THEN_WHITELIST, [])]
   if (shapeErrors.length) {
     console.error(`fire-and-forget: a whitelist is malformed:\n  ${shapeErrors.join('\n  ')}`)
