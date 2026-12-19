@@ -13,11 +13,12 @@ import { fileURLToPath } from 'node:url'
 
 import { runtimeMethods } from '../lib/remote/runtime.js'
 import { ERROR_CATALOG } from '../lib/errors.js'
+import { JobManager } from '../lib/jobs.js'
 import { registerHostRoutes } from '../lib/routes/hosts.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
-function makeHarness({ version, settings = { dshVersion: '0.6.0-dev.0' } } = {}) {
+function makeHarness({ version, settings = { dshVersion: '0.6.0-dev.0' }, jobs: injectedJobs = null } = {}) {
   const host = {
     id: 'h-1',
     name: 'buildhost',
@@ -55,6 +56,7 @@ function makeHarness({ version, settings = { dshVersion: '0.6.0-dev.0' } } = {})
     stopWorkspace: [],
     startWorkspace: [],
     ensureRuntime: [],
+    reinstallRuntime: [],
     pool: 0
   }
   const manager = {
@@ -69,6 +71,16 @@ function makeHarness({ version, settings = { dshVersion: '0.6.0-dev.0' } } = {})
     async ensureRuntime(target, options) {
       calls.ensureRuntime.push({ hostId: target.id, ...options })
       return { ok: true }
+    },
+    async reinstallRuntime(target, options) {
+      calls.reinstallRuntime.push({
+        hostId: target.id,
+        version: options.version,
+        onLog: options.onLog,
+        bridge: options.bridge,
+        workspaceIds: store.workspaces.filter((row) => row.hostId === target.id).map((row) => row.id)
+      })
+      return { ok: true, started: ['w-1', 'w-2'], stopped: ['w-1', 'w-2'], keptStopped: [] }
     }
   }
   const bridge = {
@@ -82,7 +94,7 @@ function makeHarness({ version, settings = { dshVersion: '0.6.0-dev.0' } } = {})
       calls.invalidateProfiles.push(id)
     }
   }
-  const jobs = {
+  const jobs = injectedJobs || {
     start(name, fn) {
       calls.jobsStarted += 1
       calls.jobs.push({ name, fn })
@@ -164,6 +176,7 @@ function assertNoSideEffects(harness, input) {
   assert.deepEqual(calls.stopWorkspace, [], 'no workspace stop')
   assert.deepEqual(calls.startWorkspace, [], 'no workspace start')
   assert.deepEqual(calls.ensureRuntime, [], 'no install attempt')
+  assert.deepEqual(calls.reinstallRuntime, [], 'no reinstall transaction')
   assert.deepEqual(calls.invalidateProfiles, [], 'no profile invalidation')
   assert.deepEqual(calls.bootHostServices, [], 'no service boot')
   assert.equal(calls.pool, 0, 'no pool call reaches the remote host')
@@ -237,15 +250,24 @@ test('a valid prerelease reinstall reuses one validated version inside the job',
   assert.equal(job.name, `reinstall ${harness.host.name}`)
   await job.fn((text) => harness.host.logs.push({ level: 'job', message: text }))
 
-  assert.deepEqual(harness.calls.stopHostServices, ['h-1'])
-  assert.deepEqual(harness.calls.stopWorkspace, [
-    { hostId: 'h-1', workspace: 'w-1' },
-    { hostId: 'h-1', workspace: 'w-2' }
-  ], 'only workspaces of this host are stopped')
-  assert.equal(harness.calls.ensureRuntime.length, 1)
-  assert.equal(harness.calls.ensureRuntime[0].version, version, 'the validated value is reused verbatim')
-  assert.equal(harness.calls.ensureRuntime[0].force, true)
+  // The route hands the whole live part (stops, directory switch, config
+  // rewrite, starts) to one manager transaction; it no longer stops the relay
+  // or workspaces before it, and it never drives individual stop/start calls.
+  assert.equal(harness.calls.reinstallRuntime.length, 1, 'one reinstall transaction')
+  assert.equal(harness.calls.reinstallRuntime[0].hostId, 'h-1')
+  assert.equal(harness.calls.reinstallRuntime[0].version, version, 'the validated value is reused verbatim')
+  assert.deepEqual(harness.calls.reinstallRuntime[0].workspaceIds, ['w-1', 'w-2'], 'only workspaces of this host')
+  assert.equal(typeof harness.calls.reinstallRuntime[0].onLog, 'function', 'job output streams through the transaction')
+  assert.equal(harness.calls.reinstallRuntime[0].bridge, harness.bridge, 'the transaction gets the bridge for profile invalidation')
+  assert.deepEqual(harness.calls.stopHostServices, [], 'the route no longer stops relay services up front')
+  assert.deepEqual(harness.calls.stopWorkspace, [], 'the manager transaction owns workspace stops')
+  assert.deepEqual(harness.calls.startWorkspace, [], 'the manager transaction owns workspace starts')
+  assert.deepEqual(harness.calls.ensureRuntime, [], 'the route does not call install steps directly')
+  assert.deepEqual(harness.calls.bootHostServices, ['h-1'], 'the relay reconnects after the transaction')
+  assert.deepEqual(harness.calls.invalidateProfiles, ['h-1'], 'the relay profile cache is refreshed')
+  assert.equal(harness.calls.pool, 0, 'the route itself makes no remote call')
   assert.equal(harness.host.serviceState, 'running')
+  assert.ok(harness.host.logs.some((row) => String(row.message).includes(`dsh ${version} 已重新安装`)), 'the job commits its log line')
 })
 
 test('the pinned settings version is validated and reused when the body omits it', async () => {
@@ -254,5 +276,108 @@ test('the pinned settings version is validated and reused when the body omits it
   const result = await reinstall(harness, undefined)
   assert.equal(result.status, 202)
   await harness.calls.jobs[0].fn(() => {})
-  assert.equal(harness.calls.ensureRuntime[0].version, version)
+  assert.equal(harness.calls.reinstallRuntime[0].version, version)
+})
+
+test('a rolled-back reinstall logs its failure, keeps the old state and reconnects the relay', async () => {
+  const harness = makeHarness()
+  harness.manager.reinstallRuntime = async () => {
+    harness.calls.reinstallRuntime.push({ hostId: harness.host.id, version: harness.version })
+    throw new Error('switch failed')
+  }
+  const result = await reinstall(harness, '0.6.0-beta.2')
+  assert.equal(result.status, 202)
+  const job = harness.calls.jobs[0]
+  await assert.rejects(
+    () => job.fn((text) => harness.host.logs.push({ level: 'job', message: text })),
+    /switch failed/u
+  )
+  assert.equal(harness.host.serviceState, 'running', 'the previous service state is not overwritten by a failed reinstall')
+  assert.equal(harness.host.runtimeUpgrade, undefined)
+  assert.deepEqual(harness.calls.invalidateProfiles, [], 'a failed switch must not pretend profiles changed')
+  assert.deepEqual(harness.calls.bootHostServices, ['h-1'], 'the relay reconnects to the restored old services')
+  assert.ok(harness.host.logs.some((row) => row.level === 'error' && String(row.message).includes('重新安装失败')), 'the failure is written to the device log')
+})
+
+test('an uncertain reinstall keeps the record and does not reconnect the relay', async () => {
+  const harness = makeHarness()
+  harness.manager.reinstallRuntime = async (host) => {
+    host.runtimeUpgrade = { phase: 'recovery-required', committed: false }
+    throw new Error('switch state unknown')
+  }
+  const result = await reinstall(harness, '0.6.0-beta.2')
+  assert.equal(result.status, 202)
+  const job = harness.calls.jobs[0]
+  await assert.rejects(
+    () => job.fn((text) => harness.host.logs.push({ level: 'job', message: text })),
+    /switch state unknown/u
+  )
+  assert.equal(harness.host.runtimeUpgrade?.phase, 'recovery-required', 'the unclear record is kept for manual recovery')
+  assert.deepEqual(harness.calls.bootHostServices, [], 'an unclear remote state is not booted blindly')
+  assert.ok(harness.host.logs.some((row) => row.level === 'error' && String(row.message).includes('重新安装失败')))
+})
+
+test('the reinstall job forwards its abort signal to the transaction and cancellation stops the job', async () => {
+  const jobs = new JobManager()
+  const harness = makeHarness({ jobs })
+  let signalSeen = null
+  let markStarted
+  const started = new Promise((resolve) => { markStarted = resolve })
+  harness.manager.reinstallRuntime = async (target, options) => {
+    harness.calls.reinstallRuntime.push({ hostId: target.id, version: options.version })
+    signalSeen = options.signal
+    markStarted()
+    return await new Promise((resolve, reject) => {
+      const fail = () => {
+        const error = new Error('reinstall cancelled')
+        error.name = 'AbortError'
+        reject(error)
+      }
+      if (options.signal?.aborted) return fail()
+      options.signal?.addEventListener('abort', fail, { once: true })
+    })
+  }
+  const result = await reinstall(harness, '0.6.0-beta.2')
+  assert.equal(result.status, 202)
+  const jobId = result.json?.jobId
+  assert.equal(typeof jobId, 'string')
+  await started
+  assert.ok(signalSeen, 'the route passes the job signal to manager.reinstallRuntime')
+  assert.equal(signalSeen.aborted, false)
+  const job = jobs.jobs.get(jobId)
+  assert.equal(typeof job?.abort, 'function')
+
+  job.abort()
+  for (let attempt = 0; attempt < 100 && job.state === 'running'; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(signalSeen.aborted, true, 'cancelling the job aborts the transaction signal')
+  assert.equal(job.state, 'failed')
+  assert.equal(harness.host.runtimeUpgrade, undefined)
+  assert.deepEqual(harness.calls.bootHostServices, ['h-1'], 'the old relay is reconnected after a cancelled transaction')
+  assert.ok(harness.host.logs.some((row) => row.level === 'error' && String(row.message).includes('重新安装失败')))
+})
+
+test('a reinstall with no running workspaces clears a stale running service state', async () => {
+  const version = '0.6.0-beta.2'
+  const harness = makeHarness()
+  harness.manager.reinstallRuntime = async (target, options) => {
+    harness.calls.reinstallRuntime.push({ hostId: target.id, version: options.version })
+    options.onLog?.('[ssh-remote:install] 已准备完成')
+    return { ok: true, started: [], stopped: [], keptStopped: ['w-1', 'w-2'] }
+  }
+  const result = await reinstall(harness, version)
+  assert.equal(result.status, 202)
+  await harness.calls.jobs[0].fn((text) => harness.host.logs.push({ level: 'job', message: text }))
+
+  assert.equal(harness.host.serviceState, 'stopped', 'a stale running flag is not kept when nothing runs')
+  assert.ok(harness.host.stoppedAt, 'the stopped timestamp is recorded')
+  assert.equal(harness.host.disconnectedAt, '')
+  assert.equal(harness.host.connState, 'connecting')
+  assert.equal(harness.host.connCheckedAt, '')
+  const messages = harness.host.logs.map((row) => String(row.message))
+  assert.ok(messages.includes('没有工作区需要恢复运行，远端服务保持停止。'))
+  assert.equal(messages.some((message) => message.includes('远端服务已启动')), false)
+  assert.ok(messages.some((message) => message.includes(`dsh ${version} 已重新安装`)))
+  assert.deepEqual(harness.calls.bootHostServices, ['h-1'], 'the existing reconnect hook still runs once')
 })

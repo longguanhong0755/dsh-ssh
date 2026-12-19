@@ -102,8 +102,8 @@ export const ERROR_CATALOG = {
     retryable: false
   },
   'runtime-node-engine': {
-    hint: '远端 Node 版本低于这个 dsh 版本的要求。允许插件安装便携 Node，或先升级远端 Node。',
-    hintEn: 'The remote Node is older than this dsh build requires. Allow the portable Node, or upgrade Node on the host.',
+    hint: '远端 Node 不符合 dsh 的要求。请在诊断中查看支持的版本范围，选择兼容版本，或清空便携 Node 版本设置让插件自动选择。',
+    hintEn: 'The remote Node is incompatible with dsh. Check the supported range in Diagnostics, then choose a compatible version or clear the portable Node setting for automatic selection.',
     retryable: true
   },
   'runtime-registry-unreachable': {
@@ -135,8 +135,8 @@ export const ERROR_CATALOG = {
   // keeps the npm-registry hint off a request-validation failure; it names no
   // stage/action because there is no step in the chain that ran.
   'runtime-version-invalid': {
-    hint: 'dsh 版本号格式不对。版本号要写成「主版本.次版本.修订号」，例如 0.6.0 或 0.6.0-beta.1，不能带路径、空格或换行。',
-    hintEn: 'The dsh version has the wrong form. Write it as major.minor.patch, such as 0.6.0 or 0.6.0-beta.1, without paths, spaces or line breaks.',
+    hint: '请检查 dsh 或便携 Node 版本号。dsh 可填 0.6.0 或 0.6.0-beta.1，Node 请填完整的正式版本号，例如 24.22.3。不要带路径、空格或换行。',
+    hintEn: 'Check the dsh or portable Node version. For dsh, use a version such as 0.6.0 or 0.6.0-beta.1. For Node, use a full stable version such as 24.22.3. Omit paths, spaces and line breaks.',
     retryable: false
   },
   'runtime-install-failed': {
@@ -280,8 +280,8 @@ export const ERROR_CATALOG = {
     retryable: false
   },
   'transfer-verify-failed': {
-    hint: '传输后大小校验不一致，目标文件可能已经被替换。先核对文件内容，确认后再重试，不要盲目重传。',
-    hintEn: 'The size check after the transfer did not match, so the target may already have been replaced. Inspect the file before retrying rather than re-sending blindly.',
+    hint: '文件大小或内容校验不一致。先检查源文件和目标文件，确认文件没有继续变化后再重试。',
+    hintEn: 'The file size or contents did not match. Check both files and wait for any changes to finish before retrying.',
     retryable: false
   },
   'transfer-cancelled': {
@@ -429,7 +429,7 @@ export const PATTERNS = [
   // 0.6.0: a malformed version is request input, checked before any npm call.
   // The narrow pattern is the guard's own message, so an npm failure keeps its
   // install hint; matched before the npm rule below, which never sees this text.
-  [/dsh 版本格式无效/iu, 'runtime-version-invalid'],
+  [/(?:dsh|Node) 版本格式无效/iu, 'runtime-version-invalid'],
   [/npm ERR!|npm error/iu, 'runtime-install-failed'],
   [/EADDRINUSE|address already in use|端口.*占用/iu, 'runtime-port-in-use'],
   [/requires? (?:root|sudo)|root privileges|must be run as root/iu, 'runtime-sudo-required'],

@@ -48,6 +48,13 @@ function posixQuoteReference(value) {
   return `'${String(value).split("'").join(QUOTE_ESCAPE)}'`
 }
 
+/** The independent oracle for the three-state per-file exclusive commit. */
+function exclusiveCommitReference(from, to) {
+  const source = posixQuoteReference(from)
+  const target = posixQuoteReference(to)
+  return `if ln -T -- ${source} ${target} 2>/dev/null || [ ${source} -ef ${target} ]; then if rm -- ${source} 2>/dev/null; then printf Y; else printf C; fi; else printf N; fi`
+}
+
 /** PowerShell 单引号引用：内嵌 `'` 双写。 */
 function psQuoteReference(value) {
   return `'${String(value).replace(/'/gu, "''")}'`
@@ -91,12 +98,69 @@ function decodeBatchScript(script) {
   return pairs.map(({ from, to }) => ({ from, to }))
 }
 
+/**
+ * Strictly decode a batch-commit script using the non-clobbering exclusive
+ * move:
+ *
+ *   if ln -T -- <from> <to> 2>/dev/null || [ <from> -ef <to> ]; then
+ *     if rm -- <from> 2>/dev/null; then printf Y; else printf C; fi
+ *   else printf N; fi
+ *
+ * joined with `; `. Every repeated token (the `-ef` pair and the `rm` source)
+ * must decode to the exact same bytes as the `ln` arguments, and the rebuilt
+ * script must equal the captured one byte for byte: any unquoted fragment or
+ * injected command would break the match or show up as extra bytes. Y = landed
+ * + cleaned, C = landed + cleanup pending, N = not landed.
+ * Returns the decoded `{ from, to }` pairs.
+ */
+function decodeExclusiveBatchScript(script) {
+  const Q = QUOTED_TOKEN.source
+  const matcher = new RegExp(
+    `if ln -T -- (${Q}) (${Q}) 2>\\/dev\\/null \\|\\| \\[ (${Q}) -ef (${Q}) \\]; then if rm -- (${Q}) 2>\\/dev\\/null; then printf Y; else printf C; fi; else printf N; fi`,
+    'gu'
+  )
+  const pairs = []
+  let match
+  while ((match = matcher.exec(script)) !== null) {
+    const from = decodeQuotedToken(match[1])
+    const to = decodeQuotedToken(match[2])
+    assert.equal(decodeQuotedToken(match[3]), from, `-ef must name the same quoted source: ${match[0]}`)
+    assert.equal(decodeQuotedToken(match[4]), to, `-ef must name the same quoted target: ${match[0]}`)
+    assert.equal(decodeQuotedToken(match[5]), from, `rm must remove the same quoted source: ${match[0]}`)
+    pairs.push({ from, to, raw: match[0] })
+  }
+  assert.notEqual(pairs.length, 0, `captured command is not an exclusive batch commit script: ${script}`)
+  assert.equal(
+    pairs.map((pair) => pair.raw).join('; '),
+    script,
+    `the captured exclusive command contains an unquoted fragment: ${script}`
+  )
+  return pairs.map(({ from, to }) => ({ from, to }))
+}
+
 /** Strictly decode a per-file `mv -f <from> <to>` command. */
 function decodeSingleMv(command) {
   const matcher = new RegExp(`^mv -f (${QUOTED_TOKEN.source}) (${QUOTED_TOKEN.source})$`, 'u')
   const match = command.match(matcher)
   assert.ok(match, `captured per-file command is not a quoted mv: ${command}`)
   return { from: decodeQuotedToken(match[1]), to: decodeQuotedToken(match[2]) }
+}
+
+/** Strictly decode a per-file three-state exclusive commit command. */
+function decodeExclusiveSingle(command) {
+  const Q = QUOTED_TOKEN.source
+  const matcher = new RegExp(
+    `^if ln -T -- (${Q}) (${Q}) 2>\\/dev\\/null \\|\\| \\[ (${Q}) -ef (${Q}) \\]; then if rm -- (${Q}) 2>\\/dev\\/null; then printf Y; else printf C; fi; else printf N; fi$`,
+    'u'
+  )
+  const match = command.match(matcher)
+  assert.ok(match, `captured per-file command is not a quoted exclusive move: ${command}`)
+  const from = decodeQuotedToken(match[1])
+  const to = decodeQuotedToken(match[2])
+  assert.equal(decodeQuotedToken(match[3]), from, `-ef must name the same quoted source: ${command}`)
+  assert.equal(decodeQuotedToken(match[4]), to, `-ef must name the same quoted target: ${command}`)
+  assert.equal(decodeQuotedToken(match[5]), from, `rm must remove the same quoted source: ${command}`)
+  return { from, to }
 }
 
 // ---------------------------------------------------------------------------
@@ -142,23 +206,24 @@ function makeStrictExec() {
         state.uname += 1
         return { code: 0, stdout: 'Linux\n', stderr: '' }
       }
-      if (script.includes('if mv -f ')) {
+      if (script.startsWith('if mv -f ') || /; if ln -T -- /u.test(script)) {
+        const exclusive = /; if ln -T -- /u.test(script)
         let pairs = null
         try {
-          pairs = decodeBatchScript(script)
+          pairs = exclusive ? decodeExclusiveBatchScript(script) : decodeBatchScript(script)
         } catch (error) {
           // A broken quote escapes into a shell fragment: this is the attack.
           state.injected.push({ command: script, reason: error.message })
           return { code: 0, stdout: 'N'.repeat(1), stderr: '' }
         }
-        state.batches.push({ script, pairs })
+        state.batches.push({ script, pairs, kind: exclusive ? 'exclusive' : 'overwrite' })
         return { code: 0, stdout: 'Y'.repeat(pairs.length), stderr: '' }
       }
-      const single = script.match(/^mv -f /u)
-      if (single) {
-        const pair = decodeSingleMv(script)
-        state.singles.push({ script, pair })
-        return { code: 0, stdout: '', stderr: '' }
+      if (script.startsWith('mv -f ') || script.startsWith('if ln -T -- ')) {
+        const exclusive = script.startsWith('if ln -T -- ')
+        const pair = exclusive ? decodeExclusiveSingle(script) : decodeSingleMv(script)
+        state.singles.push({ script, pair, kind: exclusive ? 'exclusive' : 'overwrite' })
+        return { code: 0, stdout: exclusive ? 'Y' : '', stderr: '' }
       }
       state.injected.push({ command: script, reason: 'unexpected command' })
       return { code: 1, stdout: '', stderr: 'unexpected command' }
@@ -380,6 +445,14 @@ function makeUploadWorld({ batchMode = 'ok' } = {}) {
     files.set(to, data)
     return true
   }
+  // `ln -T -- from to && rm -- from`: only a missing target may be created; an
+  // existing target fails and neither path changes (ln -T never clobbers).
+  const exclusiveMove = (from, to) => {
+    if (!files.has(from) || files.has(to)) return false
+    files.set(to, files.get(from))
+    files.delete(from)
+    return true
+  }
   const channel = makeChannel(state, files)
   const targets = {
     async exec(host, command) {
@@ -388,21 +461,25 @@ function makeUploadWorld({ batchMode = 'ok' } = {}) {
         state.exec.uname += 1
         return { code: 0, stdout: 'Linux\n', stderr: '' }
       }
-      if (script.includes('if mv -f ')) {
+      // One exclusive item is also the exact per-file command shape; only a
+      // joined list (`... fi; if ln -T -- ...`) is a batch.
+      if (script.startsWith('if mv -f ') || (script.startsWith('if ln -T -- ') && script.includes('; if ln -T -- '))) {
+        const exclusive = script.startsWith('if ln -T -- ')
         state.exec.mv += 1
         let pairs = null
         try {
-          pairs = decodeBatchScript(script)
+          pairs = exclusive ? decodeExclusiveBatchScript(script) : decodeBatchScript(script)
         } catch (error) {
           state.injected.push({ kind: 'batch', command: script, reason: error.message })
           return { code: 0, stdout: 'N', stderr: '' }
         }
-        state.batches.push({ script, pairs })
+        state.batches.push({ script, pairs, kind: exclusive ? 'exclusive' : 'overwrite' })
         if (state.batchMode === 'garbage') return { code: 0, stdout: `Y${'X'.repeat(pairs.length)}`, stderr: '' }
         if (state.batchMode === 'not-applied') return { code: 0, stdout: 'N'.repeat(pairs.length), stderr: '' }
         let out = ''
         for (const pair of pairs) {
-          if (rename(pair.from, pair.to)) {
+          const moved = exclusive ? exclusiveMove(pair.from, pair.to) : rename(pair.from, pair.to)
+          if (moved) {
             state.renames.push(pair)
             out += 'Y'
           } else {
@@ -411,18 +488,23 @@ function makeUploadWorld({ batchMode = 'ok' } = {}) {
         }
         return { code: 0, stdout: out, stderr: '' }
       }
-      const single = script.match(/^mv -f /u)
-      if (single) {
+      if (script.startsWith('mv -f ') || script.startsWith('if ln -T -- ')) {
+        const exclusive = script.startsWith('if ln -T -- ')
         state.exec.mv += 1
         let pair = null
         try {
-          pair = decodeSingleMv(script)
+          pair = exclusive ? decodeExclusiveSingle(script) : decodeSingleMv(script)
         } catch (error) {
           state.injected.push({ kind: 'single', command: script, reason: error.message })
           return { code: 1, stdout: '', stderr: 'unexpected command' }
         }
-        state.singles.push({ script, pair })
-        if (rename(pair.from, pair.to)) {
+        state.singles.push({ script, pair, kind: exclusive ? 'exclusive' : 'overwrite' })
+        const moved = exclusive ? exclusiveMove(pair.from, pair.to) : rename(pair.from, pair.to)
+        if (exclusive) {
+          if (moved) state.renames.push(pair)
+          return { code: 0, stdout: moved ? 'Y' : 'N', stderr: '' }
+        }
+        if (moved) {
           state.renames.push(pair)
           return { code: 0, stdout: '', stderr: '' }
         }
@@ -514,6 +596,7 @@ test('F-11 upload: adversarial local names are quoted correctly on both batch an
   assertNoInjection(world.state, 'upload')
   // One batch commit for the whole upload; every path decoded back exactly.
   assert.equal(world.state.batches.length, 1, 'the upload must commit through one batch exec')
+  assert.equal(world.state.batches[0].kind, 'exclusive', 'rename must commit with the non-clobbering exclusive move')
   const decoded = world.state.batches[0].pairs
   assert.equal(decoded.length, LOCAL_NAMES.length)
   for (const [index, name] of LOCAL_NAMES.entries()) {
@@ -525,6 +608,10 @@ test('F-11 upload: adversarial local names are quoted correctly on both batch an
   }
   // The quoted script itself keeps the embedded-quote escape form.
   const script = world.state.batches[0].script
+  const expectedScript = decoded
+    .map(({ from, to }) => exclusiveCommitReference(from, to))
+    .join('; ')
+  assert.equal(script, expectedScript, 'batch commit must byte-exactly quote ln -T --, its -ef fallback and its rm -- source')
   assert.ok(script.includes(QUOTE_ESCAPE), 'paths with apostrophes must use the close/escaped/reopen form')
   assert.equal(/[\n\r]/u.test(script.replace(/'(?:[^']|'\\'')*'/gu, '')), false, 'no raw control character outside quotes')
 })
@@ -553,10 +640,16 @@ test('F-11 upload fallback: a batch that does not apply falls back to per-file m
   // 1 batch + one mv per file: the fallback really ran per file, not silently
   // treating "N" as success.
   assert.equal(world.state.batches.length, 1)
+  assert.equal(world.state.batches[0].kind, 'exclusive')
   assert.equal(world.state.singles.length, LOCAL_NAMES.length)
   const expectedTargets = new Set(world.state.batches[0].pairs.map((pair) => pair.to))
-  for (const { script, pair } of world.state.singles) {
-    assert.equal(script, `mv -f ${posixQuoteReference(pair.from)} ${posixQuoteReference(pair.to)}`, 'fallback mv must be quoted identically')
+  for (const { script, pair, kind } of world.state.singles) {
+    assert.equal(kind, 'exclusive', 'fallback must still use the non-clobbering exclusive move')
+    assert.equal(
+      script,
+      exclusiveCommitReference(pair.from, pair.to),
+      'fallback exclusive move must be quoted identically'
+    )
     assert.equal(expectedTargets.has(pair.to), true, `fallback target must match the batch target: ${pair.to}`)
     assert.ok(world.files.get(pair.to), `fallback must land the file: ${pair.to}`)
   }
@@ -577,8 +670,15 @@ test('F-11 upload fallback: a garbage batch answer is rejected and re-committed 
 
   assertNoInjection(world.state, 'garbage fallback')
   assert.equal(world.state.batches.length, 1, 'one attempt, then the untrusted answer is dropped')
-  assert.equal(world.state.singles.length, 3, 'a structural mismatch must fall back to per-file mv')
-  for (const { pair } of world.state.singles) {
+  assert.equal(world.state.batches[0].kind, 'exclusive')
+  assert.equal(world.state.singles.length, 3, 'a structural mismatch must fall back to per-file exclusive move')
+  for (const { script, pair, kind } of world.state.singles) {
+    assert.equal(kind, 'exclusive')
+    assert.equal(
+      script,
+      exclusiveCommitReference(pair.from, pair.to),
+      'fallback after a garbage answer must quote the exclusive move identically'
+    )
     assert.ok(world.files.get(pair.to), `fallback must land the file: ${pair.to}`)
   }
 })

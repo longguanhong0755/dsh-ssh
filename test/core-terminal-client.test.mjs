@@ -291,6 +291,11 @@ const REACT = {
 function loadBundle(options = {}) {
   const clock = createClock()
   const document = createDocument()
+  // `options.lang` drives the whole locale: keep the host page language in step
+  // with the fixture's navigator.language (the product prefers the host tag and
+  // falls back to navigator). Without options.lang both stay at the fixture's
+  // default 'zh'; a saved localStorage choice still wins over both.
+  document.documentElement.lang = options.lang === 'en' ? 'en' : 'zh'
   const visibility = trackVisibility(document)
   const warns = []
   const storage = new Map(Object.entries(options.storage || {}))

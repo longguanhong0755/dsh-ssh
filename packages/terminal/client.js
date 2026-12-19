@@ -68,6 +68,8 @@ zh: {
 'terminal.waiting': '等待刷新',
 'terminal.reopen': '重新打开',
 'terminal.retryNow': '立即重试',
+'terminal.refreshPage': '刷新页面',
+'terminal.partialSent': '只发送了一部分：前面的内容已到达远端，后面的没有发出。请检查屏幕后再继续输入。',
 'terminal.copy': '复制',
 'terminal.paste': '粘贴',
 'terminal.clear': '清屏',
@@ -87,6 +89,8 @@ en: {
 'terminal.waiting': 'Waiting to refresh',
 'terminal.reopen': 'Reopen',
 'terminal.retryNow': 'Retry now',
+'terminal.refreshPage': 'Refresh page',
+'terminal.partialSent': 'Only part of your input was sent: the earlier part reached the remote shell and the rest was not sent. Check the screen before typing again.',
 'terminal.copy': 'Copy',
 'terminal.paste': 'Paste',
 'terminal.clear': 'Clear',
@@ -97,14 +101,22 @@ en: {
 }
 }
 
-function readLang() {
+function savedLang() {
 try {
 const saved = window.localStorage.getItem(LANG_KEY)
 if (saved === 'zh' || saved === 'en') return saved
-} catch {
+} catch { /* storage unavailable */ }
+return ''
 }
-return String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+function readLang() {
+const saved = savedLang()
+if (saved) return saved
+let tag
+try { tag = document.documentElement?.lang } catch { /* no readable host */ }
+if (typeof tag !== 'string' || !tag.trim()) tag = typeof navigator === 'undefined' ? '' : navigator.language
+return String(tag || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
+function isEnglishUi() { return readLang() === 'en' }
 
 let LANG = readLang()
 
@@ -118,6 +130,11 @@ text = text.replaceAll(`{${name}}`, () => String(value))
 }
 return text
 }
+const tLookup = t
+t = (key, vars) => {
+LANG = readLang()
+return tLookup(key, vars)
+}
 function apiPath(path) {
 return window.location && window.location.protocol === 'dsh-app:' ? `/api${path}` : path
 }
@@ -125,9 +142,9 @@ return window.location && window.location.protocol === 'dsh-app:' ? `/api${path}
 const TERMINAL_REQUEST_TIMEOUT_MS = 15000
 
 function terminalHintText(data) {
-const zh = !String(document?.documentElement?.lang || '').toLowerCase().startsWith('en')
-const value = zh && typeof data?.hint === 'string' ? data.hint : data?.hintEn
-return typeof value === 'string' ? value : ''
+const zh = typeof data?.hint === 'string' ? data.hint : ''
+const en = typeof data?.hintEn === 'string' ? data.hintEn : ''
+return isEnglishUi() ? en || zh : zh || en
 }
 
 /**
@@ -656,9 +673,8 @@ const TERMINAL_MIN_FONT_SIZE = 8
 const TERMINAL_MAX_FONT_SIZE = 40
 const TERMINAL_FIT_DEBOUNCE_MS = 150
 const TERMINAL_INPUT_BATCH_MS = 16
-const TERMINAL_INPUT_CHUNK_BYTES = 48 * 1024
-const TERMINAL_INPUT_RETRY_MS = 400
 const TERMINAL_INPUT_BACKLOG_LIMIT = 128 * 1024
+const TERMINAL_INPUT_FALLBACK_BYTES = 64 * 1024
 const TERMINAL_LONG_WAIT_MS = 15000
 const TERMINAL_SHORT_WAIT_MS = 1000
 const TERMINAL_SHORT_POLL_GAP_MS = 1000
@@ -729,36 +745,226 @@ if (typeof value === 'string') return value
 return typeof value.base64 === 'string' ? value.base64 : ''
 }
 
-/**
-* Longest character prefix of `text` whose UTF-8 encoding fits `limitBytes`.
-* Chunking on character boundaries keeps a multi-byte character from being
-* split between two POSTs; the remote PTY still receives one byte stream.
-*/
-function terminalInputPrefix(text, limitBytes) {
-const source = String(text || '')
-if (!source) return { head: '', rest: '' }
-let bytes = 0
-let index = 0
-for (const character of source) {
-const size = terminalTextBytes(character).length
-if (bytes + size > limitBytes && bytes > 0) break
-bytes += size
-index += character.length
-}
-if (index <= 0) return { head: '', rest: source }
-return { head: source.slice(0, index), rest: source.slice(index) }
-}
-
 function terminalResize(sessionId, cols, rows) {
 return terminalFetchJson('POST', '/ssh-remote/terminal/resize', { id: sessionId, cols, rows })
 }
 
-async function terminalSendInput(sessionId, text) {
-const bytes = terminalTextBytes(text)
-for (let offset = 0; offset < bytes.length; offset += TERMINAL_INPUT_CHUNK_BYTES) {
-const slice = bytes.subarray(offset, Math.min(bytes.length, offset + TERMINAL_INPUT_CHUNK_BYTES))
-await terminalFetchJson('POST', '/ssh-remote/terminal/input', { id: sessionId, data: terminalBytesToBase64(slice) })
+/** A channel generation the wire can pin input to; anything else is "unknown". */
+function terminalChannelGeneration(value) {
+return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : null
 }
+
+/**
+* The view's status transition, kept pure so the reconnect input fence can
+* be exercised without a DOM. `current` is `{ sessionState, channelGeneration }`.
+* A `reconnecting` status (the client transport dropped, or the Host is
+* replacing the PTY) leaves the view not-live, so the input pump refuses new
+* text; a changed generation drops whatever was typed for the old shell.
+* Returns the next pair, whether the backlog must be dropped, and the bar status.
+*/
+function terminalViewStatusStep(current, next) {
+const kind = String(next?.kind || '')
+const previous = terminalChannelGeneration(current?.channelGeneration)
+const announced = terminalChannelGeneration(next?.channelGeneration)
+const generation = announced !== null ? announced : previous
+let sessionState = String(current?.sessionState || 'live')
+let drop = announced !== null && announced !== previous
+if (kind === 'dead' || kind === 'closed') { sessionState = kind; drop = true }
+else if (kind === 'lost') { sessionState = 'dead'; drop = true }
+else if (kind === 'live') sessionState = 'live'
+else if (kind === 'reconnecting') { sessionState = 'reconnecting'; drop = true }
+return {
+sessionState,
+channelGeneration: generation,
+drop,
+status: kind === 'live' ? { kind: 'live' } : { ...next }
+}
+}
+
+/**
+* The Host's advertised per-request input ceiling. A missing/invalid value
+* falls back to `fallback`; a valid value is clamped to the client backlog.
+*/
+function terminalInputLimit(value, fallback) {
+const number = Number(value)
+const safeFallback = Number.isFinite(Number(fallback)) && Number(fallback) > 0
+? Math.floor(Number(fallback))
+: TERMINAL_INPUT_FALLBACK_BYTES
+if (!Number.isFinite(number) || number <= 0) return Math.min(TERMINAL_INPUT_BACKLOG_LIMIT, safeFallback)
+return Math.max(1, Math.min(TERMINAL_INPUT_BACKLOG_LIMIT, Math.floor(number)))
+}
+
+/**
+* POST one input batch. When `channelGeneration` is a number the request
+* carries it, and a generation that already moved on means the batch was
+* typed for a shell that is gone, so nothing is sent (resolves false).
+* Resolves true when a request was actually dispatched. The pump slices
+* text above the Host's advertised per-request ceiling; each slice is a
+* whole batch the Host accepts or refuses as a whole.
+*/
+async function terminalSendInput(sessionId, text, channelGeneration, currentGeneration) {
+const pinned = typeof channelGeneration === 'number'
+if (pinned && typeof currentGeneration === 'function' && currentGeneration() !== channelGeneration) return false
+const body = { id: sessionId, data: terminalBytesToBase64(terminalTextBytes(text)) }
+if (pinned) body.channelGeneration = channelGeneration
+await terminalFetchJson('POST', '/ssh-remote/terminal/input', body)
+return true
+}
+
+/**
+* One terminal view's input backlog, kept at factory scope so the batching
+* and the generation fencing can be exercised without a DOM. Every batch is
+* stamped with the channel generation it was typed for:
+*  - the backlog budget is 128 KiB of UTF-8 bytes; text that would overflow
+*    it is dropped as a whole, never truncated;
+*  - a batch at or below the Host's advertised `inputBytes` (128 KiB on a
+*    0.7.0 Host, 64 KiB assumed for an older one) is ONE POST; a larger
+*    backlog is cut into sequential slices of at most that many bytes, each
+*    acknowledged before the next is posted (never two unacknowledged
+*    batches in flight);
+*  - between slices the channel generation is checked again: a change stops
+*    the remaining slices and never crosses into the replacement channel;
+*  - a failed/timed-out slice is never retried; the remaining slices and the
+*    backlog for that channel are dropped, and `onPartial` tells the view
+*    that only a prefix reached the remote shell;
+*  - text buffered for an old channel is dropped when the generation moves;
+*  - text typed for the new channel while the old POST is still in flight
+*    is kept and pumped once that POST settles.
+*/
+function terminalCreateInputPump(options) {
+const send = options.send
+const sessionId = options.sessionId
+const channelGeneration = options.channelGeneration
+const isLive = options.isLive
+const isClosedError = options.isClosedError
+const declaredLimit = typeof options.inputBytes === 'function' ? options.inputBytes : () => options.inputBytes
+const currentLimit = () => {
+const raw = Number(declaredLimit())
+if (!Number.isFinite(raw) || raw <= 0) return TERMINAL_INPUT_BACKLOG_LIMIT
+return Math.max(1, Math.min(TERMINAL_INPUT_BACKLOG_LIMIT, Math.floor(raw)))
+}
+const sliceByBytes = (text, limit) => {
+const slices = []
+let current = ''
+let currentBytes = 0
+for (const char of String(text ?? '')) {
+const size = terminalTextBytes(char).length
+if (current && currentBytes + size > limit) {
+slices.push(current)
+current = ''
+currentBytes = 0
+}
+current += char
+currentBytes += size
+}
+if (current) slices.push(current)
+return slices
+}
+let inputBuffer = ''
+let inputBytes = 0
+let bufferGeneration = null
+let inputTimer = 0
+let inputSending = false
+let disposed = false
+
+const clear = () => {
+inputBuffer = ''
+inputBytes = 0
+if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+}
+
+const pump = () => {
+if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+if (disposed || inputSending) return
+if (!inputBuffer || !sessionId() || !isLive()) return
+const generation = bufferGeneration
+if (generation !== channelGeneration()) {
+inputBuffer = ''
+inputBytes = 0
+return
+}
+const text = inputBuffer
+const totalBytes = inputBytes
+inputBuffer = ''
+inputBytes = 0
+inputSending = true
+const slices = sliceByBytes(text, currentLimit())
+let sentSlices = 0
+let sentBytes = 0
+const reportPartial = (extra) => {
+try {
+options.onPartial?.({
+sentBytes,
+totalBytes,
+remainingBytes: Math.max(0, totalBytes - sentBytes),
+...extra
+})
+} catch { /* a listener must never break the pump */ }
+}
+const finish = () => {
+inputSending = false
+if (disposed) return
+if (inputBuffer && bufferGeneration !== generation) { pump(); return }
+if (channelGeneration() !== generation) { inputBuffer = ''; inputBytes = 0; return }
+if (inputBuffer) pump()
+}
+const step = (index) => {
+if (disposed) { inputSending = false; return }
+if (index >= slices.length) {
+try { options.onSent?.({ bytes: sentBytes }) } catch { /* listener */ }
+finish()
+return
+}
+if (channelGeneration() !== generation) {
+if (sentSlices > 0) reportPartial({ generationChanged: true })
+finish()
+return
+}
+let pending
+try { pending = send(sessionId(), slices[index], generation, channelGeneration) } catch (error) { pending = Promise.reject(error) }
+Promise.resolve(pending).then((dispatched) => {
+if (dispatched === false) {
+if (sentSlices > 0) reportPartial({ generationChanged: true })
+finish()
+return
+}
+sentSlices += 1
+sentBytes += terminalTextBytes(slices[index]).length
+step(index + 1)
+}, (error) => {
+inputSending = false
+if (disposed) return
+if (bufferGeneration === generation) { inputBuffer = ''; inputBytes = 0 }
+if (sentSlices > 0) reportPartial({ error })
+if (!isClosedError(error)) options.warn?.(error)
+if (inputBuffer) pump()
+})
+}
+step(0)
+}
+
+const schedule = (text) => {
+if (disposed || !text || !isLive()) return
+const generation = channelGeneration()
+if (inputBuffer && bufferGeneration !== generation) { inputBuffer = ''; inputBytes = 0 }
+bufferGeneration = generation
+const size = terminalTextBytes(text).length
+if (inputBytes + size > TERMINAL_INPUT_BACKLOG_LIMIT) return
+inputBuffer += text
+inputBytes += size
+if (inputTimer) return
+inputTimer = setTimeout(() => { inputTimer = 0; pump() }, TERMINAL_INPUT_BATCH_MS)
+}
+
+const dispose = () => {
+disposed = true
+inputBuffer = ''
+inputBytes = 0
+inputSending = false
+if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+}
+
+return { schedule, pump, clear, dispose, pending: () => inputBuffer }
 }
 
 function terminalColorTransparent(value) {
@@ -941,11 +1147,16 @@ return terminalPollerWantsForeground(poller)
 }
 
 function terminalPollerStatus(poller) {
-if (poller.state === 'dead') return poller.lost ? { kind: 'lost' } : { kind: 'dead', exitCode: poller.exitCode }
-if (poller.state === 'closed') return { kind: 'closed' }
-if (poller.reconnecting || poller.serverReconnecting) return { kind: 'reconnecting', retry: true }
-if (poller.waiting) return { kind: 'queued' }
-return { kind: 'live' }
+const channelGeneration = poller.channelGeneration === undefined ? null : poller.channelGeneration
+if (poller.state === 'dead') {
+return poller.lost
+? { kind: 'lost', channelGeneration }
+: { kind: 'dead', exitCode: poller.exitCode, channelGeneration }
+}
+if (poller.state === 'closed') return { kind: 'closed', channelGeneration }
+if (poller.reconnecting || poller.serverReconnecting) return { kind: 'reconnecting', retry: true, channelGeneration }
+if (poller.waiting) return { kind: 'queued', channelGeneration }
+return { kind: 'live', channelGeneration }
 }
 
 function terminalPollerBroadcast(poller, method, ...args) {
@@ -1039,7 +1250,7 @@ terminalKick(poller)
 }
 }
 
-function terminalCreatePoller(sessionId, cursor, state, title) {
+function terminalCreatePoller(sessionId, cursor, state, title, lost, channelGeneration) {
 const poller = {
 sessionId,
 cursor: Math.max(0, Number(cursor) || 0),
@@ -1056,7 +1267,8 @@ timer: 0,
 attempts: 0,
 reconnecting: false,
 serverReconnecting: false,
-lost: false,
+channelGeneration: terminalChannelGeneration(channelGeneration),
+lost: state === 'dead' && lost === true,
 reconcilePending: false,
 reconciling: false,
 pausedForeground: false,
@@ -1078,7 +1290,7 @@ if (!sessionId || !delegate) return () => {}
 let poller = terminalPollers.get(sessionId)
 const first = !poller
 if (!poller) {
-poller = terminalCreatePoller(sessionId, options.cursor, options.state, options.title)
+poller = terminalCreatePoller(sessionId, options.cursor, options.state, options.title, options.lost === true, options.channelGeneration)
 } else {
 if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
 poller.cursor = Math.max(0, Number(options.cursor) || 0)
@@ -1087,7 +1299,9 @@ poller.exitCode = null
 poller.attempts = 0
 poller.reconnecting = false
 poller.serverReconnecting = false
-poller.lost = false
+const nextGeneration = terminalChannelGeneration(options.channelGeneration)
+if (nextGeneration !== null) poller.channelGeneration = nextGeneration
+poller.lost = poller.state === 'dead' && options.lost === true
 poller.disposed = false
 poller.reconcilePending = false
 }
@@ -1263,6 +1477,12 @@ terminalKick(poller)
 
 function terminalApplyRead(poller, packet) {
 if (!packet || typeof packet !== 'object') return
+const nextGeneration = terminalChannelGeneration(packet.channelGeneration)
+let generationChanged = false
+if (nextGeneration !== null && nextGeneration !== poller.channelGeneration) {
+poller.channelGeneration = nextGeneration
+generationChanged = true
+}
 const title = typeof packet.title === 'string' ? packet.title : ''
 if (title && title !== poller.title) {
 poller.title = title
@@ -1282,23 +1502,23 @@ if (typeof chunk === 'string' && chunk) terminalPollerBroadcast(poller, 'onData'
 }
 const state = String(packet.state || 'live')
 if (state !== 'live') {
-terminalPollerSetState(poller, state, packet.exitCode)
+terminalPollerSetState(poller, state, packet.exitCode, packet.lost === true)
 return
 }
 const serverReconnecting = packet.reconnecting === true
-if (serverReconnecting !== poller.serverReconnecting) {
+if (serverReconnecting !== poller.serverReconnecting || generationChanged) {
 poller.serverReconnecting = serverReconnecting
 terminalPollerNotifyStatus(poller)
 }
 }
 
-function terminalPollerSetState(poller, state, exitCode) {
+function terminalPollerSetState(poller, state, exitCode, lost) {
 const wasReconnecting = poller.serverReconnecting === true
 poller.state = state === 'dead' ? 'dead' : 'closed'
 poller.serverReconnecting = false
 const code = Number(exitCode)
 poller.exitCode = Number.isFinite(code) ? code : null
-poller.lost = poller.state === 'dead' && poller.exitCode === null && wasReconnecting
+poller.lost = poller.state === 'dead' && (lost === true || (poller.exitCode === null && wasReconnecting))
 terminalCancelTimer(poller)
 if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
 poller.waiting = false
@@ -1341,6 +1561,8 @@ return
 poller.reconnecting = false
 poller.attempts = 0
 poller.activeAt = Date.now()
+const nextGeneration = terminalChannelGeneration(data.channelGeneration)
+if (nextGeneration !== null) poller.channelGeneration = nextGeneration
 const next = Number(data.cursor)
 if (Number.isFinite(next) && next >= 0) poller.cursor = next
 const title = typeof data.title === 'string' ? data.title : ''
@@ -1351,7 +1573,7 @@ terminalPollerBroadcast(poller, 'onTitle', title)
 terminalPollerBroadcast(poller, 'onReset', terminalSnapshotBase64(data.snapshot), poller.cursor)
 const state = String(data.state || 'live')
 if (state !== 'live') {
-terminalPollerSetState(poller, state)
+terminalPollerSetState(poller, state, data.exitCode, data.lost === true)
 return
 }
 const serverReconnecting = data.reconnecting === true
@@ -1452,6 +1674,7 @@ runtimeRef.current.tabId = String(props?.tabId || '')
 runtimeRef.current.tabActions = props?.tabActions || null
 const [status, setStatus] = useState({ kind: 'connecting' })
 const [menu, setMenu] = useState(null)
+const [inputNotice, setInputNotice] = useState('')
 
 useEffect(() => {
 const host = hostRef.current
@@ -1463,17 +1686,31 @@ let fitAddon = null
 let resizeObserver = null
 let sessionId = ''
 let sessionState = 'live'
+let channelGeneration = null
 let sentCols = 0
 let sentRows = 0
-let inputBuffer = ''
-let inputTimer = 0
-let inputSending = false
-let inputRetryTimer = 0
 let fitTimer = 0
 let detach = null
 let delegate = null
+let inputBytesLimit = TERMINAL_INPUT_FALLBACK_BYTES
 const pending = new AbortController()
 const timers = new Set()
+const input = terminalCreateInputPump({
+sessionId: () => sessionId,
+channelGeneration: () => channelGeneration,
+isLive: () => alive && sessionState === 'live',
+send: terminalSendInput,
+isClosedError: terminalIsClosedError,
+inputBytes: () => inputBytesLimit,
+onPartial: () => { if (alive) setInputNotice(t('terminal.partialSent')) },
+onSent: () => { if (alive) setInputNotice('') },
+warn: (error) => console.warn('[dsh-ssh-remote] terminal input failed', error)
+})
+
+const rememberInputLimit = (data) => {
+if (!data || data.inputBytes === undefined || data.inputBytes === null) return
+inputBytesLimit = terminalInputLimit(data.inputBytes)
+}
 
 const later = (callback, delay) => {
 const id = setTimeout(() => {
@@ -1518,63 +1755,15 @@ console.warn('[dsh-ssh-remote] terminal snapshot write failed', error)
 }
 }
 
-const cancelInputRetry = () => {
-if (!inputRetryTimer) return
-clearTimeout(inputRetryTimer)
-timers.delete(inputRetryTimer)
-inputRetryTimer = 0
-}
+const clearInput = () => input.clear()
+const pumpInput = () => input.pump()
+const scheduleInput = (text) => input.schedule(text)
 
-/**
-* Drain the input backlog one POST-sized slice at a time. A slice is
-* removed from the buffer only after its POST resolves, so a dropped
-* request puts the same text back at the front and nothing is lost or
-* reordered (S.6: no lost input on a blip).
-*/
-const pumpInput = () => {
-if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
-if (!alive || inputSending) return
-if (!inputBuffer || !sessionId || sessionState !== 'live') return
-const text = terminalTextBytes(inputBuffer).length <= TERMINAL_INPUT_CHUNK_BYTES
-? inputBuffer
-: terminalInputPrefix(inputBuffer, TERMINAL_INPUT_CHUNK_BYTES).head
-if (!text) return
-inputBuffer = inputBuffer.slice(text.length)
-inputSending = true
-void terminalSendInput(sessionId, text)
-.then(() => {
-inputSending = false
-if (!alive) return
-if (inputBuffer) { pumpInput(); return }
-cancelInputRetry()
-})
-.catch((error) => {
-inputSending = false
-if (!alive) return
-inputBuffer = text + inputBuffer
-if (inputBuffer.length > TERMINAL_INPUT_BACKLOG_LIMIT) {
-inputBuffer = inputBuffer.slice(-TERMINAL_INPUT_BACKLOG_LIMIT)
-}
-if (terminalIsClosedError(error)) return
-console.warn('[dsh-ssh-remote] terminal input failed', error)
-if (inputRetryTimer) return
-inputRetryTimer = later(() => { inputRetryTimer = 0; pumpInput() }, TERMINAL_INPUT_RETRY_MS)
-})
-}
-
-const scheduleInput = (text) => {
-if (!text) return
-inputBuffer += text
-if (inputBuffer.length > TERMINAL_INPUT_BACKLOG_LIMIT) {
-inputBuffer = inputBuffer.slice(-TERMINAL_INPUT_BACKLOG_LIMIT)
-}
-if (inputTimer) return
-inputTimer = setTimeout(() => { inputTimer = 0; pumpInput() }, TERMINAL_INPUT_BATCH_MS)
-}
-
-const attachSession = (id, cursor, state) => {
+const attachSession = (id, cursor, state, lost, generation) => {
 sessionId = id
 sessionState = state === 'dead' || state === 'closed' ? state : 'live'
+channelGeneration = terminalChannelGeneration(generation)
+setInputNotice('')
 if (detach) { detach(); detach = null }
 delegate = {
 visible: visibleRef.current,
@@ -1586,15 +1775,23 @@ writeSnapshot(base64)
 },
 onStatus: (next) => {
 if (!alive) return
-const kind = String(next?.kind || '')
-if (kind === 'dead' || kind === 'closed') sessionState = kind
-else if (kind === 'lost') sessionState = 'dead'
-else if (kind === 'live') sessionState = 'live'
-setStatus(kind === 'live' ? { kind: 'live' } : { ...next })
+const step = terminalViewStatusStep({ sessionState, channelGeneration }, next)
+sessionState = step.sessionState
+channelGeneration = step.channelGeneration
+if (step.drop) clearInput()
+setStatus(step.status)
 },
 onTitle: (text) => { if (text) terminalRememberTitle(id, text) }
 }
-detach = terminalAttachPoller({ sessionId: id, cursor, state: sessionState, title: '' , delegate })
+detach = terminalAttachPoller({
+sessionId: id,
+cursor,
+state: sessionState,
+title: '',
+lost: lost === true,
+channelGeneration,
+delegate
+})
 runtimeRef.current.delegate = delegate
 runtimeRef.current.retry = () => terminalRetryNow(delegate)
 if (visibleRef.current) runtimeRef.current.restoreFocus?.()
@@ -1608,13 +1805,14 @@ signal: pending.signal,
 timeoutMs: TERMINAL_REQUEST_TIMEOUT_MS
 })
 if (!alive) return
+rememberInputLimit(data)
 sessionId = id
 sessionState = data.state === 'dead' || data.state === 'closed' ? data.state : 'live'
 if (term) { try { term.reset() } catch { /* disposed */ } }
 writeSnapshot(terminalSnapshotBase64(data.snapshot))
 terminalRememberSessionAddress(coords, id, data.title)
 if (data.title) terminalRememberTitle(id, data.title)
-attachSession(id, Number(data.cursor) || 0, sessionState)
+attachSession(id, Number(data.cursor) || 0, sessionState, data.lost === true, data.channelGeneration)
 } catch (error) {
 if (!alive || pending.signal.aborted) return
 if (terminalIsClosedError(error)) {
@@ -1640,6 +1838,7 @@ cols: geometry.cols,
 rows: geometry.rows
 }, { signal: pending.signal, timeoutMs: 30000 })
 if (!alive) return
+rememberInputLimit(data)
 const id = String(data.id || '')
 if (!id) throw Object.assign(new Error('terminal open returned no id'), { code: 'terminal-open-failed' })
 sessionId = id
@@ -1652,7 +1851,7 @@ if (term) { try { term.reset() } catch { /* disposed */ } }
 writeSnapshot(terminalSnapshotBase64(data.snapshot))
 terminalRememberSessionAddress(coords, id, data.title)
 if (data.title) terminalRememberTitle(id, data.title)
-attachSession(id, Number(data.cursor) || 0, sessionState)
+attachSession(id, Number(data.cursor) || 0, sessionState, false, data.channelGeneration)
 const backfill = terminalAddress(coords.hostId, id, coords.cwd)
 later(() => {
 if (!alive || !sessionId) return
@@ -1677,10 +1876,10 @@ if (!alive) return
 if (detach) { detach(); detach = null }
 sessionId = ''
 sessionState = 'live'
+channelGeneration = null
 sentCols = 0
 sentRows = 0
-inputBuffer = ''
-if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+input.clear()
 if (term) { try { term.reset() } catch { /* disposed */ } }
 void createSession()
 }
@@ -1790,14 +1989,7 @@ else void createSession()
 return () => {
 alive = false
 try { pending.abort() } catch { /* already aborted */ }
-const rest = inputBuffer
-inputBuffer = ''
-inputSending = false
-inputRetryTimer = 0
-if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
-if (rest && sessionId) {
-void terminalSendInput(sessionId, rest).catch(() => {})
-}
+input.dispose()
 for (const id of [...timers]) clearTimeout(id)
 timers.clear()
 if (fitTimer) { clearTimeout(fitTimer); fitTimer = 0 }
@@ -1852,10 +2044,12 @@ window.removeEventListener('blur', dismiss)
 }, [menu])
 
 const statusKind = String(status.kind || 'connecting')
-const showStatus = statusKind !== 'live'
+const showStatus = statusKind !== 'live' || Boolean(inputNotice)
 const statusText = terminalStatusText(status)
 const detail = terminalStatusDetail(status)
-const statusLine = detail ? `${statusText} · ${detail}` : statusText
+const statusLine = statusKind === 'live' && inputNotice
+? inputNotice
+: (detail ? `${statusText} · ${detail}` : statusText)
 const actions = []
 const addAction = (label, handler) => {
 actions.push(h('button', {
@@ -1910,6 +2104,18 @@ onClose: () => setMenu(null)
 })
 : null
 )
+}
+
+exports.__sshTerminalTest = {
+createInputPump: terminalCreateInputPump,
+sendInput: terminalSendInput,
+inputLimit: terminalInputLimit,
+channelGeneration: terminalChannelGeneration,
+viewStatusStep: terminalViewStatusStep,
+pollerStatus: terminalPollerStatus,
+attachPoller: terminalAttachPoller,
+applyRead: terminalApplyRead,
+pollerCount: () => terminalPollers.size
 }
 let terminalProvideWarned = false
 

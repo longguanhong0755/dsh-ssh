@@ -1,0 +1,95 @@
+name: Candidate
+run-name: candidate ${{ inputs.commit }} ${{ inputs.version }} ${{ inputs.evidence_commit || 'prepare' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Full 40-character commit SHA of the candidate on main'
+        required: true
+        type: string
+      version:
+        description: 'Exact package version without v'
+        required: true
+        type: string
+      evidence_commit:
+        description: 'Full SHA of evidence-only main update. Leave empty to prepare a package for testing only.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CANDIDATE_COMMIT: ${{ inputs.commit }}
+  CANDIDATE_VERSION: ${{ inputs.version }}
+  EVIDENCE_COMMIT: ${{ inputs.evidence_commit }}
+
+jobs:
+  verify:
+    name: candidate ${{ matrix.os }} node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+        include:
+          - os: macos-latest
+            node: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Candidate checkout
+        run: node scripts/candidate-check.mjs checkout
+      - name: Locked install
+        run: npm ci
+      - name: Verify
+        run: npm run verify
+      - name: Loopback SSH
+        run: npm run e2e:fake
+      - name: Sandbox lifecycle
+        run: npm run sandbox:soak
+
+  package:
+    name: candidate package
+    needs: verify
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Candidate checkout
+        run: node scripts/candidate-check.mjs checkout
+      - name: Locked install
+        run: npm ci
+      - name: Package audit
+        run: npm run pack:check
+      - name: Archive and evidence
+        run: node scripts/candidate-check.mjs pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Save candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate.tgz
+          if-no-files-found: error

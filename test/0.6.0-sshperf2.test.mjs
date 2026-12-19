@@ -470,18 +470,60 @@ test('PERF-01: destroying a write stream waits for in-flight WRITEs so the .part
 // ── PERF-04：批量 mv 提交 ───────────────────────────────────────────────
 
 /**
- * 一个可执行 `uname -s` / `[ -e … ]` / `mv -f …` 的假远端 shell，加上一条
- * 按 client 复用的假 SFTP 通道，用来观察真实的 exec 次数与通道次数。
+ * 一个可执行 `uname -s` / `[ -e … ]` / `mv -f …`（覆盖）/
+ * `ln -T -- … … && rm -- …`（不覆盖，独占）的假远端 shell，加上一条按 client
+ * 复用的假 SFTP 通道，用来观察真实的 exec 次数与通道次数。
  */
 function makeRemoteWorld({ failWrites = () => null } = {}) {
   const files = new Map()
   const unquote = (value) => String(value).replace(/^'(.*)'$/u, '$1')
+  // `mv -f`：目标已存在也能覆盖。
   const rename = (from, to) => {
     const data = files.get(from)
     if (!data) return false
     files.delete(from)
     files.set(to, data)
     return true
+  }
+  // `ln -T -- from to && rm -- from`：源必须存在、目标必须不存在；目标已存在时
+  // 像 ln 一样失败，且源和目标都不改。
+  const exclusiveMove = (from, to) => {
+    if (!files.has(from) || files.has(to)) return false
+    files.set(to, files.get(from))
+    files.delete(from)
+    return true
+  }
+  // The no-clobber item is a three-state POSIX script (Y = landed + cleaned,
+  // C = landed + cleanup pending, N = not landed). This fake models the happy
+  // path, so it answers Y/N only; the failure states are covered by the
+  // dedicated 0.7.0 atomic-commit test.
+  const overwriteItem = /if mv -f ('(?:[^']*)') ('(?:[^']*)') 2>\/dev\/null; then printf Y; else printf N; fi/y
+  const exclusiveItem = /if ln -T -- ('(?:[^']*)') ('(?:[^']*)') 2>\/dev\/null \|\| \[ ('(?:[^']*)') -ef ('(?:[^']*)') \]; then if rm -- ('(?:[^']*)') 2>\/dev\/null; then printf Y; else printf C; fi; else printf N; fi/y
+  const parseBatch = (script) => {
+    const items = []
+    let at = 0
+    while (at < script.length) {
+      overwriteItem.lastIndex = at
+      let match = overwriteItem.exec(script)
+      if (match) {
+        items.push({ exclusive: false, from: unquote(match[1]), to: unquote(match[2]) })
+        at = overwriteItem.lastIndex
+      } else {
+        exclusiveItem.lastIndex = at
+        match = exclusiveItem.exec(script)
+        if (!match) return null
+        const from = unquote(match[1])
+        const to = unquote(match[2])
+        if (unquote(match[3]) !== from || unquote(match[4]) !== to || unquote(match[5]) !== from) return null
+        items.push({ exclusive: true, from, to })
+        at = exclusiveItem.lastIndex
+      }
+      if (at < script.length) {
+        if (!script.startsWith('; ', at)) return null
+        at += 2
+      }
+    }
+    return items.length > 0 ? items : null
   }
   const state = {
     files,
@@ -511,20 +553,22 @@ function makeRemoteWorld({ failWrites = () => null } = {}) {
         state.exec.uname += 1
         return { code: 0, stdout: 'Linux\n', stderr: '' }
       }
-      const batch = [...script.matchAll(/if mv -f ('(?:[^']*)') ('(?:[^']*)') 2>\/dev\/null; then printf Y; else printf N; fi/gu)]
-      if (batch.length > 0) {
+      const batch = parseBatch(script)
+      // One exclusive item is also the exact per-file command shape; only a
+      // joined list is a batch.
+      if (batch && batch.length > 1) {
         state.exec.mv += 1
         let out = ''
-        for (const match of batch) {
-          const from = unquote(match[1])
-          const to = unquote(match[2])
-          state.batches.push({ from, to })
+        for (const { exclusive, from, to } of batch) {
+          const kind = exclusive ? 'exclusive' : 'overwrite'
+          state.batches.push({ from, to, kind })
           if (state.failRename?.has(from)) {
             out += 'N'
             continue
           }
-          if (rename(from, to)) {
-            state.renames.push({ from, to })
+          const ok = exclusive ? exclusiveMove(from, to) : rename(from, to)
+          if (ok) {
+            state.renames.push({ from, to, kind })
             out += 'Y'
           } else {
             out += 'N'
@@ -532,14 +576,23 @@ function makeRemoteWorld({ failWrites = () => null } = {}) {
         }
         return { code: 0, stdout: out, stderr: '' }
       }
-      const single = script.match(/^mv -f ('(?:[^']*)') ('(?:[^']*)')$/u)
-      if (single) {
+      const singleOverwrite = script.match(/^mv -f ('(?:[^']*)') ('(?:[^']*)')$/u)
+      const singleExclusive = script.match(/^if ln -T -- ('(?:[^']*)') ('(?:[^']*)') 2>\/dev\/null \|\| \[ ('(?:[^']*)') -ef ('(?:[^']*)') \]; then if rm -- ('(?:[^']*)') 2>\/dev\/null; then printf Y; else printf C; fi; else printf N; fi$/u)
+      if (singleOverwrite || singleExclusive) {
         state.exec.mv += 1
-        const from = unquote(single[1])
-        const to = unquote(single[2])
-        const ok = rename(from, to)
-        if (ok) state.renames.push({ from, to })
-        return ok ? { code: 0, stdout: '', stderr: '' } : { code: 1, stdout: '', stderr: 'mv: not found' }
+        const exclusive = Boolean(singleExclusive)
+        const match = singleExclusive || singleOverwrite
+        const from = unquote(match[1])
+        const to = unquote(match[2])
+        if (exclusive && (unquote(match[3]) !== from || unquote(match[4]) !== to || unquote(match[5]) !== from)) {
+          return { code: 0, stdout: 'N', stderr: 'ln: source mismatch' }
+        }
+        const ok = exclusive ? exclusiveMove(from, to) : rename(from, to)
+        if (ok) state.renames.push({ from, to, kind: exclusive ? 'exclusive' : 'overwrite' })
+        if (exclusive) return { code: 0, stdout: ok ? 'Y' : 'N', stderr: '' }
+        return ok
+          ? { code: 0, stdout: '', stderr: '' }
+          : { code: 1, stdout: '', stderr: 'mv: not found' }
       }
       const exists = [...script.matchAll(/if \[ -e ('(?:[^']*)') \]; then printf Y; else printf N; fi/gu)]
       if (exists.length > 0) {
@@ -547,7 +600,7 @@ function makeRemoteWorld({ failWrites = () => null } = {}) {
         return { code: 0, stdout: exists.map((match) => (files.has(unquote(match[1])) ? 'Y' : 'N')).join(''), stderr: '' }
       }
       state.exec.other += 1
-      return { code: 0, stdout: '', stderr: '' }
+      return { code: 1, stdout: '', stderr: 'unsupported command' }
     }
   }
   const client = {
@@ -583,8 +636,9 @@ test('PERF-04: a 20-file upload commits every rename in one exec, over one chann
   const settled = await manager.whenSettled(job.id)
   assert.equal(settled.state, 'done', JSON.stringify(settled.error))
   assert.equal(settled.files.done, 20)
-  assert.equal(world.state.exec.mv, 1, '20 个文件只发一条 mv 批量提交（旧实现 20 条）')
+  assert.equal(world.state.exec.mv, 1, '20 个文件只发一条批量提交（旧实现 20 条）')
   assert.equal(world.state.batches.length, 20, '批量脚本带全部 20 对 from/to')
+  assert.equal(world.state.batches.every((batch) => batch.kind === 'exclusive'), true, 'rename 冲突用 ln -T -- … && rm -- … 独占落位')
   assert.ok(world.state.exec.mv < 20, '提交阶段 exec 次数显著少于文件数')
   assert.equal(world.state.sftpOpens, 1, '整批上传共用一条 SFTP 通道')
   assert.equal(world.state.ended, 0, '任务完成后共享通道留给连接池，不提前 end')
@@ -609,8 +663,9 @@ test('PERF-04: a single-file upload keeps the old per-file commit path', async (
   const job = await manager.enqueueUpload({ host: HOST, hostId: HOST.id, localPaths: paths, remoteDir: '/r/one', conflict: 'rename' })
   const settled = await manager.whenSettled(job.id)
   assert.equal(settled.state, 'done')
-  assert.equal(world.state.batches.length, 0, '<2 个文件不攒批，走旧的单文件 mv')
+  assert.equal(world.state.batches.length, 0, '<2 个文件不攒批，走逐文件提交')
   assert.equal(world.state.renames.length, 1)
+  assert.equal(world.state.renames[0].kind, 'exclusive', '单文件 rename 同样走独占提交')
   assert.ok(world.files.get('/r/one/f0.bin'))
 })
 
@@ -642,16 +697,16 @@ test('PERF-04: a batch rename that was not applied falls back per file', async (
   const world = makeRemoteWorld()
   const manager = new TransferManager({ ssh: world.ssh, targets: world.targets, log: () => {} })
   t.after(() => manager.dispose())
-  // 第一次 `mv -f` 批量提交对每个文件都回 N（文件没被搬走），逐文件回退必须补上。
+  // 第一次独占批量提交对每个文件都回 N（文件没被搬走），逐文件回退必须补上。
   let mvCalls = 0
   const exec = world.targets.exec
   world.targets.exec = async (host, command) => {
     const script = String(command)
-    if (/if mv -f /u.test(script)) {
+    if (/; if ln -T -- /u.test(script)) {
       mvCalls += 1
       if (mvCalls === 1) {
         world.state.exec.mv += 1
-        const count = [...script.matchAll(/if mv -f /gu)].length
+        const count = [...script.matchAll(/if ln -T -- /gu)].length
         return { code: 0, stdout: 'N'.repeat(count), stderr: '' }
       }
     }

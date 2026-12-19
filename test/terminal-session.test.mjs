@@ -131,7 +131,10 @@ test('open resolves the host through the store and returns the D.3 payload', asy
   const { pool, terminal } = createHarness(t)
   const opened = await terminal.open('h1', { cwd: '/srv/app', cols: 100, rows: 30 })
 
-  assert.deepEqual(Object.keys(opened).sort(), ['cols', 'cursor', 'cwd', 'id', 'rows', 'snapshot', 'state', 'title'])
+  // 0.7.0: every terminal answer advertises the Host's per-request input ceiling.
+  assert.deepEqual(Object.keys(opened).sort(), ['channelGeneration', 'cols', 'cursor', 'cwd', 'id', 'inputBytes', 'rows', 'snapshot', 'state', 'title'])
+  assert.equal(opened.inputBytes, 128 * 1024)
+  assert.equal(opened.channelGeneration, 1, 'the first PTY channel is generation 1')
   assert.equal(typeof opened.id, 'string')
   assert.equal(opened.title, 'Web App · dev-1')
   assert.equal(opened.cwd, '/srv/app')

@@ -113,9 +113,9 @@ function build(overrides) {
   return { terminal, routes, byPath, call }
 }
 
-test('the route table is exactly the seven D.3 endpoints with their verbs', () => {
+test('the route table is the seven D.3 endpoints plus 0.7.0 resume, with their verbs', () => {
   const { routes } = build({})
-  assert.equal(routes.length, 7)
+  assert.equal(routes.length, 8)
   for (const route of routes) {
     assert.equal(route.kind, 'exact')
     assert.equal(typeof route.handler, 'function')
@@ -127,6 +127,7 @@ test('the route table is exactly the seven D.3 endpoints with their verbs', () =
     [
       ['list', 'GET'],
       ['open', 'POST'],
+      ['resume', 'POST'],
       ['read', 'GET'],
       ['input', 'POST'],
       ['resize', 'POST'],
@@ -150,13 +151,13 @@ test('registerTerminalRoutes adapts to the register.route convention', () => {
     route: (path, handler, methods) => registered.push({ path, handler, methods }),
     terminal
   })
-  assert.equal(routes.length, 7)
-  assert.equal(registered.length, 7)
+  assert.equal(routes.length, 8)
+  assert.equal(registered.length, 8)
   assert.deepEqual(registered.map((row) => row.path), routes.map((row) => row.path))
   assert.deepEqual(registered.map((row) => row.methods), routes.map((row) => row.methods))
   for (const row of registered) assert.equal(typeof row.handler, 'function')
   // The bare-array form is returned even without a route() hook.
-  assert.equal(registerTerminalRoutes({ terminal }).length, 7)
+  assert.equal(registerTerminalRoutes({ terminal }).length, 8)
 })
 
 test('list returns the projection and forwards the device id', async () => {

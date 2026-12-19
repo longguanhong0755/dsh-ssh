@@ -41,13 +41,20 @@ export class JobManager {
     const timeoutMs = Number(options.timeoutMs) || 0
     const idleMs = Number(options.idleMs) || 0
     const controller = new AbortController()
+    // 标题也进快照与日志，必须在落库前脱敏。
+    const safeTitle = this.redactJobText(title)
     const job = {
       id,
-      title,
+      title: safeTitle,
       state: 'running',
       lines: [],
       result: null,
       error: '',
+      errorCode: '',
+      errorReason: '',
+      errorHint: '',
+      errorRetryable: false,
+      errorResult: null,
       timedOut: false,
       startedAt: nowIso(),
       lastActivityAt: nowIso(),
@@ -77,7 +84,7 @@ export class JobManager {
       for (const row of text.replace(/\r\n/gu, '\n').split('\n')) {
         if (row.trim() === '') continue
         // 写入时就脱敏：快照每次轮询直接读取，出口不再重复付脱敏成本。
-        job.lines.push(this.redactLine(row))
+        job.lines.push(this.redactJobText(row))
         job.appended += 1
       }
       job.lastActivityAt = nowIso()
@@ -98,7 +105,7 @@ export class JobManager {
     const expire = (message) => {
       if (!settle('failed', { error: message, timedOut: true })) return
       append(`失败: ${message}`)
-      this.log('warn', `[ssh-remote] job ${id} (${title}) timed out: ${message}`)
+      this.log('warn', `[ssh-remote] job ${id} (${job.title}) timed out: ${message}`)
       try { controller.abort() } catch { /* ignore */ }
     }
     if (timeoutMs > 0) {
@@ -122,21 +129,26 @@ export class JobManager {
       })
       .catch((error) => {
         // 错误文本同样在落库前脱敏：任务弹窗会原样显示它。
-        const message = this.redactLine(errorText(error))
+        const message = this.redactJobText(errorText(error))
+        const code = typeof error?.code === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(error.code)
+          ? this.redactJobText(error.code)
+          : ''
         // Code and reason survive into the snapshot so the wizard can show
         // a headline plus a reason line (e.g. source-server-update-in-progress)
         // instead of only a flat message.
         if (!settle('failed', {
           error: message,
-          errorCode: error?.code || '',
-          errorReason: error?.reason || '',
+          errorCode: code,
+          errorReason: this.redactJobText(error?.reason || ''),
           // The next action travels with the failure so the wizard can show
           // it after a reload of the plugin process.
-          errorHint: this.redactLine(error?.hint || ''),
-          errorRetryable: error?.retryable === true
+          errorHint: this.redactJobText(error?.hint || ''),
+          errorRetryable: error?.retryable === true,
+          // Per-workspace outcome for service actions travels on error.result.
+          errorResult: this.sanitizeErrorResult(error?.result)
         })) return
         append(`失败: ${message}`)
-        this.log('warn', `[ssh-remote] job ${id} (${title}) failed: ${message}`)
+        this.log('warn', `[ssh-remote] job ${id} (${job.title}) failed: ${message}`)
       })
       .finally(() => {
         // Covers a run that resolves before its watchdogs were armed.
@@ -163,6 +175,37 @@ export class JobManager {
     } catch {
       return raw
     }
+  }
+
+  /**
+   * 任务文本（标题、日志、错误、结果里的名称/错误）在 redactLine 之外
+   * 再兜底遮住工作区标记与内部字段名；自定义 redact 返回 '***' 时不受影响。
+   */
+  redactJobText(text) {
+    return this.redactLine(text)
+      .replace(/\bnativePath\b/giu, '[local path]')
+      .replace(/\bws-[A-Za-z0-9][A-Za-z0-9._-]*/giu, '[workspace]')
+      .replace(/(?<![A-Za-z0-9_])anchors[\\/][^\s'";,]+/giu, '[local path]')
+  }
+
+  /** 只保留约定的分项结果字段，并把可显示文本统一脱敏。 */
+  sanitizeErrorResult(result) {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return null
+    const op = ['connect', 'restart', 'stop'].includes(result.op) ? result.op : ''
+    if (!op || !Array.isArray(result.items)) return null
+    const items = result.items
+      .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+      .map((item) => ({
+        workspaceId: String(item.workspaceId ?? ''),
+        name: this.redactJobText(item.name ?? ''),
+        state: item.state === 'succeeded' || item.state === 'failed' ? item.state : 'unconfirmed',
+        phase: item.phase === 'start' || item.phase === 'stop' ? item.phase : (op === 'stop' ? 'stop' : 'start'),
+        error: this.redactJobText(item.error ?? '')
+      }))
+    const retryWorkspaceIds = Array.isArray(result.retryWorkspaceIds)
+      ? result.retryWorkspaceIds.filter((id) => typeof id === 'string')
+      : []
+    return { op, items, retryWorkspaceIds }
   }
 
   /**
@@ -221,12 +264,14 @@ export class JobManager {
       cursor: appended,
       lost,
       incremental: hasSince,
-      result: job.result,
+      // 失败任务的分项结果沿用 thrown error.result；同时暴露为 errorResult。
+      result: job.state === 'failed' && job.errorResult ? job.errorResult : job.result,
       error: job.error,
       errorCode: job.errorCode || '',
       errorReason: job.errorReason || '',
       errorHint: job.errorHint || '',
       errorRetryable: job.errorRetryable === true,
+      errorResult: job.errorResult || null,
       timedOut: job.timedOut,
       startedAt: job.startedAt,
       lastActivityAt: job.lastActivityAt,

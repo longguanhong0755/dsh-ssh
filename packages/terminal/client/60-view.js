@@ -71,11 +71,17 @@
     const TERMINAL_MAX_FONT_SIZE = 40
     const TERMINAL_FIT_DEBOUNCE_MS = 150
     const TERMINAL_INPUT_BATCH_MS = 16
-    const TERMINAL_INPUT_CHUNK_BYTES = 48 * 1024
-    // A dropped input POST keeps its keystrokes: they are re-queued ahead of
-    // newer ones and retried once the transport is back (bounded backlog).
-    const TERMINAL_INPUT_RETRY_MS = 400
+    // Bounded backlog for keystrokes not yet sent. A failed POST is never
+    // retried (its outcome is unknown), and the backlog is dropped on any
+    // failure or reconnect so nothing is replayed into a replacement shell.
+    // The whole backlog is ONE POST and ONE synchronous PTY write, so the
+    // budget is counted in UTF-8 bytes and equals the Host's inputBytes limit.
     const TERMINAL_INPUT_BACKLOG_LIMIT = 128 * 1024
+    // A Host that predates 0.7.0 does not advertise `inputBytes` on terminal
+    // answers; the client then assumes the conservative 64 KiB per request and
+    // slices larger text into sequential batches instead of letting the Host
+    // refuse the whole buffer.
+    const TERMINAL_INPUT_FALLBACK_BYTES = 64 * 1024
     const TERMINAL_LONG_WAIT_MS = 15000
     const TERMINAL_SHORT_WAIT_MS = 1000
     const TERMINAL_SHORT_POLL_GAP_MS = 1000
@@ -149,36 +155,244 @@
       return typeof value.base64 === 'string' ? value.base64 : ''
     }
 
-    /**
-     * Longest character prefix of `text` whose UTF-8 encoding fits `limitBytes`.
-     * Chunking on character boundaries keeps a multi-byte character from being
-     * split between two POSTs; the remote PTY still receives one byte stream.
-     */
-    function terminalInputPrefix(text, limitBytes) {
-      const source = String(text || '')
-      if (!source) return { head: '', rest: '' }
-      let bytes = 0
-      let index = 0
-      for (const character of source) {
-        const size = terminalTextBytes(character).length
-        if (bytes + size > limitBytes && bytes > 0) break
-        bytes += size
-        index += character.length
-      }
-      if (index <= 0) return { head: '', rest: source }
-      return { head: source.slice(0, index), rest: source.slice(index) }
-    }
-
     function terminalResize(sessionId, cols, rows) {
       return terminalFetchJson('POST', '/ssh-remote/terminal/resize', { id: sessionId, cols, rows })
     }
 
-    async function terminalSendInput(sessionId, text) {
-      const bytes = terminalTextBytes(text)
-      for (let offset = 0; offset < bytes.length; offset += TERMINAL_INPUT_CHUNK_BYTES) {
-        const slice = bytes.subarray(offset, Math.min(bytes.length, offset + TERMINAL_INPUT_CHUNK_BYTES))
-        await terminalFetchJson('POST', '/ssh-remote/terminal/input', { id: sessionId, data: terminalBytesToBase64(slice) })
+    /** A channel generation the wire can pin input to; anything else is "unknown". */
+    function terminalChannelGeneration(value) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : null
+    }
+
+    /**
+     * The view's status transition, kept pure so the reconnect input fence can
+     * be exercised without a DOM. `current` is `{ sessionState, channelGeneration }`.
+     * A `reconnecting` status (the client transport dropped, or the Host is
+     * replacing the PTY) leaves the view not-live, so the input pump refuses new
+     * text; a changed generation drops whatever was typed for the old shell.
+     * Returns the next pair, whether the backlog must be dropped, and the bar status.
+     */
+    function terminalViewStatusStep(current, next) {
+      const kind = String(next?.kind || '')
+      const previous = terminalChannelGeneration(current?.channelGeneration)
+      const announced = terminalChannelGeneration(next?.channelGeneration)
+      const generation = announced !== null ? announced : previous
+      let sessionState = String(current?.sessionState || 'live')
+      let drop = announced !== null && announced !== previous
+      if (kind === 'dead' || kind === 'closed') { sessionState = kind; drop = true }
+      else if (kind === 'lost') { sessionState = 'dead'; drop = true }
+      else if (kind === 'live') sessionState = 'live'
+      else if (kind === 'reconnecting') { sessionState = 'reconnecting'; drop = true }
+      return {
+        sessionState,
+        channelGeneration: generation,
+        drop,
+        status: kind === 'live' ? { kind: 'live' } : { ...next }
       }
+    }
+
+    /**
+     * The Host's advertised per-request input ceiling. A missing/invalid value
+     * falls back to `fallback`; a valid value is clamped to the client backlog.
+     */
+    function terminalInputLimit(value, fallback) {
+      const number = Number(value)
+      const safeFallback = Number.isFinite(Number(fallback)) && Number(fallback) > 0
+        ? Math.floor(Number(fallback))
+        : TERMINAL_INPUT_FALLBACK_BYTES
+      if (!Number.isFinite(number) || number <= 0) return Math.min(TERMINAL_INPUT_BACKLOG_LIMIT, safeFallback)
+      return Math.max(1, Math.min(TERMINAL_INPUT_BACKLOG_LIMIT, Math.floor(number)))
+    }
+
+    /**
+     * POST one input batch. When `channelGeneration` is a number the request
+     * carries it, and a generation that already moved on means the batch was
+     * typed for a shell that is gone, so nothing is sent (resolves false).
+     * Resolves true when a request was actually dispatched. The pump slices
+     * text above the Host's advertised per-request ceiling; each slice is a
+     * whole batch the Host accepts or refuses as a whole.
+     */
+    async function terminalSendInput(sessionId, text, channelGeneration, currentGeneration) {
+      const pinned = typeof channelGeneration === 'number'
+      if (pinned && typeof currentGeneration === 'function' && currentGeneration() !== channelGeneration) return false
+      const body = { id: sessionId, data: terminalBytesToBase64(terminalTextBytes(text)) }
+      if (pinned) body.channelGeneration = channelGeneration
+      await terminalFetchJson('POST', '/ssh-remote/terminal/input', body)
+      return true
+    }
+
+    /**
+     * One terminal view's input backlog, kept at factory scope so the batching
+     * and the generation fencing can be exercised without a DOM. Every batch is
+     * stamped with the channel generation it was typed for:
+     *  - the backlog budget is 128 KiB of UTF-8 bytes; text that would overflow
+     *    it is dropped as a whole, never truncated;
+     *  - a batch at or below the Host's advertised `inputBytes` (128 KiB on a
+     *    0.7.0 Host, 64 KiB assumed for an older one) is ONE POST; a larger
+     *    backlog is cut into sequential slices of at most that many bytes, each
+     *    acknowledged before the next is posted (never two unacknowledged
+     *    batches in flight);
+     *  - between slices the channel generation is checked again: a change stops
+     *    the remaining slices and never crosses into the replacement channel;
+     *  - a failed/timed-out slice is never retried; the remaining slices and the
+     *    backlog for that channel are dropped, and `onPartial` tells the view
+     *    that only a prefix reached the remote shell;
+     *  - text buffered for an old channel is dropped when the generation moves;
+     *  - text typed for the new channel while the old POST is still in flight
+     *    is kept and pumped once that POST settles.
+     */
+    function terminalCreateInputPump(options) {
+      const send = options.send
+      const sessionId = options.sessionId
+      const channelGeneration = options.channelGeneration
+      const isLive = options.isLive
+      const isClosedError = options.isClosedError
+      const declaredLimit = typeof options.inputBytes === 'function' ? options.inputBytes : () => options.inputBytes
+      const currentLimit = () => {
+        const raw = Number(declaredLimit())
+        if (!Number.isFinite(raw) || raw <= 0) return TERMINAL_INPUT_BACKLOG_LIMIT
+        return Math.max(1, Math.min(TERMINAL_INPUT_BACKLOG_LIMIT, Math.floor(raw)))
+      }
+      // Cut text into consecutive slices of at most `limit` UTF-8 bytes without
+      // splitting a code point. One code point that alone exceeds the limit is
+      // kept whole rather than cut in half. Nested so the VM harness that
+      // compiles this function verbatim (0.7.0 input-batch tests) needs no
+      // extra top-level helper.
+      const sliceByBytes = (text, limit) => {
+        const slices = []
+        let current = ''
+        let currentBytes = 0
+        for (const char of String(text ?? '')) {
+          const size = terminalTextBytes(char).length
+          if (current && currentBytes + size > limit) {
+            slices.push(current)
+            current = ''
+            currentBytes = 0
+          }
+          current += char
+          currentBytes += size
+        }
+        if (current) slices.push(current)
+        return slices
+      }
+      let inputBuffer = ''
+      let inputBytes = 0
+      let bufferGeneration = null
+      let inputTimer = 0
+      let inputSending = false
+      let disposed = false
+
+      const clear = () => {
+        inputBuffer = ''
+        inputBytes = 0
+        if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+      }
+
+      const pump = () => {
+        if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+        if (disposed || inputSending) return
+        if (!inputBuffer || !sessionId() || !isLive()) return
+        const generation = bufferGeneration
+        if (generation !== channelGeneration()) {
+          // The buffer belongs to a channel that is already gone.
+          inputBuffer = ''
+          inputBytes = 0
+          return
+        }
+        const text = inputBuffer
+        const totalBytes = inputBytes
+        inputBuffer = ''
+        inputBytes = 0
+        inputSending = true
+        const slices = sliceByBytes(text, currentLimit())
+        let sentSlices = 0
+        let sentBytes = 0
+        const reportPartial = (extra) => {
+          try {
+            options.onPartial?.({
+              sentBytes,
+              totalBytes,
+              remainingBytes: Math.max(0, totalBytes - sentBytes),
+              ...extra
+            })
+          } catch { /* a listener must never break the pump */ }
+        }
+        const finish = () => {
+          inputSending = false
+          if (disposed) return
+          // New text was typed for a newer channel while this POST was in
+          // flight: keep it and let it go out on that channel.
+          if (inputBuffer && bufferGeneration !== generation) { pump(); return }
+          // The channel changed under this POST: whatever is left was typed
+          // for the old shell, so it is dropped and never sent.
+          if (channelGeneration() !== generation) { inputBuffer = ''; inputBytes = 0; return }
+          if (inputBuffer) pump()
+        }
+        const step = (index) => {
+          if (disposed) { inputSending = false; return }
+          if (index >= slices.length) {
+            try { options.onSent?.({ bytes: sentBytes }) } catch { /* listener */ }
+            finish()
+            return
+          }
+          if (channelGeneration() !== generation) {
+            // The channel moved between slices: stop, never cross into the
+            // replacement channel. Only report when a prefix went out.
+            if (sentSlices > 0) reportPartial({ generationChanged: true })
+            finish()
+            return
+          }
+          let pending
+          try { pending = send(sessionId(), slices[index], generation, channelGeneration) } catch (error) { pending = Promise.reject(error) }
+          Promise.resolve(pending).then((dispatched) => {
+            if (dispatched === false) {
+              // The generation fence inside send skipped this slice.
+              if (sentSlices > 0) reportPartial({ generationChanged: true })
+              finish()
+              return
+            }
+            sentSlices += 1
+            sentBytes += terminalTextBytes(slices[index]).length
+            step(index + 1)
+          }, (error) => {
+            inputSending = false
+            if (disposed) return
+            // Never resend a slice or the batch. Drop only the backlog that
+            // belongs to the failed channel; text typed for a newer one may
+            // still go out.
+            if (bufferGeneration === generation) { inputBuffer = ''; inputBytes = 0 }
+            if (sentSlices > 0) reportPartial({ error })
+            if (!isClosedError(error)) options.warn?.(error)
+            if (inputBuffer) pump()
+          })
+        }
+        step(0)
+      }
+
+      const schedule = (text) => {
+        if (disposed || !text || !isLive()) return
+        const generation = channelGeneration()
+        if (inputBuffer && bufferGeneration !== generation) { inputBuffer = ''; inputBytes = 0 }
+        bufferGeneration = generation
+        // Counted in UTF-8 bytes, the unit the Host limit uses: the whole
+        // buffer must fit one request. Overflow is dropped whole, never cut.
+        const size = terminalTextBytes(text).length
+        if (inputBytes + size > TERMINAL_INPUT_BACKLOG_LIMIT) return
+        inputBuffer += text
+        inputBytes += size
+        if (inputTimer) return
+        inputTimer = setTimeout(() => { inputTimer = 0; pump() }, TERMINAL_INPUT_BATCH_MS)
+      }
+
+      const dispose = () => {
+        disposed = true
+        inputBuffer = ''
+        inputBytes = 0
+        inputSending = false
+        if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+      }
+
+      return { schedule, pump, clear, dispose, pending: () => inputBuffer }
     }
 
     // ── theme ───────────────────────────────────────────────────────────────
@@ -388,13 +602,18 @@
     }
 
     function terminalPollerStatus(poller) {
-      if (poller.state === 'dead') return poller.lost ? { kind: 'lost' } : { kind: 'dead', exitCode: poller.exitCode }
-      if (poller.state === 'closed') return { kind: 'closed' }
+      const channelGeneration = poller.channelGeneration === undefined ? null : poller.channelGeneration
+      if (poller.state === 'dead') {
+        return poller.lost
+          ? { kind: 'lost', channelGeneration }
+          : { kind: 'dead', exitCode: poller.exitCode, channelGeneration }
+      }
+      if (poller.state === 'closed') return { kind: 'closed', channelGeneration }
       // `reconnecting` is the client transport; `serverReconnecting` is the
       // Host re-opening the PTY after an SSH blip (read payload evidence).
-      if (poller.reconnecting || poller.serverReconnecting) return { kind: 'reconnecting', retry: true }
-      if (poller.waiting) return { kind: 'queued' }
-      return { kind: 'live' }
+      if (poller.reconnecting || poller.serverReconnecting) return { kind: 'reconnecting', retry: true, channelGeneration }
+      if (poller.waiting) return { kind: 'queued', channelGeneration }
+      return { kind: 'live', channelGeneration }
     }
 
     function terminalPollerBroadcast(poller, method, ...args) {
@@ -496,7 +715,7 @@
       }
     }
 
-    function terminalCreatePoller(sessionId, cursor, state, title) {
+    function terminalCreatePoller(sessionId, cursor, state, title, lost, channelGeneration) {
       const poller = {
         sessionId,
         cursor: Math.max(0, Number(cursor) || 0),
@@ -513,7 +732,8 @@
         attempts: 0,
         reconnecting: false,
         serverReconnecting: false,
-        lost: false,
+        channelGeneration: terminalChannelGeneration(channelGeneration),
+        lost: state === 'dead' && lost === true,
         reconcilePending: false,
         reconciling: false,
         pausedForeground: false,
@@ -535,7 +755,7 @@
       let poller = terminalPollers.get(sessionId)
       const first = !poller
       if (!poller) {
-        poller = terminalCreatePoller(sessionId, options.cursor, options.state, options.title)
+        poller = terminalCreatePoller(sessionId, options.cursor, options.state, options.title, options.lost === true, options.channelGeneration)
       } else {
         // A remount resyncs from a fresh snapshot, so a read the old view left
         // in flight must not append bytes the new screen already contains.
@@ -546,7 +766,9 @@
         poller.attempts = 0
         poller.reconnecting = false
         poller.serverReconnecting = false
-        poller.lost = false
+        const nextGeneration = terminalChannelGeneration(options.channelGeneration)
+        if (nextGeneration !== null) poller.channelGeneration = nextGeneration
+        poller.lost = poller.state === 'dead' && options.lost === true
         poller.disposed = false
         poller.reconcilePending = false
       }
@@ -733,6 +955,12 @@
 
     function terminalApplyRead(poller, packet) {
       if (!packet || typeof packet !== 'object') return
+      const nextGeneration = terminalChannelGeneration(packet.channelGeneration)
+      let generationChanged = false
+      if (nextGeneration !== null && nextGeneration !== poller.channelGeneration) {
+        poller.channelGeneration = nextGeneration
+        generationChanged = true
+      }
       const title = typeof packet.title === 'string' ? packet.title : ''
       if (title && title !== poller.title) {
         poller.title = title
@@ -754,27 +982,28 @@
       if (state !== 'live') {
         // Render the last bytes first: the Host clears `reconnecting` when it
         // gives up, so the evidence must be captured from the previous packet.
-        terminalPollerSetState(poller, state, packet.exitCode)
+        terminalPollerSetState(poller, state, packet.exitCode, packet.lost === true)
         return
       }
       // Host-side blip evidence: the PTY is being re-opened for this session.
       // The bytes/screen are intact, so only the status copy changes.
       const serverReconnecting = packet.reconnecting === true
-      if (serverReconnecting !== poller.serverReconnecting) {
+      if (serverReconnecting !== poller.serverReconnecting || generationChanged) {
         poller.serverReconnecting = serverReconnecting
         terminalPollerNotifyStatus(poller)
       }
     }
 
-    function terminalPollerSetState(poller, state, exitCode) {
+    function terminalPollerSetState(poller, state, exitCode, lost) {
       const wasReconnecting = poller.serverReconnecting === true
       poller.state = state === 'dead' ? 'dead' : 'closed'
       poller.serverReconnecting = false
       const code = Number(exitCode)
       poller.exitCode = Number.isFinite(code) ? code : null
-      // A dead session without an exit code right after a Host reconnect means
-      // the SSH transport never came back: say 已断开, not 远端进程已结束.
-      poller.lost = poller.state === 'dead' && poller.exitCode === null && wasReconnecting
+      // The Host marks a transport that never came back (`lost: true`); older
+      // payloads only carry the prior `reconnecting` evidence, so keep that as
+      // the fallback: say 已断开, not 远端进程已结束.
+      poller.lost = poller.state === 'dead' && (lost === true || (poller.exitCode === null && wasReconnecting))
       terminalCancelTimer(poller)
       if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
       poller.waiting = false
@@ -819,6 +1048,8 @@
       poller.reconnecting = false
       poller.attempts = 0
       poller.activeAt = Date.now()
+      const nextGeneration = terminalChannelGeneration(data.channelGeneration)
+      if (nextGeneration !== null) poller.channelGeneration = nextGeneration
       const next = Number(data.cursor)
       if (Number.isFinite(next) && next >= 0) poller.cursor = next
       const title = typeof data.title === 'string' ? data.title : ''
@@ -829,7 +1060,7 @@
       terminalPollerBroadcast(poller, 'onReset', terminalSnapshotBase64(data.snapshot), poller.cursor)
       const state = String(data.state || 'live')
       if (state !== 'live') {
-        terminalPollerSetState(poller, state)
+        terminalPollerSetState(poller, state, data.exitCode, data.lost === true)
         return
       }
       const serverReconnecting = data.reconnecting === true
@@ -935,6 +1166,9 @@
       runtimeRef.current.tabActions = props?.tabActions || null
       const [status, setStatus] = useState({ kind: 'connecting' })
       const [menu, setMenu] = useState(null)
+      // Shown in the status bar when a sliced batch stopped after a prefix had
+      // already reached the remote shell (never presented as success).
+      const [inputNotice, setInputNotice] = useState('')
 
       useEffect(() => {
         const host = hostRef.current
@@ -946,17 +1180,37 @@
         let resizeObserver = null
         let sessionId = ''
         let sessionState = 'live'
+        let channelGeneration = null
         let sentCols = 0
         let sentRows = 0
-        let inputBuffer = ''
-        let inputTimer = 0
-        let inputSending = false
-        let inputRetryTimer = 0
         let fitTimer = 0
         let detach = null
         let delegate = null
+        // The Host's advertised per-request input ceiling, refreshed from every
+        // open/snapshot answer. Until a Host advertises one, assume 64 KiB.
+        let inputBytesLimit = TERMINAL_INPUT_FALLBACK_BYTES
         const pending = new AbortController()
         const timers = new Set()
+        // Input is fenced to the PTY channel it was typed for. `channelGeneration`
+        // follows the Host (open/snapshot/read/status); a change drops whatever
+        // was buffered for the old shell, and a reconnecting status stops new
+        // input until the replacement channel is live again.
+        const input = terminalCreateInputPump({
+          sessionId: () => sessionId,
+          channelGeneration: () => channelGeneration,
+          isLive: () => alive && sessionState === 'live',
+          send: terminalSendInput,
+          isClosedError: terminalIsClosedError,
+          inputBytes: () => inputBytesLimit,
+          onPartial: () => { if (alive) setInputNotice(t('terminal.partialSent')) },
+          onSent: () => { if (alive) setInputNotice('') },
+          warn: (error) => console.warn('[dsh-ssh-remote] terminal input failed', error)
+        })
+
+        const rememberInputLimit = (data) => {
+          if (!data || data.inputBytes === undefined || data.inputBytes === null) return
+          inputBytesLimit = terminalInputLimit(data.inputBytes)
+        }
 
         const later = (callback, delay) => {
           const id = setTimeout(() => {
@@ -1001,65 +1255,17 @@
           }
         }
 
-        const cancelInputRetry = () => {
-          if (!inputRetryTimer) return
-          clearTimeout(inputRetryTimer)
-          timers.delete(inputRetryTimer)
-          inputRetryTimer = 0
-        }
+        // Drop whatever is buffered and cancel the next batch. Text typed for
+        // a shell that just died or dropped is never sent to another shell.
+        const clearInput = () => input.clear()
+        const pumpInput = () => input.pump()
+        const scheduleInput = (text) => input.schedule(text)
 
-        /**
-         * Drain the input backlog one POST-sized slice at a time. A slice is
-         * removed from the buffer only after its POST resolves, so a dropped
-         * request puts the same text back at the front and nothing is lost or
-         * reordered (S.6: no lost input on a blip).
-         */
-        const pumpInput = () => {
-          if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
-          if (!alive || inputSending) return
-          if (!inputBuffer || !sessionId || sessionState !== 'live') return
-          const text = terminalTextBytes(inputBuffer).length <= TERMINAL_INPUT_CHUNK_BYTES
-            ? inputBuffer
-            : terminalInputPrefix(inputBuffer, TERMINAL_INPUT_CHUNK_BYTES).head
-          if (!text) return
-          inputBuffer = inputBuffer.slice(text.length)
-          inputSending = true
-          void terminalSendInput(sessionId, text)
-            .then(() => {
-              inputSending = false
-              if (!alive) return
-              if (inputBuffer) { pumpInput(); return }
-              cancelInputRetry()
-            })
-            .catch((error) => {
-              inputSending = false
-              if (!alive) return
-              inputBuffer = text + inputBuffer
-              if (inputBuffer.length > TERMINAL_INPUT_BACKLOG_LIMIT) {
-                inputBuffer = inputBuffer.slice(-TERMINAL_INPUT_BACKLOG_LIMIT)
-              }
-              // A closed/dead session cannot accept the backlog; the poller's
-              // status path shows the state and Reopen starts a new shell.
-              if (terminalIsClosedError(error)) return
-              console.warn('[dsh-ssh-remote] terminal input failed', error)
-              if (inputRetryTimer) return
-              inputRetryTimer = later(() => { inputRetryTimer = 0; pumpInput() }, TERMINAL_INPUT_RETRY_MS)
-            })
-        }
-
-        const scheduleInput = (text) => {
-          if (!text) return
-          inputBuffer += text
-          if (inputBuffer.length > TERMINAL_INPUT_BACKLOG_LIMIT) {
-            inputBuffer = inputBuffer.slice(-TERMINAL_INPUT_BACKLOG_LIMIT)
-          }
-          if (inputTimer) return
-          inputTimer = setTimeout(() => { inputTimer = 0; pumpInput() }, TERMINAL_INPUT_BATCH_MS)
-        }
-
-        const attachSession = (id, cursor, state) => {
+        const attachSession = (id, cursor, state, lost, generation) => {
           sessionId = id
           sessionState = state === 'dead' || state === 'closed' ? state : 'live'
+          channelGeneration = terminalChannelGeneration(generation)
+          setInputNotice('')
           if (detach) { detach(); detach = null }
           delegate = {
             visible: visibleRef.current,
@@ -1071,15 +1277,23 @@
             },
             onStatus: (next) => {
               if (!alive) return
-              const kind = String(next?.kind || '')
-              if (kind === 'dead' || kind === 'closed') sessionState = kind
-              else if (kind === 'lost') sessionState = 'dead'
-              else if (kind === 'live') sessionState = 'live'
-              setStatus(kind === 'live' ? { kind: 'live' } : { ...next })
+              const step = terminalViewStatusStep({ sessionState, channelGeneration }, next)
+              sessionState = step.sessionState
+              channelGeneration = step.channelGeneration
+              if (step.drop) clearInput()
+              setStatus(step.status)
             },
             onTitle: (text) => { if (text) terminalRememberTitle(id, text) }
           }
-          detach = terminalAttachPoller({ sessionId: id, cursor, state: sessionState, title: '' , delegate })
+          detach = terminalAttachPoller({
+            sessionId: id,
+            cursor,
+            state: sessionState,
+            title: '',
+            lost: lost === true,
+            channelGeneration,
+            delegate
+          })
           runtimeRef.current.delegate = delegate
           runtimeRef.current.retry = () => terminalRetryNow(delegate)
           // A foreground tab reattached (open/restore) resumes typing at once.
@@ -1094,13 +1308,14 @@
               timeoutMs: TERMINAL_REQUEST_TIMEOUT_MS
             })
             if (!alive) return
+            rememberInputLimit(data)
             sessionId = id
             sessionState = data.state === 'dead' || data.state === 'closed' ? data.state : 'live'
             if (term) { try { term.reset() } catch { /* disposed */ } }
             writeSnapshot(terminalSnapshotBase64(data.snapshot))
             terminalRememberSessionAddress(coords, id, data.title)
             if (data.title) terminalRememberTitle(id, data.title)
-            attachSession(id, Number(data.cursor) || 0, sessionState)
+            attachSession(id, Number(data.cursor) || 0, sessionState, data.lost === true, data.channelGeneration)
           } catch (error) {
             if (!alive || pending.signal.aborted) return
             if (terminalIsClosedError(error)) {
@@ -1129,6 +1344,7 @@
               rows: geometry.rows
             }, { signal: pending.signal, timeoutMs: 30000 })
             if (!alive) return
+            rememberInputLimit(data)
             const id = String(data.id || '')
             if (!id) throw Object.assign(new Error('terminal open returned no id'), { code: 'terminal-open-failed' })
             sessionId = id
@@ -1141,7 +1357,7 @@
             writeSnapshot(terminalSnapshotBase64(data.snapshot))
             terminalRememberSessionAddress(coords, id, data.title)
             if (data.title) terminalRememberTitle(id, data.title)
-            attachSession(id, Number(data.cursor) || 0, sessionState)
+            attachSession(id, Number(data.cursor) || 0, sessionState, false, data.channelGeneration)
             // Write the session id back into the address for refresh restore.
             const backfill = terminalAddress(coords.hostId, id, coords.cwd)
             later(() => {
@@ -1167,10 +1383,10 @@
           if (detach) { detach(); detach = null }
           sessionId = ''
           sessionState = 'live'
+          channelGeneration = null
           sentCols = 0
           sentRows = 0
-          inputBuffer = ''
-          if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
+          input.clear()
           if (term) { try { term.reset() } catch { /* disposed */ } }
           void createSession()
         }
@@ -1287,14 +1503,7 @@
         return () => {
           alive = false
           try { pending.abort() } catch { /* already aborted */ }
-          const rest = inputBuffer
-          inputBuffer = ''
-          inputSending = false
-          inputRetryTimer = 0
-          if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0 }
-          if (rest && sessionId) {
-            void terminalSendInput(sessionId, rest).catch(() => {})
-          }
+          input.dispose()
           for (const id of [...timers]) clearTimeout(id)
           timers.clear()
           if (fitTimer) { clearTimeout(fitTimer); fitTimer = 0 }
@@ -1354,10 +1563,14 @@
       }, [menu])
 
       const statusKind = String(status.kind || 'connecting')
-      const showStatus = statusKind !== 'live'
+      // A partial-send warning must stay visible while the shell is live; it
+      // reuses the same status bar (and its existing classes) for that.
+      const showStatus = statusKind !== 'live' || Boolean(inputNotice)
       const statusText = terminalStatusText(status)
       const detail = terminalStatusDetail(status)
-      const statusLine = detail ? `${statusText} · ${detail}` : statusText
+      const statusLine = statusKind === 'live' && inputNotice
+        ? inputNotice
+        : (detail ? `${statusText} · ${detail}` : statusText)
       const actions = []
       const addAction = (label, handler) => {
         actions.push(h('button', {
@@ -1412,4 +1625,19 @@
             })
           : null
       )
+    }
+
+    // Test seam: the input pump and poller helpers are module-local, so a
+    // browser-free VM test can only reach the real state machine from here.
+    // Not part of the Host contract and unused by the normal path.
+    exports.__sshTerminalTest = {
+      createInputPump: terminalCreateInputPump,
+      sendInput: terminalSendInput,
+      inputLimit: terminalInputLimit,
+      channelGeneration: terminalChannelGeneration,
+      viewStatusStep: terminalViewStatusStep,
+      pollerStatus: terminalPollerStatus,
+      attachPoller: terminalAttachPoller,
+      applyRead: terminalApplyRead,
+      pollerCount: () => terminalPollers.size
     }

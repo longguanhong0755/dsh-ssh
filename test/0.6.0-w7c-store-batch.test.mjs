@@ -622,17 +622,21 @@ test('F9 hosts job: the stop job\'s committed log/state survives a concurrent re
     log: () => {}
   })
 
-  // The pre-job attempt state is committed before the job starts (write #1).
+  // The request itself writes nothing: the attempt state is committed by the
+  // job, after it has taken the lifecycle lock and before it touches the
+  // remote service (write #1). (This fake manager has no lock helpers, so the
+  // job proceeds straight into the attempt write.)
   const started = await run(routes.get('/ssh-remote/hosts/action'), fakeRequest({
     method: 'POST',
     body: { id: 'host-a', op: 'stop' }
   }))
   assert.equal(started.status, 202)
-  assert.equal(writes.length, 1, 'the pre-job write is committed before the job starts')
+  assert.equal(writes.length, 0, 'the request does not write before the job starts')
   assert.equal(typeof jobFn, 'function')
 
   const jobDone = jobFn(() => {})
   await withTimeout(stopReached.promise, 'the job reached the remote service stop')
+  assert.equal(writes.length, 1, 'the job writes the attempt state before touching the remote service')
 
   // A second menu action arrives and its own write will be refused (write #2).
   const manual = run(routes.get('/ssh-remote/hosts/action'), fakeRequest({

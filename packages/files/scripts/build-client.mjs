@@ -61,10 +61,11 @@ const TRIMMED_STYLE_PARTS = new Map([
   ['32-styles-system.js', 'CSS_SYSTEM']
 ])
 
-// `installFilesStyles()`（30-styles.js）按这个顺序拼四块 CSS。
+// `installFilesStyles()`（30-styles.js）按这个顺序拼五块 CSS。
 const STYLESHEET_PARTS = [
   ['32-styles-system.js', 'CSS_SYSTEM'],
   ['31-styles-atoms.js', 'CSS_ATOMS'],
+  ['33-styles-codechip.js', 'CSS_CODECHIP'],
   ['35-styles-files.js', 'CSS_FILES'],
   ['36-styles-transfers.js', 'CSS_TRANSFERS']
 ]

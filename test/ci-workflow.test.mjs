@@ -39,7 +39,7 @@ test('consecutive pushes cancel superseded runs instead of queueing the matrix',
   assert.ok(jobsAt > 0, 'ci.yml has no jobs: block')
   const workflow = CI.slice(0, jobsAt)
   assert.match(workflow, /^concurrency:\s*$/mu, 'workflow-level concurrency is missing')
-  assert.match(workflow, /group:\s*['"]ci-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}['"]/u)
+  assert.match(workflow, /group:\s*['"]ci-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.event_name\s*\}\}-\$\{\{\s*github\.ref\s*\}\}['"]/u)
   assert.match(workflow, /cancel-in-progress:\s*true/u)
 })
 

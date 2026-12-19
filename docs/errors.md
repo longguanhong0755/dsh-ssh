@@ -42,13 +42,13 @@ with the next action.
 | `runtime-disk-low` | 远端主目录剩余空间不足（需要约 300 MB）。清理后重试。 | 是 |
 | `runtime-install-failed` | 安装 npm 包失败，展开日志看最后几行；常见原因是镜像不可达或磁盘满。 | 是 |
 | `runtime-no-service-manager` | 这台机器没有 systemd，服务会用 setsid + crontab 常驻；如果也没装 crontab，重启后需要手动重连。 | 是 |
-| `runtime-node-engine` | 远端 Node 版本低于这个 dsh 版本的要求。允许插件安装便携 Node，或先升级远端 Node。 | 是 |
+| `runtime-node-engine` | 远端 Node 不符合 dsh 的要求。请在诊断中查看支持的版本范围，选择兼容版本，或清空便携 Node 版本设置让插件自动选择。 | 是 |
 | `runtime-permission` | 远端目录不可写。确认登录用户对主目录有写权限。 | 否 |
 | `runtime-port-in-use` | 目标端口已被占用。删掉这个项目后重新创建，插件会换一个空闲端口。 | 是 |
 | `runtime-registry-unreachable` | 远端访问不了 npm 镜像。把安装方式改成「本机下载后上传」，或换一个镜像地址。 | 是 |
 | `runtime-sudo-required` | 安装系统服务需要 root 或 sudo。换用 root 账号，或让插件退回 setsid 方式运行。 | 是 |
 | `runtime-unsupported-platform` | 远端服务依赖 Linux 的 systemd/setsid；请使用 Linux 主机、WSL 或 Docker。 | 否 |
-| `runtime-version-invalid` | dsh 版本号格式不对。版本号要写成「主版本.次版本.修订号」，例如 0.6.0 或 0.6.0-beta.1，不能带路径、空格或换行。 | 否 |
+| `runtime-version-invalid` | 请检查 dsh 或便携 Node 版本号。dsh 可填 0.6.0 或 0.6.0-beta.1，Node 请填完整的正式版本号，例如 24.22.3。不要带路径、空格或换行。 | 否 |
 | `source-server-lock-operation-failed` | 创建、删除安装锁或读取锁状态失败。检查远端主目录的写权限和磁盘空间，处理后重试；若锁目录仍在，先确认没有安装进程再清理。 | 否 |
 | `source-server-lock-recovery-required` | 远端安装锁的状态无法确认（信息缺失、旧版锁或保护目录繁忙）。先确认远端没有安装进程，再人工检查安装锁与保护目录，确认后再手动清理；不要盲目删除。 | 否 |
 | `source-server-lock-release-failed` | 远端服务已经安装完成，但安装锁的释放未确认（保护目录繁忙或远端未返回状态）。先确认没有安装进程，再人工检查并清理安装锁；安装本身不需要重做。 | 否 |
@@ -66,7 +66,7 @@ with the next action.
 | `transfer-remote-disk-full` | 远端目标目录所在的磁盘满了。清理远端空间或换一个目标目录，再重新入队。 | 是 |
 | `transfer-source-missing` | 本机源文件不存在、是目录或读不了。重新选择要上传的文件。 | 否 |
 | `transfer-target-changed` | 源文件或目标文件在这次传输期间变了，不能接着上次的进度继续。放弃续传，从头再传一次。 | 否 |
-| `transfer-verify-failed` | 传输后大小校验不一致，目标文件可能已经被替换。先核对文件内容，确认后再重试，不要盲目重传。 | 否 |
+| `transfer-verify-failed` | 文件大小或内容校验不一致。先检查源文件和目标文件，确认文件没有继续变化后再重试。 | 否 |
 
 ## English
 
@@ -102,13 +102,13 @@ with the next action.
 | `runtime-disk-low` | The remote home is low on space (about 300 MB needed). Free space and retry. | Yes |
 | `runtime-install-failed` | Installing the npm package failed; expand the log for the last lines (registry or disk). | Yes |
 | `runtime-no-service-manager` | No systemd here; the service runs under setsid + crontab. Without crontab it must be reconnected after a reboot. | Yes |
-| `runtime-node-engine` | The remote Node is older than this dsh build requires. Allow the portable Node, or upgrade Node on the host. | Yes |
+| `runtime-node-engine` | The remote Node is incompatible with dsh. Check the supported range in Diagnostics, then choose a compatible version or clear the portable Node setting for automatic selection. | Yes |
 | `runtime-permission` | The remote directory is not writable for this user. | No |
 | `runtime-port-in-use` | The port is already in use. Recreate the project so the plugin picks a free port. | Yes |
 | `runtime-registry-unreachable` | The host cannot reach the npm registry. Switch to download-locally-then-upload, or change the mirror. | Yes |
 | `runtime-sudo-required` | Installing the system service needs root or sudo. Use root, or let the plugin fall back to setsid. | Yes |
 | `runtime-unsupported-platform` | The remote service needs Linux systemd/setsid; use a Linux host, WSL or Docker. | No |
-| `runtime-version-invalid` | The dsh version has the wrong form. Write it as major.minor.patch, such as 0.6.0 or 0.6.0-beta.1, without paths, spaces or line breaks. | No |
+| `runtime-version-invalid` | Check the dsh or portable Node version. For dsh, use a version such as 0.6.0 or 0.6.0-beta.1. For Node, use a full stable version such as 24.22.3. Omit paths, spaces and line breaks. | No |
 | `source-server-lock-operation-failed` | Creating, removing or reading the install lock failed. Check write permission and free space in the remote home, then retry; if the lock directory is still there, confirm no install process is running before removing it. | No |
 | `source-server-lock-recovery-required` | The remote install lock state cannot be confirmed (missing metadata, a legacy lock, or a stuck guard). Confirm no install process is running on the host, then inspect the install lock and guard directory by hand and clean them up only after that. | No |
 | `source-server-lock-release-failed` | The remote service was installed, but the install lock release could not be confirmed (the guard is busy or the host returned no status). Confirm no install process is running, then check and remove the lock by hand; the install itself does not need to run again. | No |
@@ -126,4 +126,4 @@ with the next action.
 | `transfer-remote-disk-full` | The remote disk holding the target directory is full. Free space or choose another target directory, then enqueue again. | Yes |
 | `transfer-source-missing` | The local source is missing, is a directory, or cannot be read. Pick the file to upload again. | No |
 | `transfer-target-changed` | The source or target changed since the last attempt, so that progress cannot be resumed. Start a fresh transfer instead. | No |
-| `transfer-verify-failed` | The size check after the transfer did not match, so the target may already have been replaced. Inspect the file before retrying rather than re-sending blindly. | No |
+| `transfer-verify-failed` | The file size or contents did not match. Check both files and wait for any changes to finish before retrying. | No |

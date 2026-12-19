@@ -46,6 +46,7 @@ const readPart = (name) => readFileSync(join(PARTS_DIR, name), 'utf8')
 const STYLE_PARTS = new Map([
   ['32-styles-system.js', 'CSS_SYSTEM'],
   ['31-styles-atoms.js', 'CSS_ATOMS'],
+  ['33-styles-codechip.js', 'CSS_CODECHIP'],
   ['35-styles-files.js', 'CSS_FILES'],
   ['36-styles-transfers.js', 'CSS_TRANSFERS']
 ])
@@ -483,7 +484,7 @@ test('地址编解码往返（前缀硬编码）', () => {
   assert.equal(module.parseRemoteAddress('garbage', FILES_PREFIX), null)
 })
 
-test('apply 后 head 里恰好一个样式节点，组合出四块 CSS（无裸色/无占位类）', () => {
+test('apply 后 head 里恰好一个样式节点，组合出五块 CSS（无裸色/无占位类）', () => {
   const { module, document } = loadBundle()
   const env = createCtx()
   const dispose = module.apply(env.ctx)
@@ -497,8 +498,8 @@ test('apply 后 head 里恰好一个样式节点，组合出四块 CSS（无裸�
   // reverting to verbatim copies.
   assert.ok(css.length > 45_000, `combined stylesheet looks too small: ${css.length} bytes`)
   assert.ok(css.length < 60_000, `combined stylesheet was not trimmed: ${css.length} bytes`)
-  // One selector from each of the four style shards proves all of them were joined.
-  for (const selector of ['.dsh-ssh-files{', '.dsh-ssh-files-row{', '.rem-browser{', '.sshR-field{', '.sshR-transfers{']) {
+  // One selector from each of the five style shards proves all of them were joined.
+  for (const selector of ['.dsh-ssh-files{', '.dsh-ssh-files-row{', '.rem-browser{', '.sshR-field{', '.rem-pillchip[data-code-chip]{', '.sshR-transfers{']) {
     assert.ok(css.includes(selector), `the combined stylesheet is missing ${selector}`)
   }
   assert.ok(!css.includes('sshR-files-placeholder'), 'the S3 placeholder CSS must be gone')

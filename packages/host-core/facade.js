@@ -98,10 +98,10 @@ export function createCoreFacade({ state, routes, terminal, files } = {}) {
         assertOpen()
         return files.openWriteStream(request)
       },
-      async moveIntoPlace(request) {
+      moveIntoPlace: Object.defineProperty(async function moveIntoPlace(request) {
         assertOpen()
         return files.moveIntoPlace(request)
-      },
+      }, 'noClobber', { value: files.moveIntoPlace.noClobber === true }),
       async chmod(request) {
         assertOpen()
         return files.chmod(request)

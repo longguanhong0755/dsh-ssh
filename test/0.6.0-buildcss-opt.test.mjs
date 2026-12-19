@@ -238,11 +238,11 @@ test('the build saves the documented CSS bytes and is byte-identical across runs
     // The A/B difference is exactly the bytes the CSS pass reports it removed.
     const gain = off.bytes - on.bytes
     assert.equal(gain, on.budget.cssBytes, 'the measured A/B gain must equal the reported cssBytes')
-    assert.ok(gain >= 13_000, `CSS compaction gain ${gain} B is below the expected floor (comments lost from the source?)`)
+    assert.ok(gain >= 14_000, `CSS compaction gain ${gain} B is below the expected floor (comments lost from the source?)`)
     assert.ok(gain <= 40_000, `CSS compaction gain ${gain} B is implausibly large (did the pass remove CSS text?)`)
-    assert.ok(on.budget.cssComments >= 70, `expected ~76 CSS comments, got ${on.budget.cssComments}`)
-    assert.ok(on.budget.cssTemplates >= 10, `expected 10 stylesheet templates, got ${on.budget.cssTemplates}`)
-    assert.equal(on.budget.cssParts, 10)
+    assert.ok(on.budget.cssComments >= 70, `expected ~77 CSS comments, got ${on.budget.cssComments}`)
+    assert.ok(on.budget.cssTemplates >= 11, `expected 11 stylesheet templates, got ${on.budget.cssTemplates}`)
+    assert.equal(on.budget.cssParts, 11)
 
     // Comment text is gone from the built sheet, the rules stay.
     for (const phrase of [

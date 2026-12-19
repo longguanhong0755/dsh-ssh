@@ -47,6 +47,7 @@ const PARTS = [
   '30-styles.js',
   '31-styles-atoms.js',
   '32-styles-system.js',
+  '33-styles-codechip.js',
   '35-styles-files.js',
   '36-styles-transfers.js',
   '40-path-input.js',
@@ -62,11 +63,11 @@ const ATOM_SOURCES = [readRepo('lib/client/35-ui-primitives.js'), readRepo('lib/
 const manifest = JSON.parse(readPkg('package.json'))
 const bundle = readPkg('client.js')
 
-/** 15-atoms.js: header comment + the 26 copied blocks, in file order. */
+/** 15-atoms.js: header comment + the 27 copied blocks, in file order. */
 const ATOM_EXPECTED = [
   'joinClasses', 'BTN_VARIANTS', 'Btn', 'IconBtn', 'Field', 'Input', 'Check',
   'ModalFallback', 'Modal', 'Tag', 'STATE_BY_TONE', 'StateDot', 'PathLabel',
-  'segmentedUid', 'SegmentedControl', 'EmptyState', 'ErrorRow', 'copyText',
+  'segmentedUid', 'SegmentedControl', 'EmptyState', 'CodeChip', 'ErrorRow', 'copyText',
   'ICONS', 'Icon', 'Spinner', 'drawIcon', 'DSH_ICON_NAMES', 'Icon', 'legacySpinner', 'Spinner'
 ]
 const atomText = readPkg('client/15-atoms.js')
@@ -130,7 +131,7 @@ test('bundle 在裸 vm 里能注册、导出 apply/t，并在卸载时清掉重�
   assert.equal(timers.size, 0)
 })
 
-test('18 个分片首行都是 // part:，且按文件名顺序进入 bundle', () => {
+test('19 个分片首行都是 // part:，且按文件名顺序进入 bundle', () => {
   const files = readdirSync(CLIENT_DIR).filter((name) => name.endsWith('.js')).sort()
   assert.deepEqual(files, PARTS)
   let cursor = -1
@@ -269,11 +270,12 @@ test('S4 真接线：90-apply 无占位残留，30-styles 的 installFilesStyles
   // installFilesStyles() 调用时（顶层拼会 TDZ 白屏）。
   const styles = readPkg('client/30-styles.js')
   assert.match(styles, /^ {4}function installFilesStyles\(\)/mu)
-  assert.match(styles, /\[CSS_SYSTEM, CSS_ATOMS, CSS_FILES, CSS_TRANSFERS\]/u)
+  assert.match(styles, /\[CSS_SYSTEM, CSS_ATOMS, CSS_CODECHIP, CSS_FILES, CSS_TRANSFERS\]/u)
   assert.doesNotMatch(styles, /^ {4}const FILES_CSS = \[/mu, '30-styles 不许在顶层拼 CSS（TDZ）')
   for (const [file, symbol] of [
     ['31-styles-atoms.js', 'CSS_ATOMS'],
     ['32-styles-system.js', 'CSS_SYSTEM'],
+    ['33-styles-codechip.js', 'CSS_CODECHIP'],
     ['35-styles-files.js', 'CSS_FILES'],
     ['36-styles-transfers.js', 'CSS_TRANSFERS']
   ]) {

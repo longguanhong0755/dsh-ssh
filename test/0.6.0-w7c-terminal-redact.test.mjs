@@ -354,12 +354,16 @@ test('H-2 余留 split terminal：输入写失败时 session.errorText 同样脱
   const terminal = new TerminalManager({ core, redact: mask, autoReap: false })
   try {
     const opened = await terminal.open(HOST_ID)
-    // The channel dies between the state check and the write: input() remembers
-    // the cause and starts a blip reconnect instead of failing the keystroke.
+    // The channel dies between the state check and the write: input() surfaces
+    // terminal-offline (never cached/replayed), remembers the masked cause and
+    // starts a blip reconnect.
     streams.at(-1).write = () => {
       throw keyFailure()
     }
-    terminal.input(opened.id, Buffer.from('x').toString('base64'))
+    assert.throws(
+      () => terminal.input(opened.id, Buffer.from('x').toString('base64')),
+      (error) => error.code === 'terminal-offline'
+    )
     assertMasked(terminal.sessions.get(opened.id).errorText, 'input 写失败后的 session.errorText')
   } finally {
     terminal.dispose()

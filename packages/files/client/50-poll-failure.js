@@ -23,11 +23,9 @@
     // *log line*, not a user-visible notice -- nothing here is ever shown.
     const pollFailureWarnedAt = new Map()
 
-    /**
-     * A background poll failed: count it, log one redacted line, stay out of the
-     * global unhandled path. Never throws -- it runs as a promise rejection
-     * handler, and a throwing handler would be the failure it exists to absorb.
-     */
+    // A background poll failed: count it, log one redacted line, stay out of the
+    // global unhandled path. Never throws -- it runs as a promise rejection
+    // handler, and a throwing handler would be the failure it exists to absorb.
     function pollFailure(error, label) {
       try {
         const key = typeof label === 'string' && label ? label : 'unknown'
@@ -66,7 +64,7 @@
       }
     }
 
-    /** Any thrown reason -> raw (still unredacted) text. Never throws, never '' for null. */
+    // Any thrown reason -> raw (still unredacted) text. Never throws, never '' for null.
     function unhandledReasonText(reason) {
       try {
         if (reason === null) return 'null'
@@ -86,12 +84,10 @@
       }
     }
 
-    /**
-     * Minimal client-side redaction. `lib/util.js`'s `redactText` is a host
-     * module and a client part cannot import it, so this is the small subset the
-     * guard needs: this machine's drive/absolute paths, `Bearer <token>`,
-     * `token=...`-style assignments and URL userinfo.
-     */
+    // Minimal client-side redaction. `lib/util.js`'s `redactText` is a host
+    // module and a client part cannot import it, so this is the small subset the
+    // guard needs: this machine's drive/absolute paths, `Bearer <token>`,
+    // `token=...`-style assignments and URL userinfo.
     function redactClientText(value) {
       let text = ''
       try {
@@ -113,7 +109,7 @@
         .replace(/(^|[\s\u0022\u0027\u0060=(,\[])\/(?!\/)[^\s\u0022\u0027\u0060;,)\]}?#]+/gu, '$1[local path]')
     }
 
-    /** Any thrown reason -> one readable, redacted, truncated sentence. Never throws. */
+    // Any thrown reason -> one readable, redacted, truncated sentence. Never throws.
     function describeUnhandled(reason) {
       let text = ''
       try {

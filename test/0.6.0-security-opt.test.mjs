@@ -486,14 +486,47 @@ test('SEC-05: a renamed/changed source invalidates the cached plan', () => {
 test('SEC-05: warm redaction no longer rebuilds the plan on every call', () => {
   const store = redactionStore()
   const text = `EACCES: open '${store.workspaces[0].nativePath}' while syncing ${store.workspaces[4].remotePath}`
-  for (let index = 0; index < 50; index += 1) redactText(text, store)
-  const rounds = 200
-  const started = process.hrtime.bigint()
-  for (let index = 0; index < rounds; index += 1) redactText(text, store)
-  const perCallMs = Number(process.hrtime.bigint() - started) / 1e6 / rounds
-  // 旧实现每次重建计划 + 编译 ~20 条 RegExp，实测约 0.7 ms/次；缓存的计划应在
-  // 0.3 ms 以内（本机实测约 0.05 ms，留出 CI/并发抖动余量）。
-  assert.ok(perCallMs < 0.3, `warm redactText should stay under 0.3 ms/call, got ${perCallMs.toFixed(3)} ms`)
+  for (let index = 0; index < 200; index += 1) redactText(text, store)
+
+  // 墙钟时间量的是「什么时候轮到我们上 CPU」，不是「脱敏本身做了多少活」：
+  // `node --test` 并行跑十几个测试文件时，一次约 30 µs 的调用可以观察到
+  // 0.3–0.6 ms 的暂停，写死 ms/call 的墙钟上限必然抖动（复现见
+  // analysis/070/redact-perf/）。process.cpuUsage 只统计真正占着 CPU 的用户态
+  // 加内核态时间，被调度出去等待的时间不算：同样 24 个进程抢 12 个逻辑核时，
+  // 200 次调用的墙钟均值可到 0.70 ms/次，CPU 口径仍是 0.03–0.06 ms/次。
+  //
+  // SEC-05 要防的回归是「每次调用都重建计划」。所以主断言用相对比值：
+  // warm（同一个 store 对象 → WeakMap 命中、复用计划）必须比 cold（每次换一个
+  // 新的 store 对象 → 缓存未命中、必须重建）快 3 倍以上。旧实现没有缓存，
+  // warm≈cold，实测比值约 1.0，机器再快也会红；缓存实现实测约 5–6 倍。两边在
+  // 同一进程、同一时段交替测量，机器慢或并行负载高时一起变慢，比值仍成立。
+  const cpuMsPerCall = (fn, rounds) => {
+    const before = process.cpuUsage()
+    for (let index = 0; index < rounds; index += 1) fn(index)
+    const used = process.cpuUsage(before)
+    return (used.user + used.system) / 1000 / rounds
+  }
+  const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
+  const warmRounds = 3000
+  const coldRounds = 1000
+  const batches = 5
+  // 克隆在计时之外预先做好：它们只是「另一个 store 对象」，用来强制缓存未命中。
+  const coldStores = Array.from({ length: coldRounds * batches }, () => JSON.parse(JSON.stringify(store)))
+  const warmSamples = []
+  const coldSamples = []
+  for (let round = 0; round < batches; round += 1) {
+    warmSamples.push(cpuMsPerCall(() => redactText(text, store), warmRounds))
+    const base = round * coldRounds
+    coldSamples.push(cpuMsPerCall((index) => redactText(text, coldStores[base + index]), coldRounds))
+  }
+  const warmMs = median(warmSamples)
+  const coldMs = median(coldSamples)
+  const speedup = coldMs / warmMs
+  // 绝对上限只作兜底（CPU 口径：本机空闲 0.03 ms、高负载 0.06 ms，留出数倍余量）；
+  // 能抓住「每次重建」的是下面的比值断言（旧实现在本机约 0.19 ms/次，单看
+  // 0.3 ms 的绝对上限反而会漏掉它）。
+  assert.ok(warmMs < 0.3, `warm redactText should stay under 0.3 ms of CPU per call, got ${warmMs.toFixed(3)} ms`)
+  assert.ok(speedup > 3, `warm redactText must reuse the cached plan: warm ${warmMs.toFixed(3)} ms vs uncached ${coldMs.toFixed(3)} ms of CPU per call is only ${speedup.toFixed(1)}x (an implementation that rebuilds the plan every call scores about 1x)`)
 })
 
 // ---------------------------------------------------------------------------

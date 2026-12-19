@@ -182,26 +182,27 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/35-ui-primitives.js',
-    line: 937,
+    line: 939,
     reason:
       '1500ms "copied" flash reset. The handle is intentionally not kept: the timer only calls ' +
       'setCopied(false), component unmount already drops that state, and a late fire is a no-op. ' +
       '(Line moved 744 -> 841 in the 0.6.0 Wave 1/2 design-system work; 841 -> 939 in the 0.6.0 ' +
       'Wave 7b fallback-lane work, where U-02/U-03 added the popup-clamp helper and the focus code ' +
       'above it; 939 -> 937 in the Wave 7d dead-key cleanup, which removed two dictionary lines ' +
-      'from the same part. The handled copyFailureNotice timer next to it is a different, properly ' +
-      'disposed timer.)'
+      'from the same part; 937 -> 939 when the common.errorCode dictionary lines were added at the ' +
+      'top. The handled copyFailureNotice timer next to it is a different, properly disposed timer.)'
   },
   {
     file: 'packages/files/client/15-atoms.js',
-    line: 469,
+    line: 470,
     reason:
       'split-package copy of the exact PathLabel copy-flash timer whitelisted above for ' +
-      'lib/client/35-ui-primitives.js:937 (the atoms part is lifted verbatim from the aggregate ' +
+      'lib/client/35-ui-primitives.js:939 (the atoms part is lifted verbatim from the aggregate ' +
       'during the 0.6.0 split). Kept as the same reviewed shape, not a new exemption: the timer only ' +
       'calls setCopied(false) and unmount already drops that state. ' +
       '(Line moved 368 -> 444 with the rest of the copied atoms part; 444 -> 469 with the verbatim ' +
-      'ModalFallback resync in the 0.6.0 Wave 7b fallback-lane work.)'
+      'ModalFallback resync in the 0.6.0 Wave 7b fallback-lane work; 469 -> 470 when the shared ' +
+      'CodeChip block was added to the files atoms part.)'
   },
   // --- listeners on nodes that live and die with the row/button they sit on ---
   {

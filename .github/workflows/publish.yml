@@ -33,7 +33,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: publish-${{ github.ref_name }}
+  group: publish-${{ github.event_name }}-${{ inputs.mode }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -65,6 +65,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
       # Validate before checkout. Input is data in env, never shell source.
@@ -121,15 +122,32 @@ jobs:
       - run: npm ci
       - run: npm run verify
       - run: npm run pack:check
+      # Only the pinned historical next.6 predates candidate artifacts.
+      - name: require the accepted archive before staging
+        if: inputs.release_tag != 'v0.6.0-next.6'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_TAG: ${{ inputs.release_tag }}
+        run: node scripts/candidate-check.mjs release
       # This uploads only to staging; a maintainer must separately approve it.
-      - run: npm stage publish --access public --tag next
+      - run: npm stage publish --access public --tag next "$PACKAGE"
+        env:
+          PACKAGE: ${{ inputs.release_tag == 'v0.6.0-next.6' && '.' || format('{0}/accepted/candidate.tgz', runner.temp) }}
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     name: publish ${{ github.ref_name }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       # npm already defaults to registry.npmjs.org, so registry-url is unnecessary.
       # npm 11.19.1 and 12.2.3 attempt OIDC before checking fallback credentials;
       # an existing auth configuration does not itself skip that exchange.
@@ -186,4 +204,9 @@ jobs:
             require("node:fs").appendFileSync(process.env.GITHUB_ENV, `DIST_TAG=${distTag}\n`);
             console.log(`dist-tag ${distTag} for ${pkg.version}`);
           '
-      - run: npm publish --access public --tag "$DIST_TAG"
+      - name: require the accepted archive for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_TAG: ${{ github.ref_name }}
+        run: node scripts/candidate-check.mjs release
+      - run: npm publish --access public --tag "$DIST_TAG" "$RUNNER_TEMP/accepted/candidate.tgz"

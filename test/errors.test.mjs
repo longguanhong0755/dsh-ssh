@@ -279,6 +279,7 @@ const PATTERN_SAMPLES = new Map([
   ['transfer-local-disk-full', '传输失败：本机磁盘空间不足'],
   ['transfer-source-missing', '传输失败：本机源文件不存在或不可读'],
   ['transfer-target-changed', '传输失败：源文件或目标文件已变化'],
+  ['transfer-verify-failed', '传输文件内容校验不一致'],
   ['transfer-permission-denied', '传输失败：没有读写权限'],
   // Raw Node / ssh2 error text the fallback exists for.
   ['runtime-permission', 'EACCES: permission denied'],

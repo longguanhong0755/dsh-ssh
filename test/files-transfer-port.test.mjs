@@ -99,7 +99,7 @@ const BASE_NOW = Date.UTC(2026, 0, 1, 12, 0, 0)
 
 // The exact §18 request shapes the transfer queue is allowed to send. Anything
 // else -- most importantly a `host` record -- is a seam violation.
-const FILES_REQUEST_KEYS = new Set(['hostId', 'path', 'start', 'mode', 'flags', 'from', 'to'])
+const FILES_REQUEST_KEYS = new Set(['hostId', 'path', 'start', 'mode', 'flags', 'from', 'to', 'noClobber'])
 
 // The event names core's wrapper accepts (`STREAM_EVENTS` in files-access.js).
 const STREAM_EVENTS = new Set(['data', 'end', 'error', 'close', 'finish', 'drain', 'pipe', 'unpipe'])
@@ -269,7 +269,7 @@ function makeCore(options = {}) {
       },
 
       async openReadStream(request = {}) {
-        record('openReadStream', request)
+        record(request.start === 0 ? 'verifyRead' : 'openReadStream', request)
         if (kind !== 'ssh') {
           // §18.5: streams are SSH only; the message is core's own wording.
           throw Object.assign(new Error('这个通道不支持流式读取'), { code: 'file-missing' })
@@ -312,6 +312,7 @@ function makeCore(options = {}) {
 
       async moveIntoPlace(request = {}) {
         record('moveIntoPlace', request)
+        if (request.noClobber && rows.has(request.to)) throw Object.assign(new Error('exists'), { code: 'EEXIST' })
         if (hooks.failMove) {
           const error = new Error('mv: cannot stat')
           error.code = 'file-missing'
@@ -331,6 +332,7 @@ function makeCore(options = {}) {
     }
   }
 
+  core.files.moveIntoPlace.noClobber = true
   return {
     core,
     rows,
@@ -490,6 +492,7 @@ test('an upload streams into a .part, moves it into place and verifies the size'
   })
   assert.deepEqual(remote.callsOf('moveIntoPlace')[0].request, {
     hostId: HOST_ID,
+    noClobber: true,
     from: partPath,
     to: '/srv/out/report.txt'
   })

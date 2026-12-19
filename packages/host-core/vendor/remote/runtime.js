@@ -9,8 +9,9 @@ import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { errorText, firstLine, joinRemote, q, stripAnsi, tailLines } from '../util.js'
-import { portableNodeVersion, resolveRuntimeTarget, versionAtLeast } from '../dsh-version.js'
+import { nodeSatisfiesEngines, portableNodeVersion, resolveRuntimeTarget, usablePortableNode, usableRuntimeNode } from '../dsh-version.js'
 import { DEFAULT_ASSET_INSTALL_MODE, INSTALL_TIMEOUT_MS, PROBE_INTERVAL_MS, assetInstallModeOf, directorySize, downloadToFile, formatMegabytes, runLocal, sleep } from './shared.js'
+import { recoveryRequired } from './upgrade.js'
 
 // A holder older than INSTALL_LOCK_STALE_MS only passes a best-effort cutoff;
 // detached npm may outlive the foreground timeout, so age does not prove the
@@ -28,8 +29,7 @@ function lockError(code, message, reason) {
 }
 
 // The version becomes a directory name (`runtime/dsh-<version>`) that a force
-// reinstall deletes, and the reinstall action (`POST /ssh-remote/hosts/action`
-// with `op: 'reinstall'`) passes `body.version` through unvalidated. `joinRemote`
+// reinstall replaces. Validate both route and internal callers. `joinRemote`
 // happily resolves `..` segments, so the rule is checked here, once, and every
 // consumer shares it.
 //
@@ -108,9 +108,9 @@ export const runtimeMethods = {
   },
 
   /** The installer's version rule, exposed so a caller can refuse a bad version
-   * before doing anything expensive or destructive — the reinstall action stops
-   * services before installing, and `runtimeCheck` builds a remote path. Pure:
-   * no local or remote filesystem call. */
+   * before doing anything expensive or destructive — the reinstall action
+   * prepares a staged runtime before switching anything, and `runtimeCheck`
+   * builds a remote path. Pure: no local or remote filesystem call. */
   assertRuntimeVersion(version) {
     assertDshVersion(version)
   },
@@ -121,11 +121,39 @@ export const runtimeMethods = {
 
   /** Resolve (and optionally install) the Node + dsh binary pair. */
   async ensureRuntime(host, options = {}) {
+    // A record whose state could not be confirmed is never auto-recovered --
+    // not even by another force reinstall. The marker is checked in memory as
+    // well, because the save that persisted it may itself have failed.
+    if (host.runtimeUpgrade?.phase === 'recovery-required') {
+      throw recoveryRequired(host.runtimeUpgrade.reason)
+    }
+    if (options.force) {
+      // Mark the host as switching before the host lock is even queued for:
+      // while a previous holder (or an earlier force) runs, new workspace and
+      // device lifecycle operations must already be refused, not slip in
+      // between the lock being released and the next transaction starting.
+      // The count is held through the transaction and its rollback, and a
+      // second queued force keeps it above zero until it has finished too.
+      this.beginRuntimeSwitch(host.id)
+      try {
+        return await this.withHostLock(`create:${host.id}`, () => this.installRuntime(host, options))
+      } finally {
+        this.endRuntimeSwitch(host.id)
+      }
+    }
+    // A committed switch record is an audit/original-config snapshot; only an
+    // unfinished (uncommitted) record blocks a normal install.
+    const pendingUpgrade = host.runtimeUpgrade && !(host.runtimeUpgrade.committed === true && host.runtimeUpgrade.phase === 'committed')
+    if (pendingUpgrade) throw lockError('source-server-lock-recovery-required', '远端服务上次切换未完成，请重新安装以恢复。')
+    return this.installRuntime(host, options)
+  },
+
+  async installRuntime(host, options) {
     const settings = this.store.settings
     // An empty settings.dshVersion means "the build this desktop runs"; the
     // bridge only works when both sides speak the same SDK dialect.
     const version = options.version || resolveRuntimeTarget(settings).version
-    const key = `${host.id}@${version}${options.force ? `@force-${Date.now()}` : ''}`
+    const key = `${host.id}@${version}${options.force ? `@force-${randomUUID()}` : ''}`
     if (this.runtimePromises.has(key)) return this.runtimePromises.get(key)
     // The remote install lock is taken before force preflight or when a normal
     // install is needed, and released here so a throw cannot leave it behind.
@@ -506,14 +534,17 @@ export const runtimeMethods = {
 
   },
 
-  async ensureRuntimeInner(host, { version, settings, force = false, onLog = () => {}, lock = {} }) {
+  async ensureRuntimeInner(host, { version, settings, force = false, onLog = () => {}, lock = {}, signal, bridge }) {
     // First statement on purpose: any remote command -- even the $HOME probe --
     // would mean the unvalidated version had already influenced work.
     assertDshVersion(version)
+    signal?.throwIfAborted()
+    const requested = portableNodeVersion(settings)
     const home = await this.hostHome(host)
     const root = joinRemote(home, '.dsh-remote')
     const runtimeRoot = joinRemote(root, 'runtime')
-    const dshRoot = joinRemote(runtimeRoot, `dsh-${version}`)
+    const stageId = force ? randomUUID() : ''
+    const dshRoot = joinRemote(runtimeRoot, force ? `.stage-${stageId}` : `dsh-${version}`)
     const dshBin = joinRemote(dshRoot, 'node_modules/@deepseek-ai/dsh/lib/bin.js')
     const dshPkg = joinRemote(dshRoot, 'node_modules/@deepseek-ai/dsh/package.json')
     // Stage tags mirror ZCode's [source-server:*] log markers; the client's
@@ -523,46 +554,51 @@ export const runtimeMethods = {
 
     await this.ensureRemoteDir(host, runtimeRoot)
 
-    // ZCode 重新安装远端服务: replace the program files with this computer's
-    // version while leaving the remote home (projects, tasks, credentials)
-    // untouched. Lock before Node preflight, which may prepare portable Node.
+    // One remote lock covers recovery, preparation, activation and rollback.
     if (force) {
-      tag('install', `用本机版本重新安装 dsh ${version}（保留项目与任务）…`)
+      tag('install', `正在准备 dsh ${version}，旧服务保持原状。`)
       lock.release = (await this.acquireInstallLock(host, runtimeRoot, version)).release
+      if (host.runtimeUpgrade) await this.recoverRuntime(host, runtimeRoot, { bridge, onLog })
+      signal?.throwIfAborted()
     }
 
+    // Only a force install owns a unique `.stage-<id>` directory. On a failed
+    // preparation or a cancelled install, remove that directory again; never
+    // touch `dsh-*` deployments or `.old-*` backups.
+    let stageTouched = false
+    try {
     // 1. Node: reuse the host's Node when it satisfies this dsh build, otherwise
     // unpack a portable official build under the remote home.
-    const target = resolveRuntimeTarget(settings)
-    const nodeMinimum = target.nodeMinimum
+    const { engines } = resolveRuntimeTarget(settings)
     let nodeBin = ''
     let nodeDir = ''
     tag('preflight', '检查远程运行环境…')
     const nodeProbe = await this.pool.exec(host, 'command -v node 2>/dev/null; node -v 2>/dev/null || true; node -p process.platform 2>/dev/null || true', { timeoutMs: 20000 })
-    const nodeLines = nodeProbe.stdout.trim().split(/\r?\n/u).filter(Boolean)
+    const nodeLines = nodeProbe.stdout.trim().split(/\r?\n/u)
     const systemNode = nodeLines[0] || ''
     const systemVersion = nodeLines[1] || ''
     const systemPlatform = (nodeLines[2] || '').trim()
     // WSL exposes Windows executables through interop (/mnt/c/...). A Windows
     // node.exe cannot run a Linux dsh install, so treat it as missing.
-    const usableSystemNode = systemNode
-      && !systemNode.startsWith('/mnt/')
-      && (systemPlatform === '' || systemPlatform === 'linux')
-    if (usableSystemNode && versionAtLeast(systemVersion, nodeMinimum)) {
+    if (usableRuntimeNode(systemNode, systemVersion, systemPlatform, engines)) {
       nodeBin = systemNode
       nodeDir = dirname(systemNode)
       tag('verify', `使用远程 Node ${systemVersion} (${systemNode})`)
     } else {
-      if (usableSystemNode) tag('verify', `远程 Node ${systemVersion || '未知'} 低于 dsh ${version} 的要求 (>=${nodeMinimum})，改用便携 Node`)
-      nodeBin = await this.installPortableNode(host, { runtimeRoot, version: portableNodeVersion(settings), onLog, mode: installMode })
+      if (systemNode) tag('verify', `远程 Node ${systemVersion || '未知'} 不符合 dsh ${version} 的要求（Linux，${engines}），改用便携 Node`)
+      // Never unpack a replacement over the executable used by old services.
+      if (force) stageTouched = true
+      nodeBin = await this.installPortableNode(host, { runtimeRoot: force ? dshRoot : runtimeRoot, version: requested, engines, onLog, mode: installMode })
       nodeDir = dirname(nodeBin)
-      const check = await this.pool.run(host, `${q(nodeBin)} -v`, { timeoutMs: 20000 })
-      tag('verify', `便携 Node: ${check.stdout.trim()} (${nodeBin})`)
+      const check = await this.pool.run(host, `NODE_OPTIONS='' ${q(nodeBin)} -v && NODE_OPTIONS='' ${q(nodeBin)} -p process.platform`, { timeoutMs: 20000 })
+      const [actual, platform] = check.stdout.trim().split(/\r?\n/u)
+      if (!usablePortableNode(actual, platform, requested, engines)) {
+        throw new Error(`便携 Node ${actual || '未知'} 不符合要求（Linux，${engines}）。请检查远程 Node 版本。`)
+      }
+      tag('verify', `便携 Node: ${actual} (${nodeBin})`)
     }
 
-    // Only replace the existing version after Node and environment validation
-    // succeeds; keep the install lock held through deletion and replacement.
-    if (force) await this.pool.exec(host, `rm -rf ${q(dshRoot)}`, { timeoutMs: 60000 })
+    signal?.throwIfAborted()
 
     // 2. dsh: install the npm package once per version.
     const pkgCheck = await this.pool.exec(host, `if [ -f ${q(dshPkg)} ]; then grep -m1 '"version"' ${q(dshPkg)}; fi`, { timeoutMs: 20000 })
@@ -580,14 +616,17 @@ export const runtimeMethods = {
       nodeBin
     })
     if (reuseCheck.valid) {
+      if (force) throw lockError('runtime-install-failed', '临时安装目录已被占用，请重试。')
       tag('install', `dsh ${version} 已部署 (${dshRoot})`)
       return { nodeBin, nodeDir, dshBin, dshRoot, dshVersion: version, home, root }
     }
+    if (reuseCheck.reason === 'engines') throw lockError('runtime-install-failed', `已安装的 dsh ${version} 需要 Node ${reuseCheck.manifest.engines.node}，请先更新 Node。`)
 
     tag('install', `安装 @deepseek-ai/dsh@${version} 到 ${dshRoot} …`)
     // Another desktop may be installing the same directory right now; report
     // that as source-server-update-in-progress instead of racing it.
     if (!lock.release) lock.release = (await this.acquireInstallLock(host, runtimeRoot, version)).release
+    stageTouched = true
     await this.ensureRemoteDir(host, dshRoot)
     const packageJson = JSON.stringify({ name: 'dsh-ssh-remote-runtime', private: true, version: '1.0.0' }, null, 2)
     const registry = settings.npmRegistry || 'https://registry.npmmirror.com'
@@ -621,7 +660,7 @@ export const runtimeMethods = {
         })
         onLog('[ssh-remote:extract] 解压 dsh 运行时 …')
         await this.pool.run(host, `cd ${q(dshRoot)} && tar -xzf ${q(remoteTar)} && rm -f ${q(remoteTar)}`, { timeoutMs: 10 * 60 * 1000 })
-        onLog(`[ssh-remote:install] dsh ${version} 安装完成（本地上传）`)
+        onLog(`[ssh-remote:install] dsh ${version} 已解压，正在检查。`)
       } catch (error) {
         // Keep the workspace usable when the local machine has no npm/tar:
         // the server-side path is the documented fallback, and the log says so.
@@ -636,9 +675,11 @@ export const runtimeMethods = {
       const npm = await this.resolveNpm(host, nodeBin)
       const logPath = joinRemote(dshRoot, 'install.log')
       const exitPath = joinRemote(dshRoot, 'install.exit')
+      const pidPath = joinRemote(dshRoot, 'install.pid')
       const install = [
         `cd ${q(dshRoot)}`,
         `rm -f ${q(exitPath)}`,
+        `echo $$ > ${q(pidPath)}`,
         `(${q(npm)} install ${q(`@deepseek-ai/dsh@${version}`)} --registry=${q(registry)} --no-audit --no-fund --omit=dev --loglevel=notice > ${q(logPath)} 2>&1; echo $? > ${q(exitPath)})`,
         'echo started'
       ].join(' && ')
@@ -648,6 +689,7 @@ export const runtimeMethods = {
       const started = Date.now()
       let lastSize = 0
       while (Date.now() - started < INSTALL_TIMEOUT_MS) {
+        signal?.throwIfAborted()
         await sleep(PROBE_INTERVAL_MS)
         const exit = await this.pool.exec(host, `cat ${q(exitPath)} 2>/dev/null || true`, { timeoutMs: 15000 })
         const log = await this.pool.exec(host, `tail -c +${lastSize + 1} ${q(logPath)} 2>/dev/null | tail -n 40 || true`, { timeoutMs: 15000 })
@@ -678,13 +720,53 @@ export const runtimeMethods = {
       const reason = {
         package: '安装后的 dsh 包名或版本不匹配',
         entrypoint: '安装后的 dsh 入口缺失或为空',
+        engines: `dsh ${version} 需要 Node ${installedCheck.manifest?.engines?.node}，请先更新 Node`,
         node: '无法找到可用于校验 dsh 入口的 Node.js',
         syntax: '安装后的 dsh 入口语法校验失败'
       }[installedCheck.reason] || '安装后的 dsh 入口校验失败'
       throw new Error(`${reason}: ${dshBin}`)
     }
+    const runtime = { nodeBin, nodeDir, dshBin, dshRoot, dshVersion: version, home, root }
+    if (force) {
+      signal?.throwIfAborted()
+      tag('verify', `dsh ${version} 已通过安装检查。`)
+      return this.switchRuntime(host, runtime, { stageId, onLog, bridge, signal })
+    }
     tag('install', `dsh ${version} 安装完成`)
-    return { nodeBin, nodeDir, dshBin, dshRoot, dshVersion: version, home, root }
+    return runtime
+    } catch (error) {
+      if (force && stageTouched
+        && error?.uncertain !== true
+        && error?.code !== 'source-server-lock-recovery-required') {
+        try {
+          await this.cleanupStageDir(host, dshRoot, stageId)
+        } catch {
+          // Cleanup is best effort; the preparation error stays the outcome.
+        }
+      }
+      throw error
+    }
+  },
+
+  /** Remove only the unique staging directory created by this install and
+   * stop the detached installer that owns it, if its process identity still
+   * matches this stage. Existing deployments and backups are never touched. */
+  async cleanupStageDir(host, dshRoot, stageId) {
+    if (!stageId || !String(dshRoot || '').endsWith(`/.stage-${stageId}`)) return
+    const pidPath = joinRemote(dshRoot, 'install.pid')
+    const script = [
+      `pid=$(cat ${q(pidPath)} 2>/dev/null || true)`,
+      'case "$pid" in',
+      "  ''|*[!0-9]*) ;;",
+      '  *)',
+      `    if [ -r "/proc/$pid/cmdline" ] && tr '\\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q ${q(stageId)}; then`,
+      '      kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true',
+      '    fi',
+      '    ;;',
+      'esac',
+      `rm -rf ${q(dshRoot)}`
+    ].join('\n')
+    await this.pool.run(host, script, { timeoutMs: 60000 })
   },
 
   // Install the dsh package on the local machine and pack node_modules for
@@ -781,7 +863,8 @@ export const runtimeMethods = {
    * helper must never download or install portable Node. Node is used solely for
    * `--check`, with NODE_OPTIONS cleared so inherited preloads cannot execute. */
   async resolveCompatibleRuntimeNode(host, { settings, runtimeRoot }) {
-    const minimum = resolveRuntimeTarget(settings).nodeMinimum
+    const { engines } = resolveRuntimeTarget(settings)
+    const requested = portableNodeVersion(settings)
     const systemProbeCommand = [
       'node_path=$(command -v node 2>/dev/null || true)',
       'case "$node_path" in',
@@ -796,7 +879,7 @@ export const runtimeMethods = {
     const systemResult = await this.pool.exec(host, systemProbeCommand, { timeoutMs: 20000 })
     const systemLines = String(systemResult?.stdout || '').trim().split(/\r?\n/u)
     const [systemNode = '', systemVersion = '', systemPlatform = ''] = systemLines
-    if (systemNode && !systemNode.startsWith('/mnt/') && systemPlatform === 'linux' && versionAtLeast(systemVersion, minimum)) {
+    if (usableRuntimeNode(systemNode, systemVersion, systemPlatform, engines)) {
       return systemNode
     }
 
@@ -812,7 +895,7 @@ export const runtimeMethods = {
     const portableResult = await this.pool.exec(host, portableProbeCommand, { timeoutMs: 20000 })
     const portableLines = String(portableResult?.stdout || '').trim().split(/\r?\n/u)
     const [portablePath = '', portableVersion = '', portablePlatform = ''] = portableLines
-    if (portablePath === portableNode && portablePlatform === 'linux' && versionAtLeast(portableVersion, minimum)) {
+    if (portablePath === portableNode && usablePortableNode(portableVersion, portablePlatform, requested, engines)) {
       return portableNode
     }
     return ''
@@ -831,6 +914,12 @@ export const runtimeMethods = {
       return { valid: false, reason: 'entrypoint', manifest: packageInfo }
     }
     if (!nodeBin) return { valid: false, reason: 'node', manifest: packageInfo }
+    if (Object.hasOwn(packageInfo.engines || {}, 'node')) {
+      const probe = await this.pool.exec(host, `NODE_OPTIONS='' ${q(nodeBin)} -v`, { timeoutMs: 20000 })
+      if (Number(probe?.code) !== 0 || !nodeSatisfiesEngines(probe.stdout, packageInfo.engines.node)) {
+        return { valid: false, reason: 'engines', manifest: packageInfo }
+      }
+    }
     const syntaxProbe = await this.pool.exec(host, `NODE_OPTIONS='' ${q(nodeBin)} --check ${q(binPath)}`, { timeoutMs: 20000 })
     const syntaxOk = syntaxProbe?.code != null && Number(syntaxProbe.code) === 0
     return { valid: syntaxOk, reason: syntaxOk ? '' : 'syntax', manifest: packageInfo }
@@ -950,7 +1039,8 @@ export const runtimeMethods = {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
       return {
         name: typeof parsed.name === 'string' ? parsed.name : '',
-        version: typeof parsed.version === 'string' ? parsed.version : ''
+        version: typeof parsed.version === 'string' ? parsed.version : '',
+        ...(Object.hasOwn(parsed.engines || {}, 'node') ? { engines: { node: typeof parsed.engines.node === 'string' ? parsed.engines.node : '' } } : {})
       }
     } catch {
       return null
@@ -1022,7 +1112,8 @@ export const runtimeMethods = {
     }
   },
 
-  async installPortableNode(host, { runtimeRoot, version, onLog, mode = DEFAULT_ASSET_INSTALL_MODE }) {
+  async installPortableNode(host, { runtimeRoot, version, engines = resolveRuntimeTarget().engines, onLog, mode = DEFAULT_ASSET_INSTALL_MODE }) {
+    if (!/^\d+\.\d+\.\d+$/u.test(String(version))) throw new Error(`Node 版本格式无效: ${version}`)
     const archProbe = await this.pool.run(host, 'uname -m', { timeoutMs: 15000 })
     const machine = archProbe.stdout.trim()
     const arch = ({ x86_64: 'x64', amd64: 'x64', aarch64: 'arm64', arm64: 'arm64', armv7l: 'armv7l', ppc64le: 'ppc64le', s390x: 's390x' })[machine]
@@ -1033,16 +1124,17 @@ export const runtimeMethods = {
     // plugin build (or by an interactive shell) is repaired instead of being
     // reinstalled.
     await this.relabelExecutable(host, nodeBin)
-    const existing = await this.pool.exec(host, `${q(nodeBin)} -v 2>/dev/null || true`, { timeoutMs: 15000 })
-    // Reuse an already unpacked build only when it satisfies the requirement;
-    // 22.x used to be enough, but current dsh builds ask for 24.9+.
-    if (versionAtLeast(existing.stdout, version)) return nodeBin
+    const existing = await this.pool.exec(host, `NODE_OPTIONS='' ${q(nodeBin)} -v 2>/dev/null && NODE_OPTIONS='' ${q(nodeBin)} -p process.platform 2>/dev/null || true`, { timeoutMs: 15000 })
+    const [actual, platform] = existing.stdout.trim().split(/\r?\n/u)
+    if (usablePortableNode(actual, platform, version, engines)) return nodeBin
+    if (!nodeSatisfiesEngines(version, engines)) {
+      throw new Error(`无法安装便携 Node ${version}。请检查 dsh 的 Node 要求（${engines}）和指定的 Node 版本。`)
+    }
     await this.ensureRemoteDir(host, nodeRoot)
     const dist = `node-v${version}-linux-${arch}`
     const tar = joinRemote(runtimeRoot, `${dist}.tar.gz`)
     const url = `https://npmmirror.com/mirrors/node/v${version}/${dist}.tar.gz`
     if (mode === 'local-download-upload') {
-      if (!/^\d+\.\d+\.\d+$/u.test(String(version))) throw new Error(`Node 版本格式无效: ${version}`)
       const dir = await mkdtemp(join(tmpdir(), 'dsh-ssh-node-'))
       try {
         const localTar = join(dir, `${dist}.tar.gz`)

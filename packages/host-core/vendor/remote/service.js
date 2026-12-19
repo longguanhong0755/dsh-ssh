@@ -87,11 +87,15 @@ export const serviceMethods = {
     return true
   },
 
-  async startWorkspace(host, workspace, { onLog = () => {} } = {}) {
+  async startWorkspace(host, workspace, { onLog = () => {}, refresh = true } = {}) {
     const tag = (stage, line) => onLog(`[ssh-remote:${stage}] ${line}`)
-    await this.refreshWorkspaceRuntime(host, workspace, { onLog }).catch((error) => {
-      tag('verify', `检查工作区运行时失败，继续使用 ${workspace.dshVersion}: ${errorText(error)}`)
-    })
+    // The transactional reinstall already wrote the exact runtime into the
+    // workspace record; a refresh there would re-resolve the default path.
+    if (refresh !== false) {
+      await this.refreshWorkspaceRuntime(host, workspace, { onLog }).catch((error) => {
+        tag('verify', `检查工作区运行时失败，继续使用 ${workspace.dshVersion}: ${errorText(error)}`)
+      })
+    }
     tag('daemon', '启动远程服务…')
     const startCommand = [
       `rm -f ${q(workspace.pidFile)}`,

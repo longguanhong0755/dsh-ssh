@@ -10,7 +10,7 @@
 //   POST /ssh-remote/terminal/open {hostId,cwd,cols,rows}
 //                                                     -> {ok, id, title, cwd, cols, rows, state, cursor, snapshot:{base64}}
 //   GET  /ssh-remote/terminal/read?id=&cursor=&waitMs= -> {ok, cursor, data:[<base64>], state, exitCode?, title?, reset?}
-//   POST /ssh-remote/terminal/input {id,data}          -> {ok}
+//   POST /ssh-remote/terminal/input {id,data,channelGeneration?} -> {ok}
 //   POST /ssh-remote/terminal/resize {id,cols,rows}    -> {ok, cols, rows}
 //   GET  /ssh-remote/terminal/snapshot?id=             -> {ok, snapshot:{base64}, cursor, title, state}
 //   POST /ssh-remote/terminal/close {id}               -> {ok, state:'closed'}
@@ -47,7 +47,10 @@ const PREFIX = '/ssh-remote/terminal'
 export const TERMINAL_ROUTE_LIMITS = Object.freeze({
   waitMs: 15000,
   maxWaitMs: 15000,
-  inputBytes: 64 * 1024,
+  // One request carries one whole input batch (the client's 128 KiB backlog);
+  // the manager writes it with one synchronous stream.write. Base64 JSON for
+  // that batch is ~171 KiB, well under the unchanged 1 MiB HTTP body cap.
+  inputBytes: 128 * 1024,
   minSize: 2,
   maxSize: 500,
   defaultCols: 80,
@@ -244,7 +247,12 @@ export function createTerminalRoutes({ terminal, redact = null } = {}) {
         if (input.bytes > TERMINAL_ROUTE_LIMITS.inputBytes) {
           throw new Error(`终端输入过大（单次最多 ${Math.floor(TERMINAL_ROUTE_LIMITS.inputBytes / 1024)} KB）`)
         }
-        terminal.input(id, input.data)
+        // `channelGeneration` is optional: an older client omits it. When
+        // present (even as null) the manager validates it against the PTY
+        // channel that is actually attached.
+        const generation = body.channelGeneration
+        if (generation === undefined) terminal.input(id, input.data)
+        else terminal.input(id, input.data, { channelGeneration: generation })
         return sendJson(res, 200, { ok: true })
       })
     },

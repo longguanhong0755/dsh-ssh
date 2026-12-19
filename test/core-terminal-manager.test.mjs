@@ -216,7 +216,7 @@ test('the package exports the ported manager, factory and frozen limits', () => 
     closedTtlMs: 5 * 60 * 1000,
     bufferBytes: 256 * 1024,
     readBytes: 64 * 1024,
-    inputBytes: 64 * 1024,
+    inputBytes: 128 * 1024,
     chunkBytes: 16 * 1024,
     waitMs: 15000,
     maxWaitMs: 15000,
@@ -246,7 +246,10 @@ test('open resolves the context, opens the PTY and returns the D.3 payload', asy
   const { calls, terminal } = harness(t)
   const opened = await terminal.open('h1', { cwd: '/srv/app', cols: 100, rows: 30 })
 
-  assert.deepEqual(Object.keys(opened).sort(), ['cols', 'cursor', 'cwd', 'id', 'rows', 'snapshot', 'state', 'title'])
+  // 0.7.0: every terminal answer advertises the Host's per-request input ceiling.
+  assert.deepEqual(Object.keys(opened).sort(), ['channelGeneration', 'cols', 'cursor', 'cwd', 'id', 'inputBytes', 'rows', 'snapshot', 'state', 'title'])
+  assert.equal(opened.inputBytes, 128 * 1024)
+  assert.equal(opened.channelGeneration, 1, 'the first PTY channel is generation 1')
   assert.equal(typeof opened.id, 'string')
   assert.equal(opened.title, 'Web App · dev-1', 'title comes from the resolved context')
   assert.equal(opened.cwd, '/srv/app')
@@ -612,36 +615,39 @@ test('a channel close without an exit reconnects through core with the recorded 
   assert.equal(Buffer.concat(fresh.written).toString('utf8'), 'echo ok\r')
 })
 
-test('input typed while reconnecting is queued and flushed in order', async (t) => {
+test('the next shell receives only fresh input after a reconnect', async (t) => {
   const { terminal, calls, streams } = harness(t)
   const opened = await terminal.open('h1')
   const stream = streams.at(-1)
   stream.emit('close')
   const typed = Buffer.concat([Buffer.from('ls -la\r'), Buffer.alloc(2000, 0x63)])
-  terminal.input(opened.id, typed.toString('base64'))
+  assert.throws(() => terminal.input(opened.id, typed.toString('base64')), { code: 'terminal-offline' })
   assert.equal(stream.written.length, 0, 'nothing is written into the dead channel')
 
   await waitFor(() => calls.openPty.length === 2, 'the replacement channel')
   const fresh = streams.at(-1)
-  await waitFor(() => fresh.written.length === 1, 'the queued keystrokes')
-  assert.deepEqual(Buffer.concat(fresh.written), typed, 'queued input is delivered byte-for-byte')
+  await waitFor(() => !terminal.sessions.get(opened.id).reconnecting, 'the new shell is ready')
+  assert.deepEqual(fresh.written, [])
   terminal.input(opened.id, b64('pwd\r'))
-  assert.ok(Buffer.concat(fresh.written).toString('utf8').endsWith('pwd\r'))
+  assert.equal(Buffer.concat(fresh.written).toString('utf8'), 'pwd\r')
 })
 
-test('the reconnect input backlog is bounded by one input payload', async (t) => {
+test('a failed write and subsequent input are never cached or replayed', async (t) => {
   const { terminal, streams } = harness(t, { limits: { reconnectDelays: [60, 60] } })
   const opened = await terminal.open('h1')
-  streams.at(-1).emit('close')
+  const old = streams.at(-1)
+  old.write = (bytes) => { old.written.push(bytes); throw new Error('interrupted') }
+  assert.throws(() => terminal.input(opened.id, b64('x')), { code: 'terminal-offline' })
+  assert.equal(old.written.length, 1)
   assert.equal(terminal.sessions.get(opened.id).reconnecting, true)
 
   const chunk = Buffer.alloc(TERMINAL_LIMITS.inputBytes - 1, 0x61)
-  terminal.input(opened.id, chunk.toString('base64'))
   assert.throws(
     () => terminal.input(opened.id, chunk.toString('base64')),
-    /终端重连中，最多缓存 64 KB 输入/u
+    { code: 'terminal-offline' }
   )
-  assert.equal(terminal.sessions.get(opened.id).pendingInputBytes, chunk.length)
+  await waitFor(() => !terminal.sessions.get(opened.id).reconnecting, 'replacement shell')
+  assert.deepEqual(streams.at(-1).written, [])
 })
 
 test('reconnect gives up after the configured attempts and marks the session dead', async (t) => {
@@ -657,6 +663,8 @@ test('reconnect gives up after the configured attempts and marks the session dea
   const final = await within(terminal.read(opened.id, { cursor: 0, waitMs: 0 }))
   assert.equal(final.state, 'dead')
   assert.equal(final.reconnecting, undefined)
+  assert.equal(final.lost, true)
+  assert.equal((await terminal.snapshot(opened.id)).lost, true)
   assert.equal(dataText(final), 'kept', 'bytes captured before the drop stay readable')
   assert.throws(() => terminal.input(opened.id, b64('x')), (error) => error.code === 'terminal-closed')
   await delay(30)

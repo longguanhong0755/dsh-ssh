@@ -244,13 +244,16 @@ test('fit is debounced, waits for a measurable box, and only sends changed sizes
     'the terminal must be mounted and fitted before the first open POST')
 })
 
-test('keystrokes batch for 16ms into one base64 input POST', () => {
+test('keystrokes batch for 16ms into ONE whole-buffer base64 input POST (never sliced)', () => {
   assert.match(VIEW, /const TERMINAL_INPUT_BATCH_MS = 16/u)
   assert.match(VIEW, /term\.onData\(\(data\) => scheduleInput\(data\)\)/u)
   assert.match(VIEW, /inputBuffer \+= text/u)
   assert.match(VIEW, /'\/ssh-remote\/terminal\/input'/u)
-  assert.match(VIEW, /terminalBytesToBase64\(slice\)/u)
-  assert.match(VIEW, /const TERMINAL_INPUT_CHUNK_BYTES = 48 \* 1024/u)
+  // One batch = one POST carrying the whole UTF-8 encoding of the buffer.
+  assert.match(VIEW, /terminalBytesToBase64\(terminalTextBytes\(text\)\)/u)
+  assert.match(VIEW, /const TERMINAL_INPUT_BACKLOG_LIMIT = 128 \* 1024/u)
+  assert.doesNotMatch(VIEW, /TERMINAL_INPUT_CHUNK_BYTES/u, 'the 48 KiB slice constant is gone')
+  assert.doesNotMatch(VIEW, /terminalInputPrefix/u, 'the prefix slicer is gone')
 })
 
 test('only Ctrl+Shift+C/V are intercepted; Ctrl+C and IME stay with xterm', () => {

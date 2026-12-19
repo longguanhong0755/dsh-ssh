@@ -20,37 +20,37 @@
     // inferred from the input itself when absent. Both helpers are pure: no
     // page state, no timers, no side effects.
 
-    /** Trimmed text of a raw path-box value; blank stays `''`. */
+    // Trimmed text of a raw path-box value; blank stays `''`.
     function pathInputTrim(raw) {
       return String(raw ?? '').trim()
     }
 
-    /** True when the text carries a `/` or `\` separator. */
+    // True when the text carries a `/` or `\` separator.
     function pathInputHasSeparator(value) {
       return value.includes('/') || value.includes('\\')
     }
 
-    /** `C:\` / `C:/` — a drive letter must be followed by a separator. */
+    // `C:\` / `C:/` — a drive letter must be followed by a separator.
     function pathInputIsDriveAbsolute(value) {
       return /^[A-Za-z]:[\\/]/u.test(value)
     }
 
-    /** `\\server\share` — two leading backslashes and a server name. */
+    // `\\server\share` — two leading backslashes and a server name.
     function pathInputIsUnc(value) {
       return /^\\\\[^\\/]/u.test(value)
     }
 
-    /** True when the text is already rooted (POSIX root, drive or UNC). */
+    // True when the text is already rooted (POSIX root, drive or UNC).
     function pathInputLooksAbsolute(value) {
       return value.startsWith('/') || pathInputIsDriveAbsolute(value) || pathInputIsUnc(value)
     }
 
-    /** `~`, `~/x`, `~\x`. `~user` is not a home path here. */
+    // `~`, `~/x`, `~\x`. `~user` is not a home path here.
     function pathInputLooksHome(value) {
       return value === '~' || value.startsWith('~/') || value.startsWith('~\\')
     }
 
-    /** Explicit `.`/`..`, a `./ ../ .\ ..\` prefix, or any inner separator. */
+    // Explicit `.`/`..`, a `./ ../ .\ ..\` prefix, or any inner separator.
     function pathInputLooksRelative(value) {
       if (value === '.' || value === '..') return true
       if (/^\.\.?[\\/]/u.test(value)) return true
@@ -66,19 +66,19 @@
       return { kind: 'search', value }
     }
 
-    /** True when the text is written the Windows way (drive, UNC or `\`). */
+    // True when the text is written the Windows way (drive, UNC or `\`).
     function pathInputLooksWindows(value) {
       return pathInputIsDriveAbsolute(value) || pathInputIsUnc(value) || value.includes('\\')
     }
 
-    /** `ctx.platform` when it names a style, otherwise inferred from the text. */
+    // `ctx.platform` when it names a style, otherwise inferred from the text.
     function pathInputPlatform(value, ctx) {
       const declared = ctx?.platform
       if (declared === 'win32' || declared === 'posix') return declared
       return pathInputLooksWindows(value) ? 'win32' : 'posix'
     }
 
-    /** Separator used when a resolved path is written back out. */
+    // Separator used when a resolved path is written back out.
     function pathInputStyleSeparator(value, platform) {
       if (platform !== 'win32') return '/'
       const back = value.indexOf('\\')
@@ -89,21 +89,17 @@
       return back < forward ? '\\' : '/'
     }
 
-    /**
-     * Splits a path on `/` and `\` alike; `.` and empty runs are dropped. Both
-     * separators count in both styles: a typed `\` while a posix listing is open
-     * means "directory" to the person typing, and no mount holds a file whose
-     * name contains a backslash, so joining is the only useful reading.
-     */
+    // Splits a path on `/` and `\` alike; `.` and empty runs are dropped. Both
+    // separators count in both styles: a typed `\` while a posix listing is open
+    // means "directory" to the person typing, and no mount holds a file whose
+    // name contains a backslash, so joining is the only useful reading.
     function pathInputSegments(text) {
       return text.split(/[\\/]+/u).filter((segment) => segment && segment !== '.')
     }
 
-    /**
-     * Splits a root off the text: `{ root, rest }`. `root` is `/`, `C:` or
-     * `\\server\share`; it stays empty for an unrooted text. The root keeps the
-     * case the user typed -- only the shape is recognised, never rewritten.
-     */
+    // Splits a root off the text: `{ root, rest }`. `root` is `/`, `C:` or
+    // `\\server\share`; it stays empty for an unrooted text. The root keeps the
+    // case the user typed -- only the shape is recognised, never rewritten.
     function pathInputSplitRoot(text, platform) {
       if (platform === 'win32') {
         const unc = /^\\\\([^\\/]+)(?:[\\/]+([^\\/]+))?/u.exec(text)
@@ -119,11 +115,9 @@
       return { root: '', rest: text }
     }
 
-    /**
-     * Applies `more` segments on top of `base`: `.` is dropped, `..` pops the
-     * previous segment, and a `..` with nothing left to pop is dropped, so a
-     * path can never climb above its root.
-     */
+    // Applies `more` segments on top of `base`: `.` is dropped, `..` pops the
+    // previous segment, and a `..` with nothing left to pop is dropped, so a
+    // path can never climb above its root.
     function pathInputReduce(base, more) {
       const out = base.slice()
       for (const segment of more) {
@@ -137,11 +131,9 @@
       return out
     }
 
-    /**
-     * Writes root + segments back out with one separator style. A drive root
-     * keeps its separator even when nothing follows (`C:\` is a directory); a
-     * UNC root does not (`\\server\share` is a directory on its own).
-     */
+    // Writes root + segments back out with one separator style. A drive root
+    // keeps its separator even when nothing follows (`C:\` is a directory); a
+    // UNC root does not (`\\server\share` is a directory on its own).
     function pathInputJoin(root, segments, sep) {
       const body = segments.join(sep)
       if (!root) return body
@@ -150,7 +142,7 @@
       return `${root}${sep}${body}`
     }
 
-    /** Collapses `.` / `..` in one path without touching which style it uses. */
+    // Collapses `.` / `..` in one path without touching which style it uses.
     function pathInputNormalize(text, platform) {
       const trimmed = pathInputTrim(text)
       if (!trimmed) return ''
@@ -162,7 +154,7 @@
       )
     }
 
-    /** Resolves `extra` against the absolute `base`, clamped at the root. */
+    // Resolves `extra` against the absolute `base`, clamped at the root.
     function pathInputCombine(base, extra, platform) {
       const baseText = pathInputTrim(base)
       if (!baseText) return ''
@@ -175,12 +167,10 @@
       return pathInputJoin(root, segments, sep)
     }
 
-    /**
-     * Absolute path for a navigation input, or `''` for a query (and for a
-     * navigation input that cannot be rooted because `ctx` lacks `cwd`/`homeDir`).
-     * An absolute input carries its own style, so it is read as typed; `~` and
-     * relative inputs inherit the style of the `homeDir` / `cwd` they land in.
-     */
+    // Absolute path for a navigation input, or `''` for a query (and for a
+    // navigation input that cannot be rooted because `ctx` lacks `cwd`/`homeDir`).
+    // An absolute input carries its own style, so it is read as typed; `~` and
+    // relative inputs inherit the style of the `homeDir` / `cwd` they land in.
     function resolvePathInput(raw, ctx) {
       const context = ctx || {}
       const { kind, value } = classifyPathInput(raw, context)

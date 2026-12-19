@@ -153,7 +153,7 @@ test('the route table is exactly the seven D.3 endpoints with their verbs', () =
   )
   assert.equal(TERMINAL_ROUTE_LIMITS.waitMs, 15000)
   assert.equal(TERMINAL_ROUTE_LIMITS.maxWaitMs, 15000)
-  assert.equal(TERMINAL_ROUTE_LIMITS.inputBytes, 64 * 1024)
+  assert.equal(TERMINAL_ROUTE_LIMITS.inputBytes, 128 * 1024)
 })
 
 test('the package routes import the neutral HTTP helpers, never the legacy graph', async () => {

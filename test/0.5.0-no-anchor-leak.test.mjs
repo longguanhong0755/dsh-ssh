@@ -851,9 +851,12 @@ test('S.8: /ssh-remote/diagnostics (and the text the client copies) is clean', a
   assert.deepEqual(report.logs, ['[remote] dsh service running', '[remote] workdir /opt/linuxdo'])
   assert.ok(report.preflight.checks.some((check) => check.id === 'node'))
 
-  // 56-diagnostics.js copies `JSON.stringify([state.data], null, 2)`; that text
-  // is the exact surface a user pastes into a bug report. Scanned *parsed*, so
-  // the identity-field rule reads real keys instead of one flat string.
+  // 56-diagnostics.js no longer copies `JSON.stringify([state.data])`: the copy
+  // button builds a constrained summary of its own (see
+  // test/0.7.0-diagnostic-privacy.test.mjs). What follows scans the
+  // /diagnostics API response itself; the local names say "clipboard" only
+  // because this test predates that summary. Scanned *parsed*, so the
+  // identity-field rule reads real keys instead of one flat string.
   const clipboardValue = [answer.json]
   assertClean('the clipboard payload built from /diagnostics', clipboardValue, ctx)
   const clipboard = JSON.stringify(clipboardValue, null, 2)

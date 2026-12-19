@@ -4,7 +4,7 @@
     // placeholder with the real wiring, mirroring the aggregate files block in
     // aggregate 90-apply.js and the split terminal package's apply:
     //
-    //   1. installFilesStyles()  -- mount CSS_ATOMS + CSS_FILES + CSS_TRANSFERS;
+    //   1. installFilesStyles()  -- mount CSS_SYSTEM + CSS_ATOMS + CSS_CODECHIP + CSS_FILES + CSS_TRANSFERS;
     //   2. registerFilesTabs()   -- two real tab types, four slot injections and
     //                               84's own REMOTE_FILE_KIND close handler;
     //   3. provideFilesService() -- optional `sshRemoteFiles` service for other
@@ -38,11 +38,9 @@
     let tabAttempts = 0
     let filesProvideWarned = false
 
-    /**
-     * Registers the two real tab types, their four slot injections and the
-     * REMOTE_FILE_KIND close handler, then flips `remoteFilesTabReady`.
-     * Returns the uninstall closure (called by installFilesClient).
-     */
+    // Registers the two real tab types, their four slot injections and the
+    // REMOTE_FILE_KIND close handler, then flips `remoteFilesTabReady`.
+    // Returns the uninstall closure (called by installFilesClient).
     function registerFilesTabs(ctx) {
       filesTabsDisposed = false
       filesTabTimer = 0
@@ -166,12 +164,10 @@
       return uninstall
     }
 
-    /**
-     * Optional `sshRemoteFiles` client service, the same shape the split terminal
-     * package exposes for its own surface: other packages can open the files view
-     * or reuse the address codec without importing this bundle. A missing
-     * `ctx.provide` only warns once -- the tabs keep working.
-     */
+    // Optional `sshRemoteFiles` client service, the same shape the split terminal
+    // package exposes for its own surface: other packages can open the files view
+    // or reuse the address codec without importing this bundle. A missing
+    // `ctx.provide` only warns once -- the tabs keep working.
     function provideFilesService(ctx) {
       if (typeof ctx?.provide !== 'function') {
         if (!filesProvideWarned) {
@@ -200,7 +196,7 @@
       }
     }
 
-    /** One install step, returning the closure that undoes it. */
+    // One install step, returning the closure that undoes it.
     function installFilesClient(ctx) {
       runtimeCtx = ctx
       const disposers = []

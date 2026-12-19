@@ -118,6 +118,7 @@ function createRemoteFs() {
   const files = new Map()
   const dirs = new Set(['/tmp/fake', '/tmp/fake/home', '/tmp/fake/notes'])
   const clock = { now: 1_700_000_000_000 }
+  let nextIno = 1
   const api = {
     files,
     dirs,
@@ -127,12 +128,16 @@ function createRemoteFs() {
     opens: [],
     reads: [],
     writes: [],
+    // Paths whose `rm --` fails in the fake shell, to exercise the C token
+    // (target landed, temp name still present). Empty in normal runs.
+    removeBlocked: new Set(),
     // A per-WRITE status delay, used by the cancel case to keep a transfer in
     // flight long enough to interrupt it deterministically. 0 = instant.
     writeDelayMs: 0,
     put(path, data, mode = 0o100644) {
       const buffer = Buffer.isBuffer(data) ? data : Buffer.from(String(data))
-      files.set(path, { data: buffer, mode, mtimeMs: clock.now, atimeMs: clock.now })
+      files.set(path, { data: buffer, mode, mtimeMs: clock.now, atimeMs: clock.now, ino: nextIno })
+      nextIno += 1
       clock.now += 1000
       dirs.add(path.slice(0, path.lastIndexOf('/')))
       return buffer
@@ -165,7 +170,38 @@ function createRemoteFs() {
       dirs.add(to.slice(0, to.lastIndexOf('/')))
       return true
     },
+    // `ln -T -- from to` is the transfer's no-clobber commit link. It succeeds
+    // only when the source file exists and the target name is completely free.
+    // A hard link shares the source entry (and inode); the following `rm --`
+    // is what removes the temporary name, so a failed link changes nothing.
+    link(from, to) {
+      const entry = files.get(from)
+      if (!entry) return false
+      if (files.has(to) || dirs.has(to)) return false
+      if (from === to) return false
+      const parent = to.slice(0, to.lastIndexOf('/'))
+      if (!dirs.has(parent)) return false
+      files.set(to, entry)
+      return true
+    },
+    // `[ from -ef to ]`: both names are the same inode. This is what lets a
+    // retried commit recognise the link it already made instead of treating
+    // an existing target as a conflict.
+    sameFile(from, to) {
+      const a = files.get(from)
+      const b = files.get(to)
+      return Boolean(a && b && a.ino === b.ino)
+    },
+    // The fake shell's implementation of the POSIX commit script:
+    // `ln || [ -ef ]`, then `rm` (Y = landed and cleaned, C = landed but the
+    // temp name survived, N = not landed / another file owns the target).
+    commitExclusive(from, to) {
+      if (from === to) return 'N'
+      if (!api.link(from, to) && !api.sameFile(from, to)) return 'N'
+      return api.remove(from) ? 'Y' : 'C'
+    },
     remove(path) {
+      if (api.removeBlocked.has(path)) return false
       if (!files.delete(path)) return false
       return true
     },
@@ -320,6 +356,167 @@ function attachSftp(sftp, remote) {
   })
 }
 
+// ── strict shell subset used by the transfer commit ───────────────────────
+//
+// lib/transfer.js talks to a POSIX shell, not to a shell-shaped regex. The
+// fake answers only the exact grammar it emits, decodes the same single-quote
+// spelling `posixQuote` builds, and rejects anything else instead of printing
+// a fake success. That matters for `noClobber`: `mv -f` may replace a target,
+// while the exclusive `ln -T -- from to || [ from -ef to ]` + `rm -- from`
+// statement must fail (and change nothing) when another inode owns the target.
+
+function fakeShellError(message) {
+  throw new Error(message)
+}
+
+/** Decode one POSIX shell word built from single-quoted pieces. */
+function fakeQuotedWord(text, at) {
+  let value = ''
+  let index = at
+  let sawQuote = false
+  while (index < text.length) {
+    if (text[index] === "'") {
+      sawQuote = true
+      const close = text.indexOf("'", index + 1)
+      if (close < 0) fakeShellError('unterminated single quote')
+      value += text.slice(index + 1, close)
+      index = close + 1
+      continue
+    }
+    if (text[index] === '\\' && text[index + 1] === "'") {
+      // posixQuote spells an apostrophe as: close quote, \', reopen quote.
+      sawQuote = true
+      value += "'"
+      index += 2
+      continue
+    }
+    break
+  }
+  if (!sawQuote) fakeShellError('argument is not POSIX-quoted')
+  return { value, end: index }
+}
+
+function fakeExpectLiteral(text, at, literal) {
+  if (!text.startsWith(literal, at)) fakeShellError(`expected ${JSON.stringify(literal)}`)
+  return at + literal.length
+}
+
+function fakeArgument(text, at) {
+  if (text[at] !== "'" && !(text[at] === '\\' && text[at + 1] === "'")) {
+    fakeShellError('argument is not POSIX-quoted')
+  }
+  return fakeQuotedWord(text, at)
+}
+
+function fakeSpace(text, at) {
+  if (text[at] !== ' ') fakeShellError('expected one space between arguments')
+  return at + 1
+}
+
+function fakeParseMv(text, at) {
+  const head = 'mv -f '
+  if (!text.startsWith(head, at)) return null
+  let index = at + head.length
+  const from = fakeArgument(text, index)
+  index = fakeSpace(text, from.end)
+  const to = fakeArgument(text, index)
+  return { kind: 'mv', from: from.value, to: to.value, end: to.end }
+}
+
+// New no-clobber commit shape (the leading `if ` has already been consumed):
+//   ln -T -- 'F' 'T' 2>/dev/null || [ 'F' -ef 'T' ]; then
+//     if rm -- 'F' 2>/dev/null; then printf Y; else printf C; fi;
+//   else printf N; fi
+// Y = landed and the temp name is gone, C = landed but rm failed, N = not
+// landed (the target name belongs to another inode or the link failed).
+function fakeParseExclusive(text, at) {
+  const head = 'ln -T -- '
+  if (!text.startsWith(head, at)) return null
+  let index = at + head.length
+  const from = fakeArgument(text, index)
+  index = fakeSpace(text, from.end)
+  const to = fakeArgument(text, index)
+  index = fakeExpectLiteral(text, to.end, ' 2>/dev/null || [ ')
+  const sameFrom = fakeArgument(text, index)
+  if (sameFrom.value !== from.value) fakeShellError('[ -ef must name the link source')
+  index = fakeExpectLiteral(text, sameFrom.end, ' -ef ')
+  const sameTo = fakeArgument(text, index)
+  if (sameTo.value !== to.value) fakeShellError('[ -ef must name the link target')
+  index = fakeExpectLiteral(text, sameTo.end, ' ]; then if rm -- ')
+  const source = fakeArgument(text, index)
+  if (source.value !== from.value) fakeShellError('rm must remove exactly the link source')
+  index = fakeExpectLiteral(text, source.end, ' 2>/dev/null; then printf Y; else printf C; fi; else printf N; fi')
+  return { kind: 'exclusive', from: from.value, to: to.value, end: index }
+}
+
+function fakeParseTest(text, at) {
+  const head = '[ -e '
+  if (!text.startsWith(head, at)) return null
+  const path = fakeArgument(text, at + head.length)
+  return { kind: 'exists', path: path.value, end: fakeExpectLiteral(text, path.end, ' ]') }
+}
+
+function fakeParseTransferShell(text) {
+  if (text.startsWith('if ')) {
+    let index = 0
+    const ops = []
+    while (index < text.length) {
+      index = fakeExpectLiteral(text, index, 'if ')
+      let op
+      if (text.startsWith('mv -f ', index)) {
+        op = fakeParseMv(text, index)
+        index = fakeExpectLiteral(text, op.end, ' 2>/dev/null; then printf Y; else printf N; fi')
+      } else if (text.startsWith('ln -T -- ', index)) {
+        op = fakeParseExclusive(text, index)
+        // The exclusive statement owns its whole `if ... else ... fi`.
+        index = op.end
+      } else if (text.startsWith('[ -e ', index)) {
+        op = fakeParseTest(text, index)
+        index = fakeExpectLiteral(text, op.end, '; then printf Y; else printf N; fi')
+      } else {
+        fakeShellError('unsupported if command')
+      }
+      ops.push(op)
+      if (index === text.length) break
+      index = fakeExpectLiteral(text, index, '; ')
+    }
+    return { kind: 'batch', ops }
+  }
+  let op = null
+  if (text.startsWith('mv -f ')) op = fakeParseMv(text, 0)
+  else if (text.startsWith('ln -T -- ')) op = fakeParseExclusive(text, 0)
+  else if (text.startsWith('rm -- ')) {
+    const path = fakeArgument(text, 'rm -- '.length)
+    op = { kind: 'rm', path: path.value, end: path.end }
+  } else if (text.startsWith('[ -e ')) op = fakeParseTest(text, 0)
+  if (!op) return null
+  if (op.end !== text.length) fakeShellError('unexpected trailing command')
+  return { kind: 'one', op }
+}
+
+function runTransferShell(text, remote) {
+  let parsed
+  try {
+    parsed = fakeParseTransferShell(text)
+  } catch (error) {
+    return { code: 127, stdout: '', stderr: `fake-sh: ${error.message}\n` }
+  }
+  if (!parsed) return null
+  const run = (op) => {
+    if (op.kind === 'mv') return remote.rename(op.from, op.to) ? 'Y' : 'N'
+    if (op.kind === 'exclusive') return remote.commitExclusive(op.from, op.to)
+    if (op.kind === 'rm') return remote.remove(op.path) ? 'Y' : 'N'
+    if (op.kind === 'exists') return remote.stat(op.path) ? 'Y' : 'N'
+    return 'N'
+  }
+  if (parsed.kind === 'one') {
+    return { code: run(parsed.op) === 'Y' ? 0 : 1, stdout: '', stderr: '' }
+  }
+  let stdout = ''
+  for (const op of parsed.ops) stdout += run(op)
+  return { code: 0, stdout, stderr: '' }
+}
+
 // ── fake SSH server ────────────────────────────────────────────────────────
 
 const SSH_KEY = ssh2.utils.generateKeyPairSync('ed25519')
@@ -362,12 +559,11 @@ async function startFakeServer({ remote }) {
       if (data) writeTo(stream, data)
       return exitStream(stream, data ? 0 : 1)
     }
-    if (/^mv -f /u.test(text)) {
-      // The transfer commit's atomic move (`createSshRemote.moveIntoPlace`
-      // builds `mv -f <quoted> <quoted>` on POSIX); the fake remote answers it
-      // on the in-memory tree so the whole commit path stays exercised.
-      const move = text.match(/^mv -f '([^']+)' '([^']+)'$/u)
-      return exitStream(stream, move && remote.rename(move[1], move[2]) ? 0 : 1)
+    const transferShell = runTransferShell(text, remote)
+    if (transferShell) {
+      if (transferShell.stdout) writeTo(stream, transferShell.stdout)
+      if (transferShell.stderr && stream.stderr) writeTo(stream.stderr, transferShell.stderr)
+      return exitStream(stream, transferShell.code)
     }
     if (/^mkdir /u.test(text) || /^chmod /u.test(text) || /^rm -rf /u.test(text) || /^rm -f /u.test(text)) {
       return exitStream(stream, 0)
@@ -376,8 +572,8 @@ async function startFakeServer({ remote }) {
       writeTo(stream, `${text.slice(5)}\n`)
       return exitStream(stream, 0)
     }
-    writeTo(stream, 'ok\n')
-    exitStream(stream, 0)
+    if (stream.stderr) writeTo(stream.stderr, `fake-sh: unsupported command: ${text.slice(0, 120)}\n`)
+    exitStream(stream, 127)
   }
 
   const handleForwardIn = (accept, info, conn) => {
@@ -412,7 +608,14 @@ async function startFakeServer({ remote }) {
     return server
   }
 
-  const server = new ssh2.Server({ hostKeys: [SSH_KEY.private] }, (client) => {
+  // Model the OpenSSH sftp-server the real transfer stack targets. Its banner
+  // matters: ssh2's client picks a 260096-byte READ limit for OpenSSH and only
+  // 31952 for a generic server, which changes how 64 KiB pipelined reads are
+  // framed. Without it the fake server would exercise a different code path
+  // than a real sshd.
+  // ssh2 prepends "SSH-2.0-"; the bare ident is what makes the client treat
+  // this server like OpenSSH.
+  const server = new ssh2.Server({ hostKeys: [SSH_KEY.private], ident: 'OpenSSH_9.0' }, (client) => {
     state.clients.add(client)
     client.on('authentication', (ctx) => {
       if (ctx.method === 'password' && ctx.password === 'e2e-pass') ctx.accept()
@@ -945,7 +1148,9 @@ async function caseTransferUploadResumeAppends(server) {
         prefixBytes,
         'first progress snapshot starts at the existing .part size'
       )
-      const open = remote.opens.find((row) => row.path === partPath)
+      // 0.7.0 checks the reusable prefix first (a READ open), then opens the
+      // same .part for the append write. Look for the write handle itself.
+      const open = remote.opens.find((row) => row.path === partPath && row.append === true)
       assertEqual(open?.append, true, 'the resumed .part handle was opened with SSH_FXF_APPEND')
       const resumedWrites = remote.writes.filter((row) => row.path === partPath)
       if (resumedWrites.length === 0) {
@@ -1005,8 +1210,10 @@ async function caseTransferDownloadResume(server) {
         prefixBytes,
         'first progress snapshot starts at the local .part size'
       )
-      const resumedRead = remote.reads.find((row) => row.path === remotePath)
-      assertEqual(resumedRead?.offset, prefixBytes, 'the SFTP read started at the resume offset')
+      const reads = remote.reads.filter((row) => row.path === remotePath)
+      assertEqual(reads[0]?.offset, 0, 'the prefix verification read started at offset 0')
+      const resumedRead = reads.find((row) => row.offset === prefixBytes)
+      assertEqual(resumedRead?.offset, prefixBytes, 'the SFTP transfer read started at the resume offset')
       assertBytes(await readFile(targetPath), content, 'downloaded local bytes')
       const left = await readdir(localRoot)
       assertEqual(left.join(','), 'download.bin', 'local folder after commit (.part renamed, not left behind)')
@@ -1178,13 +1385,110 @@ async function caseTransferConflictSkip(server) {
       assertEqual(remote.opens.length, 0, 'a skipped upload never opened a .part for writing')
       const landed = remoteFilesUnder(remote, remoteDir)
       assertEqual(landed.length, 1, 'no extra file appeared next to the target')
+      const strict = await verifyStrictTransferCommit(server, manager, remoteDir)
       return `conflict 'skip': existing ${existing.length}B target untouched, 0 SFTP opens, `
-        + `transferredBytes ${final.progress.transferredBytes}/${content.length}`
+        + `transferredBytes ${final.progress.transferredBytes}/${content.length}; ${strict}`
     })
   } finally {
     clearRemoteDir(remote, remoteDir)
     await rm(localRoot, { recursive: true, force: true }).catch(() => {})
   }
+}
+
+/**
+ * Adversarial checks for the fake shell the commit phase depends on. The
+ * transfer's conflict-skip path never reaches a no-clobber move itself, so
+ * exercise the strict semantics directly against the same in-memory remote.
+ */
+async function verifyStrictTransferCommit(server, manager, remoteDir) {
+  const remote = server.state.remote
+  const existingPath = `${remoteDir}/keep.bin`
+  const existing = Buffer.from(remote.read(existingPath))
+  const blockedPart = `${remoteDir}/blocked.part`
+  const blockedBytes = Buffer.from('must not replace the target\n')
+  remote.put(blockedPart, blockedBytes)
+
+  let rejected = null
+  try {
+    await manager.remote.moveIntoPlace(server.host, blockedPart, existingPath, { noClobber: true })
+  } catch (error) {
+    rejected = error
+  }
+  assertEqual(rejected?.code, 'transfer-target-changed', 'exclusive move into an existing target is rejected')
+  assertBytes(remote.read(existingPath), existing, 'rejected exclusive move left the target untouched')
+  assertBytes(remote.read(blockedPart), blockedBytes, 'rejected exclusive move left its source untouched')
+
+  const freePart = `${remoteDir}/free.part`
+  const freeBytes = Buffer.from('free target\n')
+  remote.put(freePart, freeBytes)
+  const answers = await manager.remote.moveIntoPlaceMany(server.host, [
+    { from: freePart, to: `${remoteDir}/free.bin`, noClobber: true },
+    { from: blockedPart, to: existingPath, noClobber: true }
+  ])
+  assertEqual(answers?.get(freePart), true, 'batch answer Y for the free target')
+  assertEqual(answers?.get(blockedPart), false, 'batch answer N for the occupied target')
+  assertBytes(remote.read(`${remoteDir}/free.bin`), freeBytes, 'batch moved the free target')
+  assertEqual(remote.read(freePart), null, 'batch removed the free source part')
+  assertBytes(remote.read(existingPath), existing, 'batch left the occupied target untouched')
+  assertBytes(remote.read(blockedPart), blockedBytes, 'batch left the rejected source untouched')
+
+  // A retry whose part and target are already the same inode: `ln` fails
+  // because the name exists, `[ part -ef target ]` succeeds, and only the
+  // temp name is removed. This is the Y path that makes a lost response safe.
+  const retryPart = `${remoteDir}/retry.part`
+  const retryTarget = `${remoteDir}/retry.bin`
+  const retryBytes = Buffer.from('already linked by the previous attempt\n')
+  remote.put(retryPart, retryBytes)
+  remote.link(retryPart, retryTarget)
+  await manager.remote.moveIntoPlace(server.host, retryPart, retryTarget, { noClobber: true })
+  assertBytes(remote.read(retryTarget), retryBytes, 'same-inode retry kept the target')
+  assertEqual(remote.read(retryPart), null, 'same-inode retry removed only the temp name')
+
+  // C: the link landed but `rm` failed. The manager must accept it as committed
+  // and leave the target intact; the temp name is post-commit cleanup debt.
+  const cleanupPart = `${remoteDir}/cleanup.part`
+  const cleanupTarget = `${remoteDir}/cleanup.bin`
+  const cleanupBytes = Buffer.from('landed while the temp name stayed busy\n')
+  remote.put(cleanupPart, cleanupBytes)
+  remote.removeBlocked.add(cleanupPart)
+  try {
+    await manager.remote.moveIntoPlace(server.host, cleanupPart, cleanupTarget, { noClobber: true })
+  } finally {
+    remote.removeBlocked.delete(cleanupPart)
+  }
+  assertBytes(remote.read(cleanupTarget), cleanupBytes, 'C landed the target')
+  assertBytes(remote.read(cleanupPart), cleanupBytes, 'C left the temp name for later cleanup')
+  assertEqual(remote.remove(cleanupPart), true, 'the leftover temp name is removable later')
+  assertBytes(remote.read(cleanupTarget), cleanupBytes, 'removing the temp name kept the target')
+
+  // A path containing an apostrophe and shell-looking text is one literal
+  // filename after POSIX quoting, never a second command.
+  const oddStem = "odd'name; printf PWNED"
+  const oddPart = `${remoteDir}/${oddStem}.part`
+  const oddTarget = `${remoteDir}/${oddStem}.bin`
+  const oddBytes = Buffer.from('quoted literal\n')
+  remote.put(oddPart, oddBytes)
+  await manager.remote.moveIntoPlace(server.host, oddPart, oddTarget, { noClobber: true })
+  assertBytes(remote.read(oddTarget), oddBytes, 'apostrophe and semicolon stay inside one filename')
+  assertEqual(remote.read(oddPart), null, 'quoted literal source removed')
+
+  // `mv -f` is still the overwrite path.
+  await manager.remote.moveIntoPlace(server.host, blockedPart, existingPath, { noClobber: false })
+  assertBytes(remote.read(existingPath), blockedBytes, 'mv -f still replaces the target')
+  assertEqual(remote.read(blockedPart), null, 'mv -f removed its source')
+
+  const trailing = await manager.targets.exec(
+    server.host,
+    `mv -f '${remoteDir}/free.bin' '${remoteDir}/injected.bin'; printf PWNED`
+  )
+  assertEqual(trailing?.code, 127, 'a trailing shell command is rejected')
+  assertEqual(String(trailing?.stdout || ''), '', 'rejected command prints no success output')
+  assertEqual(remote.read(`${remoteDir}/injected.bin`), null, 'rejected command changed no file')
+
+  const unknown = await manager.targets.exec(server.host, "printf 'ok\\n'")
+  assertEqual(unknown?.code, 127, 'unknown shell commands fail instead of faking success')
+  assertEqual(String(unknown?.stdout || ''), '', 'unknown shell commands print no ok')
+  return 'strict no-clobber, Y/C/N and shell quoting verified'
 }
 
 // ── main ───────────────────────────────────────────────────────────────────

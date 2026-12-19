@@ -481,6 +481,13 @@ export function supportsPipelinedWrite(sftp) {
 /**
  * 流水线读的可读流：`start` 用于断点续传；消费端背压时停止发新请求。
  * 返回 null 表示通道不具备该能力，调用方退回 createReadStream。
+ *
+ * 0.7.0：SFTP 允许服务器对一次 READ 只回少于请求长度的字节（合法短读），也允许
+ * 并发里越界 offset 的 READ 先回 0。所以「某个 offset 读到 EOF」和「整个流结束」
+ * 必须分开记：`endOffset` 是所有 0 读确认的结束位置里最小的那个；只有已经按
+ * offset 顺序连续交付到 `endOffset`（`nextPush >= endOffset`）才能 push(null)。
+ * 每个逻辑 chunk（[offset, offset+chunkBytes)）短读后在同一并发槽里续读剩余长度，
+ * 不额外占窗口；读到 0 才结束该 job 并释放槽。
  */
 export function createSftpReadStream(sftp, remotePath, options = {}) {
   if (!supportsPipelinedRead(sftp)) return null
@@ -492,14 +499,17 @@ export function createSftpReadStream(sftp, remotePath, options = {}) {
   let opening = null
   let destroyed = false
   let handleClosed = false
-  let reading = false
   let pumping = false
   let blocked = false
-  let eof = false
+  let ended = false
   let inflight = 0
   let nextIssue = start
   let nextPush = start
+  /** 已知的文件结束位置：所有 0 读确认的结束位置的最小值；null 表示还不知道。 */
+  let endOffset = null
   const pending = new Map()
+  /** 已发出、尚未回调的 READ（成功、0 或错误都算 settle）。 */
+  const inflightReads = new Set()
 
   const closeHandle = async () => {
     if (handleClosed) return
@@ -531,6 +541,8 @@ export function createSftpReadStream(sftp, remotePath, options = {}) {
             // 打开失败时没有句柄要关
           }
         }
+        // 所有已发出的 READ 都 settle（或等满兜底超时）后再关句柄，且只关一次。
+        await settleInflightReads()
         await closeHandle()
       }
       close().then(() => callback(error), () => callback(error))
@@ -542,37 +554,92 @@ export function createSftpReadStream(sftp, remotePath, options = {}) {
     stream.destroy(error)
   }
 
+  /** 等已发出的 READ 全部 settle；有界等待，半死连接不能把关闭卡死。 */
+  const settleInflightReads = async () => {
+    if (inflightReads.size === 0) return
+    let timer = null
+    const timeout = new Promise((resolvePromise) => {
+      timer = setTimeout(resolvePromise, SFTP_DESTROY_WRITE_WAIT_MS)
+    })
+    try {
+      await Promise.race([Promise.allSettled([...inflightReads]), timeout])
+    } finally {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+  }
+
+  /** 记录一个由 0 读确认的结束位置；取最小值，不能被更靠后的值覆盖。 */
+  const noteEnd = (position) => {
+    if (endOffset === null || position < endOffset) endOffset = position
+  }
+
+  /**
+   * 发一条 READ（占用一个并发槽）。正数短读不算 EOF：数据先进 pending，然后在
+   * 同一并发槽里从 offset+bytesRead 续读剩余长度（inflight 不增加）；直到读满
+   * 该 chunk 或读到 0 才释放槽。
+   */
+  const issueRead = (job, position, length) => {
+    inflight += 1
+    const buffer = Buffer.alloc(length)
+    const request = sftpReadChunk(sftp, handle, buffer, 0, length, position).then((read) => {
+      inflight -= 1
+      inflightReads.delete(request)
+      if (destroyed || ended) return
+      const bytesRead = Math.max(0, Math.min(length, Number(read) || 0))
+      if (bytesRead <= 0) {
+        // 这个位置读到 0：只记录该 job 的结束位置，不代表整个流结束（更早 offset 可能还在途）。
+        noteEnd(position)
+        flush()
+        return
+      }
+      // 正数（可能是短读）先按绝对 offset 放进 pending，交付时严格按 offset 顺序拼回。
+      pending.set(position, buffer.subarray(0, bytesRead))
+      job.got += bytesRead
+      const next = job.offset + job.got
+      if (job.got < chunkBytes && (endOffset === null || next < endOffset)) {
+        // 合法短读：不是 EOF。同一并发槽里继续读剩余长度，不新增在途请求。
+        const remaining = chunkBytes - job.got
+        const followUp = endOffset === null ? remaining : Math.min(remaining, endOffset - next)
+        if (followUp > 0) {
+          issueRead(job, next, followUp)
+          flush()
+          return
+        }
+      }
+      // chunk 读满（或已到已知结束位置）：释放槽，允许发下一块。
+      flush()
+    }, (error) => {
+      inflight -= 1
+      inflightReads.delete(request)
+      if (destroyed || ended) return
+      fail(error)
+    })
+    inflightReads.add(request)
+  }
+
   const pump = () => {
-    if (destroyed || !handle || eof || blocked || pumping) return
+    if (destroyed || ended || !handle || blocked || pumping) return
     pumping = true
     try {
-      while (!destroyed && !eof && !blocked && inflight < window) {
+      while (!destroyed && !ended && !blocked && inflight < window) {
+        // 已经知道 endOffset 后，不再发起点位于 endOffset 或之后的新 chunk。
+        if (endOffset !== null && nextIssue >= endOffset) break
         const offset = nextIssue
         nextIssue += chunkBytes
-        inflight += 1
-        const buffer = Buffer.alloc(chunkBytes)
-        sftpReadChunk(sftp, handle, buffer, 0, chunkBytes, offset).then((bytesRead) => {
-          inflight -= 1
-          if (destroyed) return
-          if (bytesRead <= 0) {
-            eof = true
-          } else {
-            pending.set(offset, buffer.subarray(0, bytesRead))
-            if (bytesRead < chunkBytes) eof = true
-          }
-          flush()
-        }, (error) => {
-          inflight -= 1
-          fail(error)
-        })
+        const length = endOffset === null ? chunkBytes : Math.min(chunkBytes, endOffset - offset)
+        if (length <= 0) break
+        issueRead({ offset, got: 0 }, offset, length)
       }
     } finally {
       pumping = false
     }
   }
 
-  const flush = async () => {
-    if (destroyed) return
+  const flush = () => {
+    if (destroyed || ended) return
     if (!handle) {
       if (opening) return
       opening = sftpCall(sftp, 'open', path, 'r').then((value) => {
@@ -589,16 +656,27 @@ export function createSftpReadStream(sftp, remotePath, options = {}) {
       })
       return
     }
-    while (!destroyed && !blocked && pending.has(nextPush)) {
+    // 按 offset 顺序连续交付；已知 endOffset 时，跨过它的数据只交付到 endOffset 为止。
+    while (!destroyed && !ended && !blocked) {
+      if (endOffset !== null && nextPush >= endOffset) break
       const data = pending.get(nextPush)
+      if (!data) break
       pending.delete(nextPush)
-      nextPush += data.length
-      if (!stream.push(data)) {
+      let chunk = data
+      if (endOffset !== null && nextPush + chunk.length > endOffset) {
+        chunk = chunk.subarray(0, endOffset - nextPush)
+      }
+      if (chunk.length === 0) break
+      nextPush += chunk.length
+      if (!stream.push(chunk)) {
         blocked = true
         return
       }
     }
-    if (!destroyed && eof && pending.size === 0) {
+    // 只有已经连续交付到 endOffset 才能结束整个流；pending 里 EOF 之后的数据一律不推。
+    if (!destroyed && !ended && endOffset !== null && nextPush >= endOffset) {
+      ended = true
+      pending.clear()
       stream.push(null)
       return
     }

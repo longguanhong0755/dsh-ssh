@@ -167,13 +167,21 @@
       }
     }
 
-    function tabAddress(props) {
+    function remoteFilesTab(props) {
       try {
-        const info = props?.useTabInfo?.()
-        return String(info?.tab?.contentId || info?.tab?.navigation?.address || '')
+        return props?.useTabInfo?.()?.tab
       } catch {
-        return ''
+        return null
       }
+    }
+
+    function tabAddress(props) {
+      const tab = remoteFilesTab(props)
+      return String(tab?.contentId || tab?.navigation?.address || '')
+    }
+
+    function fileSessionKey(tab) {
+      return JSON.stringify([tab?.id || '', tab?.contentId || tab?.navigation?.address || ''])
     }
 
     function remotePathBase(path) {
@@ -212,6 +220,10 @@
     const activeFileEdits = new Map()
     let filesCloseHandlerReady = false
     const FILE_EDIT_NOTICE_MS = 4000
+
+    function stopRemoteEdit(editId) {
+      if (editId) void api('POST', '/ssh-remote/files/stop-edit', { editId }).catch(() => {})
+    }
 
     function fileClock(iso) {
       const time = Date.parse(String(iso || ''))
@@ -432,12 +444,8 @@
         // Closing the preview tab stops editing: the remote keeps the last
         // synced state and the local temp directory is swept.
         right.registerCloseHandler(REMOTE_FILE_KIND, (_sessionId, tab) => {
-          const address = String(tab?.contentId || '')
-          const editId = address ? activeFileEdits.get(address) : ''
-          if (!editId) return
-          activeFileEdits.delete(address)
-          void api('POST', '/ssh-remote/files/stop-edit', { editId }).catch(() => {})
-          showFilesNotice(t('editor.notice.closed'))
+          const session = activeFileEdits.get(fileSessionKey(tab))
+          if (session?.close()) showFilesNotice(t('editor.notice.closed'))
         })
         filesCloseHandlerReady = true
       } catch {
@@ -677,7 +685,10 @@
       const coords = parseRemoteAddress(tabAddress(props), REMOTE_FILES_PREFIX)
       const hostId = coords?.hostId || ''
       const root = coords?.path || ''
-      const [levels, setLevels] = useState({})
+      const directory = remoteFilesAddress(hostId, root)
+      const [loadedDir, setLoadedDir] = useState(directory)
+      const [loadedLevels, setLevels] = useState({})
+      const levels = loadedDir === directory ? loadedLevels : {}
       const [expanded, setExpanded] = useState(() => new Set(root ? [root] : []))
       // 0.6.0 W4b-2: the upload panel and the transfer queue live in this pane.
       // `remoteDir` for the panel is the folder this tab is listing; the queue's
@@ -699,7 +710,8 @@
 
       const load = useCallback(async (path) => {
         if (!hostId || !path || pending.current.has(path)) return
-        pending.current.add(path)
+        const batch = pending.current
+        batch.add(path)
         requested.current.add(path)
         setLevels((prev) => ({
           ...prev,
@@ -707,19 +719,30 @@
         }))
         try {
           const data = await api('GET', `/ssh-remote/remote/list?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}`)
+          if (batch !== pending.current) return
           // PERF-06: keep the relative names only; the absolute path of a row is
           // rebuilt from its parent directory when the tree needs it.
           setLevels((prev) => ({ ...prev, [path]: { status: 'ready', entries: remoteListEntries(data, path) } }))
         } catch (error) {
+          if (batch !== pending.current) return
           setLevels((prev) => ({ ...prev, [path]: { status: 'failed', error: error.message } }))
         } finally {
-          pending.current.delete(path)
+          batch.delete(path)
         }
       }, [hostId])
 
       useEffect(() => {
+        requested.current.clear()
+        setLoadedDir(directory)
+        setLevels({})
+        setExpanded(new Set(root ? [root] : []))
+        setTreeLimits({})
+        setActivePath('')
+        setFocusPath('')
+        setUploadOpen(false)
         if (root) void load(root)
-      }, [root, load])
+        return () => { pending.current = new Set() }
+      }, [directory, load])
 
       const toggle = useCallback((path) => {
         setExpanded((prev) => {
@@ -907,7 +930,7 @@
       return h('div', { className: 'dsh-ssh-files', 'data-dsh-ssh-files': root },
         h('div', { className: 'dsh-ssh-files-tree' },
           actions,
-          uploadOpen
+          uploadOpen && loadedDir === directory
             ? h(TransferUploadPanel, {
               hostId,
               remoteDir: root,
@@ -1094,6 +1117,7 @@
       const [diff, setDiff] = useState(null)
       const [diffState, setDiffState] = useState('idle')
       const mountedRef = useRef(true)
+      const diffVersion = useRef(0)
       useEffect(() => {
         mountedRef.current = true
         return () => { mountedRef.current = false }
@@ -1107,6 +1131,7 @@
       // only forgets. No polling and no listener: the conflict is a frozen
       // snapshot until the user picks an action above.
       const toggleDiff = async () => {
+        const version = ++diffVersion.current
         if (diffOpen) {
           setDiffOpen(false)
           setDiff(null)
@@ -1124,10 +1149,12 @@
         try {
           const data = await api('GET', `/ssh-remote/files/conflict-diff?editId=${encodeURIComponent(editId)}`)
           if (!mountedRef.current) return
+          if (version !== diffVersion.current) return
           setDiff(data || null)
           setDiffState('ready')
         } catch {
           if (!mountedRef.current) return
+          if (version !== diffVersion.current) return
           setDiff(null)
           setDiffState('failed')
         }
@@ -1207,7 +1234,10 @@
           )
         ),
         state === 'conflict'
-          ? h(RemoteFileConflictSummary, { edit: props.edit, conflict: (props.status?.conflict) || null, onOpenDir: props.onOpenDir })
+          ? h(RemoteFileConflictSummary, {
+              key: JSON.stringify([props.edit?.editId, status.conflict?.localSha256, status.conflict?.remoteSha256]),
+              edit: props.edit, conflict: (props.status?.conflict) || null, onOpenDir: props.onOpenDir
+            })
           : state === 'error'
             ? h('div', { className: 'sshR-files-edit-error' },
                 h(ErrorRow, {
@@ -1286,7 +1316,8 @@
     }
 
     function RemoteFilePreviewBody(props) {
-      const coords = parseRemoteAddress(tabAddress(props), REMOTE_FILE_PREFIX)
+      const tab = remoteFilesTab(props)
+      const coords = parseRemoteAddress(tab?.contentId || tab?.navigation?.address, REMOTE_FILE_PREFIX)
       const hostId = coords?.hostId || ''
       const path = coords?.path || ''
       const [state, setState] = useState({ status: 'loading' })
@@ -1300,8 +1331,9 @@
       const [stopConfirmOpen, setStopConfirmOpen] = useState(false)
       const [tick, setTick] = useState(0)
       const visible = useVisibility()
-      const editIdRef = useRef('')
-      const sessionAddress = hostId && path ? remoteFileAddress(hostId, path) : ''
+      const sessionAddress = fileSessionKey(tab)
+      const session = useMemo(() => ({ closed: false, revision: 0, busy: false }), [sessionAddress])
+      const [activeSession, setActiveSession] = useState(session)
 
       // Register the sidebar close hook once per app so closing the preview tab
       // stops the session before the component unmounts.
@@ -1318,7 +1350,7 @@
         setState({ status: 'loading' })
         void api('GET', `/ssh-remote/files/preview?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}&maxBytes=${REMOTE_FILE_LIMIT}`)
           .then((data) => {
-            if (!alive) return
+            if (!alive || session.closed) return
             // PERF-03: size and mtime come from this same answer (the Host stats
             // before it reads), so the preview never asks /files/stat again.
             const statFields = previewToolbarStat(data)
@@ -1333,22 +1365,23 @@
             })
           })
           .catch((failure) => {
-            if (!alive) return
+            if (!alive || session.closed) return
             if (failure.code === 'file-is-directory') setState({ status: 'directory' })
             else setState({ status: 'failed', error: fileFailureText(failure), code: failure.code || '' })
           })
         return () => { alive = false }
-      }, [hostId, path, tick])
+      }, [hostId, path, tick, session])
 
       // PERF-03: /files/stat is not fetched here. The preview answer already
       // carries the full remote size and the mtime (a second stat was one extra
       // SFTP channel per open/reload); `mode` was never read by this pane.
       useEffect(() => {
+        setHostKind('')
         if (!hostId) return undefined
         let alive = true
         void api('GET', '/ssh-remote/hosts')
           .then((data) => {
-            if (!alive) return
+            if (!alive || session.closed) return
             const row = (data.hosts || []).find((candidate) => String(candidate.id) === hostId)
             setHostKind(String(row?.kind || ''))
           })
@@ -1356,75 +1389,84 @@
             // leave the kind unknown: the edit button stays hidden
           })
         return () => { alive = false }
-      }, [hostId])
+      }, [hostId, session])
 
-      // Closing the tab (or navigating it to another file) stops this session. The
-      // sidebar close handler normally fires first; this effect is the fallback
-      // for hosts without sidebarRight. The ref keeps the id independent of state
-      // so a second preview tab for the same file cannot steal it.
+      // The sidebar and unmount share one cleanup, including opens still in flight.
       useEffect(() => {
-        editIdRef.current = ''
+        session.closed = false
+        setActiveSession(session)
+        session.close = () => {
+          if (session.closed) return false
+          session.closed = true
+          if (activeFileEdits.get(sessionAddress) === session) activeFileEdits.delete(sessionAddress)
+          stopRemoteEdit(session.editId)
+          return Boolean(session.editId)
+        }
+        if (hostId && path) activeFileEdits.set(sessionAddress, session)
+        setBusy(false)
+        setSettingsOpen(false)
         setEdit(null)
         setStatus(null)
         setActionError(null)
         setStopConfirmOpen(false)
-        return () => {
-          const editId = editIdRef.current
-          editIdRef.current = ''
-          if (!editId) return
-          if (sessionAddress) activeFileEdits.delete(sessionAddress)
-          void api('POST', '/ssh-remote/files/stop-edit', { editId }).catch(() => {})
+        return () => { session.close() }
+      }, [session])
+
+      const beginAction = () => {
+        if (session.closed || session.busy || session.editId !== edit?.editId) return false
+        session.busy = true
+        session.revision++
+        setBusy(true)
+        setActionError(null)
+        return true
+      }
+      const endAction = () => {
+        session.busy = false
+        if (!session.closed) setBusy(false)
+      }
+
+      // Only a failed write needs to wait for a pre-write read and ask again.
+      const loadEditStatus = async (editId) => {
+        if (session.read) await session.read.catch(() => {})
+        if (session.closed || session.editId !== editId) return null
+        try {
+          session.read = api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(editId)}`)
+          return await session.read
+        } finally {
+          session.read = null
         }
-      }, [sessionAddress])
+      }
+      const refreshStatus = async () => {
+        if (session.closed || session.busy || session.read || !edit || session.editId !== edit.editId) return
+        const revision = session.revision
+        const current = () => !session.closed && revision === session.revision
+        try {
+          const data = await loadEditStatus(edit.editId)
+          if (current()) setStatus(data)
+        } catch (failure) {
+          if (current()) setStatus((prev) => prev?.state === 'conflict' ? prev : { ...(prev || {}), state: 'error', message: failure.message })
+        }
+      }
 
       // Poll the session state while the page is visible. The route is read-only:
       // polling never triggers a sync (E.5).
       useEffect(() => {
         if (!edit || !visible) return undefined
-        let alive = true
-        const poll = async () => {
-          try {
-            const data = await api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(edit.editId)}`)
-            if (alive) setStatus(data)
-          } catch (failure) {
-            if (alive) setStatus((prev) => ({ ...(prev || {}), state: 'error', message: failure.message }))
-          }
-        }
+        const poll = refreshStatus
         void poll()
         const timer = setInterval(() => {
           // 后台轮询失败只降级不外报：状态栏保留上一次结果，下一 tick 自愈。
           void poll().catch((error) => pollFailure(error, 'files'))
         }, REMOTE_EDIT_POLL_MS)
-        return () => { alive = false; clearInterval(timer) }
-      }, [edit, visible])
-
-      // One read-only status fetch, used after a failed save/check so the bar shows
-// the authoritative outcome instead of guessing from the HTTP error.
-      const loadEditStatus = async (editId) => {
-        try {
-          return await api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(editId)}`)
-        } catch {
-          return null
-        }
-      }
+        return () => { session.revision++; clearInterval(timer) }
+      }, [edit, visible, session])
 
       const openEditor = async () => {
-        if (busy) return
-        if (edit) {
-          // 「编辑中」 click: bring the status back into focus by refreshing once.
-          try {
-            const data = await api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(edit.editId)}`)
-            setStatus(data)
-          } catch {
-            // the poll will report the failure next tick
-          }
-          return
-        }
-        if (hostKind !== 'ssh') return
-        setBusy(true)
-        setActionError(null)
+        if (edit) return refreshStatus()
+        if (hostKind !== 'ssh' || !beginAction()) return
         try {
           const data = await api('POST', '/ssh-remote/files/open-local', { hostId, path })
+          if (session.closed) return stopRemoteEdit(data.editId)
           const record = {
             editId: data.editId,
             editor: data.editor || {},
@@ -1434,7 +1476,7 @@
             baseline: data.baseline || {}
           }
           setEdit(record)
-          editIdRef.current = String(data.editId || '')
+          session.editId = data.editId
           setStatus({
             state: 'clean',
             message: '',
@@ -1443,23 +1485,22 @@
             baseline: data.baseline || {},
             conflict: null
           })
-          if (sessionAddress) activeFileEdits.set(sessionAddress, data.editId)
           ensureFilesCloseHandler()
           showFilesNotice(t('editor.notice.opened', { name: record.editor.name || t('editor.localEditorFallback') }))
         } catch (failure) {
+          if (session.closed) return
           setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
         } finally {
-          setBusy(false)
+          endAction()
         }
       }
 
       const saveToRemote = async (force) => {
-        if (!edit || busy) return
+        if (!edit || !beginAction()) return
         const editId = edit.editId
-        setBusy(true)
-        setActionError(null)
         try {
           const data = await api('POST', '/ssh-remote/files/upload', { editId, force: force === true })
+          if (session.closed) return
           setStatus((prev) => ({
             ...(prev || {}),
             state: data.state || 'saved',
@@ -1476,7 +1517,8 @@
           // The route/status carries the authoritative state (conflict details,
           // `outcome: unknown` vs `not-executed`). Polling it once beats
           // reconstructing it from the HTTP body.
-          const latest = await loadEditStatus(editId)
+          const latest = await loadEditStatus(editId).catch(() => null)
+          if (session.closed) return
           if (latest) {
             setStatus(latest)
           } else if (failure.code === 'file-remote-changed') {
@@ -1508,43 +1550,42 @@
           // separate error row justified (the bar already explains the state).
           if (!latest) setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
         } finally {
-          setBusy(false)
+          endAction()
         }
       }
 
       const discardLocal = async () => {
-        if (!edit || busy) return
+        if (!edit || !beginAction()) return
         const editId = edit.editId
-        setBusy(true)
-        setActionError(null)
         try {
           const data = await api('POST', '/ssh-remote/files/discard-local', { editId })
+          if (session.closed) return
           setStatus(data)
           showFilesNotice(t('editor.notice.discarded'))
         } catch (failure) {
-          const latest = await loadEditStatus(editId)
+          const latest = await loadEditStatus(editId).catch(() => null)
+          if (session.closed) return
           if (latest) setStatus(latest)
           else setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
         } finally {
-          setBusy(false)
+          endAction()
         }
       }
 
       const stopEditing = async () => {
-        if (!edit || busy) return
+        if (!edit || !beginAction()) return
         const editId = edit.editId
-        editIdRef.current = ''
-        setBusy(true)
+        session.editId = undefined
         try {
           await api('POST', '/ssh-remote/files/stop-edit', { editId })
         } catch {
           // stop is idempotent; an already-gone session is fine
         }
-        if (sessionAddress) activeFileEdits.delete(sessionAddress)
+        if (session.closed) return
         setEdit(null)
         setStatus(null)
         setActionError(null)
-        setBusy(false)
+        endAction()
         showFilesNotice(t('editor.notice.stopped'))
       }
 
@@ -1565,16 +1606,20 @@
       }
 
       const download = async () => {
-        if (busy) return
-        setBusy(true)
-        setActionError(null)
+        if (!beginAction()) return
         try {
           await downloadRemoteFile(hostId, path, remotePathBase(path))
         } catch (failure) {
+          if (session.closed) return
           setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
         } finally {
-          setBusy(false)
+          endAction()
         }
+      }
+
+      if (session !== activeSession) {
+        return h('div', { className: 'dsh-ssh-file-preview' },
+          h('p', { className: 'dsh-ssh-files-note' }, t('files.loading')))
       }
 
       const editBlock = (() => {

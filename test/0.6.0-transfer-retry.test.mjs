@@ -162,12 +162,13 @@ function memoryRemote(options = {}) {
       return files.has(remotePath)
     },
     async openRead(host, remotePath, readOptions) {
-      calls.push(['openRead', remotePath, readOptions])
+      const verify = readOptions?.start === 0
+      calls.push([verify ? 'verifyRead' : 'openRead', remotePath, readOptions])
       const content = files.get(remotePath)
       if (content === undefined) throw missingError(remotePath)
       const start = Number(readOptions?.start) || 0
-      reads += 1
-      const stream = options.readStream
+      if (!verify) reads += 1
+      const stream = !verify && options.readStream
         ? options.readStream(remotePath, start, reads)
         : bufferReader(content, { start })
       return { stream, close() { stream.destroy() } }

@@ -13,7 +13,7 @@
       return context
     }
 
-    /** `'win32'` / `'posix'` for the Host that owns a local listing, else `''`. */
+    // `'win32'` / `'posix'` for the Host that owns a local listing, else `''`.
     function pathPlatformOf(hostPlatform) {
       const value = String(hostPlatform || '').trim()
       if (!value) return ''
@@ -31,18 +31,16 @@
       'z.browserPathNoCwd': 'The current directory is not known yet, so a relative path cannot be resolved. List a directory first.'
     })
 
-    /**
-     * Turns whatever is typed in a picker's path box into either a filter query
-     * or a directory to list. Part 39 decides which; this only supplies `ctx` and
-     * makes sure navigation input is never downgraded to a filter.
-     *
-     * `~` and absolute input survive even when `ctx` is still empty: both listing
-     * endpoints root those themselves (`resolveRemotePath` / `expandLocal`), so the
-     * text goes through as typed. A relative path does need `cwd`, which only the
-     * current listing knows.
-     *
-     * @returns {{ kind: string, query: string, target: string, message: string }}
-     */
+    // Turns whatever is typed in a picker's path box into either a filter query
+    // or a directory to list. Part 39 decides which; this only supplies `ctx` and
+    // makes sure navigation input is never downgraded to a filter.
+    //
+    // `~` and absolute input survive even when `ctx` is still empty: both listing
+    // endpoints root those themselves (`resolveRemotePath` / `expandLocal`), so the
+    // text goes through as typed. A relative path does need `cwd`, which only the
+    // current listing knows.
+    //
+    // @returns {{ kind: string, query: string, target: string, message: string }}
     function browserPathIntent(raw, listing, platform) {
       const context = browserPathContext(listing, platform)
       const { kind, value } = classifyPathInput(raw, context)

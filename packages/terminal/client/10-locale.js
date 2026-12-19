@@ -2,8 +2,7 @@
     // ── terminal-only locale ───────────────────────────────────────────────
     // The split package owns its dictionary: it never reads the aggregate
     // client's DICT. The language choice is still the user's existing one, so
-    // this part reads the SAME localStorage key and applies the same
-    // `navigator.language` fallback as the aggregate client (12-i18n-lang).
+    // follow the aggregate preference order: override, live host, browser.
     // The `terminal.*` keys and their text are byte-identical to the
     // aggregate 61-terminal-tab.js lines 12-48.
     const LANG_KEY = 'dsh-ssh-remote.lang'
@@ -20,6 +19,8 @@
         'terminal.waiting': '等待刷新',
         'terminal.reopen': '重新打开',
         'terminal.retryNow': '立即重试',
+        'terminal.refreshPage': '刷新页面',
+        'terminal.partialSent': '只发送了一部分：前面的内容已到达远端，后面的没有发出。请检查屏幕后再继续输入。',
         'terminal.copy': '复制',
         'terminal.paste': '粘贴',
         'terminal.clear': '清屏',
@@ -39,6 +40,8 @@
         'terminal.waiting': 'Waiting to refresh',
         'terminal.reopen': 'Reopen',
         'terminal.retryNow': 'Retry now',
+        'terminal.refreshPage': 'Refresh page',
+        'terminal.partialSent': 'Only part of your input was sent: the earlier part reached the remote shell and the rest was not sent. Check the screen before typing again.',
         'terminal.copy': 'Copy',
         'terminal.paste': 'Paste',
         'terminal.clear': 'Clear',
@@ -49,15 +52,26 @@
       }
     }
 
-    function readLang() {
+    function savedLang() {
       try {
         const saved = window.localStorage.getItem(LANG_KEY)
         if (saved === 'zh' || saved === 'en') return saved
-      } catch {
-        // localStorage can be unavailable (sandboxed frame): use the navigator
-      }
-      return String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+      } catch { /* storage unavailable */ }
+      return ''
     }
+    // Read the preference on every lookup instead of caching it at module
+    // load: the aggregate UI writes this key when the user picks a language
+    // (without reloading the page), so a cached value goes stale as soon as
+    // the preference is changed or cleared and the host language switches.
+    function readLang() {
+      const saved = savedLang()
+      if (saved) return saved
+      let tag
+      try { tag = document.documentElement?.lang } catch { /* no readable host */ }
+      if (typeof tag !== 'string' || !tag.trim()) tag = typeof navigator === 'undefined' ? '' : navigator.language
+      return String(tag || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    }
+    function isEnglishUi() { return readLang() === 'en' }
 
     let LANG = readLang()
 
@@ -78,4 +92,10 @@
         }
       }
       return text
+    }
+    // Keep t() in sync with the aggregate and refresh the host language on lookup.
+    const tLookup = t
+    t = (key, vars) => {
+      LANG = readLang()
+      return tLookup(key, vars)
     }

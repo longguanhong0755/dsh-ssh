@@ -84,15 +84,246 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream as nodeCreateReadStream, createWriteStream as nodeCreateWriteStream } from 'node:fs'
 import {
+  chmod as nodeChmod,
+  link as nodeLink,
   mkdir as nodeMkdir,
+  readdir as nodeReaddir,
+  readFile as nodeReadFile,
   rename as nodeRename,
   stat as nodeStat,
-  unlink as nodeUnlink
+  unlink as nodeUnlink,
+  writeFile as nodeWriteFile
 } from 'node:fs/promises'
-import { resolve as resolveLocalPath } from 'node:path'
-import { Transform } from 'node:stream'
+import { dirname, join, resolve as resolveLocalPath } from 'node:path'
+import { Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { ERROR_CATALOG } from './vendor/errors.js'
+import { redactText } from './vendor/util.js'
+
+// ── commit receipts (0.7.0) ───────────────────────────────────────────────
+// A small local record of what was committed (target, dev/ino, size, sha256).
+// It lets a retry after a restart recognise its own file instead of guessing
+// from the name or from equal bytes. This package owns its own copy of the
+// store: the dependency direction allows only node builtins and ./ imports.
+
+const RECEIPT_VERSION = 1
+const RECEIPT_LIMITS = Object.freeze({ maxReceipts: 512, ttlMs: 7 * 24 * 60 * 60 * 1000 })
+const RECEIPT_HEX64 = /^[a-f0-9]{64}$/u
+
+function receiptKey(direction, hostId, targetPath) {
+  return createHash('sha256')
+    .update(`${String(direction ?? '')}\0${String(hostId ?? '')}\0${String(targetPath ?? '')}`)
+    .digest('hex')
+}
+
+function receiptIdentity(stats) {
+  if (!stats || typeof stats !== 'object') return null
+  const dev = stats.dev == null ? null : String(stats.dev)
+  const ino = stats.ino == null ? null : String(stats.ino)
+  const size = stats.size == null ? null : Number(stats.size)
+  if (dev == null || ino == null || !/^\d+$/u.test(dev) || !/^\d+$/u.test(ino)) return null
+  // ino 0 means "the filesystem cannot tell"; never use it as an identity.
+  if (ino === '0') return null
+  if (!Number.isFinite(size) || size < 0) return null
+  return { dev, ino, size }
+}
+
+function sameReceiptFile(receipt, identity) {
+  if (!receipt || !identity) return false
+  if (receipt.dev == null || receipt.ino == null) return false
+  if (String(receipt.ino) === '0' || String(identity.ino) === '0') return false
+  return String(receipt.dev) === String(identity.dev) &&
+    String(receipt.ino) === String(identity.ino) &&
+    Number(receipt.size) === Number(identity.size)
+}
+
+class TransferReceiptStore {
+  constructor({ dir, now, limits, log } = {}) {
+    if (typeof dir !== 'string' || !dir.trim()) throw new TypeError('TransferReceiptStore requires a directory')
+    this.dir = dir
+    this.fs = {
+      chmod: nodeChmod,
+      mkdir: nodeMkdir,
+      readdir: nodeReaddir,
+      readFile: nodeReadFile,
+      rename: nodeRename,
+      unlink: nodeUnlink,
+      writeFile: nodeWriteFile
+    }
+    this.now = typeof now === 'function' ? now : () => Date.now()
+    this.log = typeof log === 'function' ? log : () => {}
+    this.limits = { ...RECEIPT_LIMITS, ...(limits || {}) }
+    this.records = new Map()
+    this.loaded = false
+    this.loading = null
+    this.writing = Promise.resolve()
+  }
+
+  fileFor(key) {
+    return join(this.dir, `${key}.json`)
+  }
+
+  async load() {
+    if (this.loaded) return this.records
+    if (this.loading) return await this.loading
+    this.loading = (async () => {
+      let names = []
+      try {
+        names = await this.fs.readdir(this.dir)
+      } catch (error) {
+        if (error?.code !== 'ENOENT') this.log('warn', `[ssh-remote] transfer receipts unreadable: ${error?.code || 'unknown'}`)
+        this.loaded = true
+        return this.records
+      }
+      for (const name of names) {
+        if (!/^[a-f0-9]{64}\.json$/u.test(name)) continue
+        try {
+          const parsed = JSON.parse(String(await this.fs.readFile(join(this.dir, name), 'utf8')))
+          const record = this.normalize(parsed)
+          if (record) this.records.set(record.key, record)
+        } catch {
+          // corrupt receipt = no receipt; ordinary conflict rules apply
+        }
+      }
+      await this.prune()
+      this.loaded = true
+      return this.records
+    })()
+    try {
+      return await this.loading
+    } finally {
+      this.loading = null
+    }
+  }
+
+  normalize(value) {
+    if (!value || typeof value !== 'object' || value.version !== RECEIPT_VERSION) return null
+    const direction = value.direction === 'download' ? 'download' : value.direction === 'upload' ? 'upload' : ''
+    if (!direction) return null
+    if (typeof value.hostId !== 'string' || typeof value.targetPath !== 'string' || !value.targetPath) return null
+    if (!Number.isFinite(Number(value.size)) || Number(value.size) < 0) return null
+    if (!RECEIPT_HEX64.test(String(value.sha256 || ''))) return null
+    const status = value.status === 'cleanup-pending' ? 'cleanup-pending' : 'committed'
+    const updatedAtMs = Number.isFinite(Number(value.updatedAtMs)) ? Number(value.updatedAtMs) : Number(value.createdAtMs) || 0
+    const createdAtMs = Number.isFinite(Number(value.createdAtMs)) ? Number(value.createdAtMs) : updatedAtMs
+    return {
+      version: RECEIPT_VERSION,
+      key: receiptKey(direction, value.hostId, value.targetPath),
+      direction,
+      hostId: value.hostId,
+      targetPath: value.targetPath,
+      targetName: String(value.targetName ?? ''),
+      targetDir: String(value.targetDir ?? ''),
+      partPath: String(value.partPath ?? ''),
+      partName: String(value.partName ?? ''),
+      dev: value.dev == null ? null : String(value.dev),
+      ino: value.ino == null ? null : String(value.ino),
+      size: Number(value.size),
+      sha256: String(value.sha256),
+      status,
+      createdAt: new Date(createdAtMs).toISOString(),
+      updatedAt: new Date(updatedAtMs).toISOString(),
+      createdAtMs,
+      updatedAtMs
+    }
+  }
+
+  async list() {
+    await this.load()
+    await this.prune()
+    return [...this.records.values()].map((record) => ({ ...record }))
+  }
+
+  async get(direction, hostId, targetPath) {
+    await this.load()
+    await this.prune()
+    const record = this.records.get(receiptKey(direction, hostId, targetPath))
+    return record ? { ...record } : null
+  }
+
+  async prune(keep = null) {
+    const now = this.now()
+    const ttl = Number(this.limits.ttlMs) || 0
+    const max = Math.max(1, Number(this.limits.maxReceipts) || RECEIPT_LIMITS.maxReceipts)
+    const removed = []
+    if (ttl > 0) {
+      for (const [key, record] of this.records) {
+        if (now - Number(record.updatedAtMs || 0) > ttl) {
+          this.records.delete(key)
+          removed.push(key)
+        }
+      }
+    }
+    if (this.records.size > max) {
+      const oldest = [...this.records.values()]
+        .filter((record) => record.key !== keep)
+        .sort((a, b) => a.updatedAtMs - b.updatedAtMs)
+      for (const record of oldest.slice(0, this.records.size - max)) {
+        this.records.delete(record.key)
+        removed.push(record.key)
+      }
+    }
+    for (const key of removed) {
+      try {
+        await this.fs.unlink(this.fileFor(key))
+      } catch (error) {
+        if (error?.code !== 'ENOENT') this.log('warn', `[ssh-remote] transfer receipt cleanup failed: ${error?.code || 'unknown'}`)
+      }
+    }
+    return removed
+  }
+
+  async put(value) {
+    await this.load()
+    const nowMs = this.now()
+    const previous = this.records.get(receiptKey(value?.direction, value?.hostId, value?.targetPath))
+    const record = this.normalize({
+      ...value,
+      version: RECEIPT_VERSION,
+      createdAtMs: previous?.createdAtMs ?? nowMs,
+      updatedAtMs: nowMs
+    })
+    if (!record) throw new TypeError('Invalid transfer receipt')
+    this.records.set(record.key, record)
+    await this.prune(record.key)
+    await this.write(record)
+    return { ...record }
+  }
+
+  async remove(direction, hostId, targetPath) {
+    await this.load()
+    const key = receiptKey(direction, hostId, targetPath)
+    if (!this.records.delete(key)) return false
+    try {
+      await this.fs.unlink(this.fileFor(key))
+    } catch (error) {
+      if (error?.code !== 'ENOENT') this.log('warn', `[ssh-remote] transfer receipt removal failed: ${error?.code || 'unknown'}`)
+    }
+    return true
+  }
+
+  async write(record) {
+    const run = async () => {
+      await this.fs.mkdir(this.dir, { recursive: true, mode: 0o700 })
+      const tmp = join(this.dir, `.${record.key}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
+      try {
+        await this.fs.writeFile(tmp, JSON.stringify(record), { mode: 0o600 })
+        try {
+          await this.fs.chmod(tmp, 0o600)
+        } catch {
+          // Windows has no POSIX mode bits
+        }
+        await this.fs.rename(tmp, this.fileFor(record.key))
+      } catch (error) {
+        await this.fs.unlink(tmp).catch(() => {})
+        throw error
+      }
+    }
+    const next = this.writing.then(run, run)
+    this.writing = next.catch(() => {})
+    return await next
+  }
+}
 
 /** Terminal words, shared with `JobManager` so one poller serves both. */
 export const TRANSFER_STATES = Object.freeze(['queued', 'running', 'done', 'failed', 'cancelled'])
@@ -162,6 +393,16 @@ const TRANSFER_MESSAGES = Object.freeze({
 function codedError(code, message) {
   const error = new Error(message || TRANSFER_MESSAGES[code] || code)
   error.code = code
+  return error
+}
+
+function contentMismatch() {
+  return Object.assign(codedError('transfer-verify-failed'), { contentMismatch: true })
+}
+
+function targetChangedError() {
+  const error = codedError('transfer-target-changed')
+  error.definitive = true
   return error
 }
 
@@ -286,7 +527,7 @@ function failureOf(error) {
   const code = String(error?.code || '')
   const entry = code ? ERROR_CATALOG[code] : null
   const fallback = TRANSFER_MESSAGES[code] || ''
-  const message = fallback || errorText(error)
+  const message = error?.contentMismatch ? '传输文件内容校验不一致' : fallback || errorText(error)
   return {
     code,
     message,
@@ -314,7 +555,9 @@ export class TransferManager {
     this.core = core
     this.fs = {
       createReadStream: nodeCreateReadStream,
+      createVerifyStream: nodeCreateReadStream,
       createWriteStream: nodeCreateWriteStream,
+      link: nodeLink,
       mkdir: nodeMkdir,
       rename: nodeRename,
       stat: nodeStat,
@@ -327,6 +570,356 @@ export class TransferManager {
     this.limits = { ...DEFAULT_TRANSFER_LIMITS, ...(limits || {}) }
     this.tasks = new Map()
     this.disposed = false
+    // Commit receipts (0.7.0): lazily located beside the core's private
+    // scratch directory, so they never live inside a user's folder.
+    this.receipts = null
+    this.receiptLimits = null
+    this.receiptsReady = null
+  }
+
+  // ── commit receipts ────────────────────────────────────────────────────
+
+  async ensureReceipts() {
+    if (this.receipts) return this.receipts
+    if (!this.receiptsReady) {
+      this.receiptsReady = (async () => {
+        try {
+          if (typeof this.core?.files?.localScratchRoot !== 'function') return null
+          const scratch = await this.core.files.localScratchRoot()
+          if (typeof scratch !== 'string' || !scratch.trim()) return null
+          this.receipts = new TransferReceiptStore({
+            dir: join(dirname(scratch), 'transfer-receipts'),
+            now: () => this.now(),
+            limits: this.receiptLimits,
+            log: this.log
+          })
+          return this.receipts
+        } catch {
+          return null
+        }
+      })()
+    }
+    return await this.receiptsReady
+  }
+
+  async remoteIdentity(hostId, path) {
+    try {
+      return receiptIdentity(await this.core.files.stat({ hostId, path: String(path), identity: true }))
+    } catch {
+      return null
+    }
+  }
+
+  async hashForReceipt({ hostId, path, remote, size }) {
+    const expected = Math.max(0, Number(size) || 0)
+    const read = remote
+      ? await this.core.files.openReadStream({ hostId, path: String(path), start: 0 })
+      : { stream: this.fs.createVerifyStream(path) }
+    const hash = createHash('sha256')
+    let remaining = expected
+    const sink = new Writable({
+      write(chunk, _, next) {
+        if (remaining > 0) {
+          const take = chunk.subarray(0, remaining)
+          hash.update(take)
+          remaining -= take.length
+        }
+        next()
+      }
+    })
+    try {
+      await pipeline(read.stream, sink)
+    } finally {
+      try {
+        read.close?.()
+      } catch {
+        // already closed
+      }
+    }
+    if (remaining !== 0) return null
+    return hash.digest('hex')
+  }
+
+  async verifyReceiptTarget(receipt, { hostId } = {}) {
+    if (!receipt || !this.receipts) return 'unknown'
+    if (receipt.direction === 'upload') {
+      try {
+        await this.core.files.stat({ hostId, path: receipt.targetPath })
+      } catch (error) {
+        return isMissingError(error) ? 'missing' : 'unknown'
+      }
+      const identity = await this.remoteIdentity(hostId, receipt.targetPath)
+      if (!identity) return 'unknown'
+      if (!sameReceiptFile(receipt, identity)) return 'changed'
+      const sha = await this.hashForReceipt({ hostId, path: receipt.targetPath, remote: true, size: receipt.size })
+      if (sha == null) return 'unknown'
+      return sha === receipt.sha256 ? 'match' : 'changed'
+    }
+    let stats = null
+    try {
+      stats = await this.fs.stat(receipt.targetPath)
+    } catch (error) {
+      return isMissingError(error) ? 'missing' : 'unknown'
+    }
+    const identity = receiptIdentity(stats)
+    if (!identity) return 'unknown'
+    if (!sameReceiptFile(receipt, identity)) return 'changed'
+    const sha = await this.hashForReceipt({ path: receipt.targetPath, remote: false, size: receipt.size })
+    if (sha == null) return 'unknown'
+    return sha === receipt.sha256 ? 'match' : 'changed'
+  }
+
+  async markReceipt(receipt, status) {
+    await this.receipts.put({ ...receipt, status })
+  }
+
+  async cleanupReceipt(receipt, { hostId } = {}) {
+    if (!this.receipts || !receipt) return
+    const verdict = await this.verifyReceiptTarget(receipt, { hostId })
+    if (verdict === 'missing' || verdict === 'changed') {
+      await this.receipts.remove(receipt.direction, receipt.hostId, receipt.targetPath)
+      return
+    }
+    if (verdict !== 'match') return
+    if (!receipt.partPath) {
+      await this.markReceipt(receipt, 'committed')
+      return
+    }
+    if (receipt.direction === 'upload') {
+      let exists = true
+      try {
+        await this.core.files.stat({ hostId, path: receipt.partPath })
+      } catch (error) {
+        if (isMissingError(error)) exists = false
+        else return
+      }
+      if (!exists) {
+        await this.markReceipt(receipt, 'committed')
+        return
+      }
+      const tempIdentity = await this.remoteIdentity(hostId, receipt.partPath)
+      if (!tempIdentity) return
+      if (!sameReceiptFile(receipt, tempIdentity)) {
+        await this.receipts.remove('upload', receipt.hostId, receipt.targetPath)
+        return
+      }
+      try {
+        await this.core.files.unlink({ hostId, path: receipt.partPath })
+      } catch (error) {
+        this.log('warn', `[ssh-remote] transfer receipt could not remove a committed temp file (${error?.code || 'unknown'})`)
+        return
+      }
+      await this.markReceipt(receipt, 'committed')
+      return
+    }
+    let stats = null
+    try {
+      stats = await this.fs.stat(receipt.partPath)
+    } catch (error) {
+      if (isMissingError(error)) {
+        await this.markReceipt(receipt, 'committed')
+        return
+      }
+      return
+    }
+    const tempIdentity = receiptIdentity(stats)
+    if (!tempIdentity) return
+    if (!sameReceiptFile(receipt, tempIdentity)) {
+      await this.receipts.remove('download', receipt.hostId, receipt.targetPath)
+      return
+    }
+    try {
+      await this.fs.unlink(receipt.partPath)
+    } catch (error) {
+      if (!isMissingError(error)) {
+        this.log('warn', `[ssh-remote] transfer receipt could not remove a committed temp file (${error?.code || 'unknown'})`)
+        return
+      }
+    }
+    await this.markReceipt(receipt, 'committed')
+  }
+
+  async retryReceiptCleanups({ hostId, direction } = {}) {
+    if (!(await this.ensureReceipts())) return
+    const key = String(hostId || '')
+    let list = []
+    try {
+      list = await this.receipts.list()
+    } catch {
+      return
+    }
+    for (const receipt of list) {
+      if (receipt.status !== 'cleanup-pending' || receipt.hostId !== key) continue
+      if (direction && receipt.direction !== direction) continue
+      try {
+        await this.cleanupReceipt(receipt, { hostId: key })
+      } catch (error) {
+      this.log('warn', `[ssh-remote] transfer receipt cleanup failed: ${redactText(errorText(error))}`)
+      }
+    }
+  }
+
+  async adoptReceiptTarget({ direction, hostId, targetDir, size, sourcePath } = {}) {
+    if (!(await this.ensureReceipts())) return null
+    const key = String(hostId || '')
+    let candidates = []
+    try {
+      candidates = (await this.receipts.list()).filter((receipt) =>
+        receipt.direction === direction &&
+        receipt.hostId === key &&
+        receipt.targetDir === String(targetDir ?? '') &&
+        Number(receipt.size) === Number(size) &&
+        receipt.dev != null && receipt.ino != null)
+    } catch {
+      return null
+    }
+    if (candidates.length === 0) return null
+    let sourceSha = null
+    try {
+      sourceSha = await this.hashForReceipt({
+        hostId: key,
+        path: sourcePath,
+        remote: direction === 'download',
+        size
+      })
+    } catch {
+      return null
+    }
+    if (!sourceSha) return null
+    for (const receipt of candidates) {
+      if (receipt.sha256 !== sourceSha) continue
+      const verdict = await this.verifyReceiptTarget(receipt, { hostId: key })
+      if (verdict === 'match') return receipt
+      if (verdict === 'missing' || verdict === 'changed') {
+        await this.receipts.remove(direction, key, receipt.targetPath)
+      }
+    }
+    return null
+  }
+
+  async adoptReceiptUpload(record, item) {
+    if (!(await this.ensureReceipts()) || item.targetConflict === true) return false
+    try {
+      const receipt = await this.receipts.get('upload', record.hostId, item.targetPath)
+      if (!receipt || Number(receipt.size) !== Number(item.size)) return false
+      if (receipt.dev == null || receipt.ino == null) return false
+      const sourceSha = await this.hashForReceipt({ path: item.sourcePath, remote: false, size: item.size })
+      if (!sourceSha || sourceSha !== receipt.sha256) return false
+      const verdict = await this.verifyReceiptTarget(receipt, { hostId: record.hostId })
+      if (verdict !== 'match') {
+        if (verdict === 'missing' || verdict === 'changed') {
+          await this.receipts.remove('upload', record.hostId, item.targetPath)
+        }
+        return false
+      }
+      item.digest = receipt.sha256
+      if (receipt.status === 'cleanup-pending') await this.cleanupReceipt(receipt, { hostId: record.hostId })
+      return true
+    } catch (error) {
+      this.log('warn', `[ssh-remote] transfer ${record.id} receipt check failed: ${redactText(errorText(error))}`)
+      return false
+    }
+  }
+
+  async adoptReceiptDownload(record, item) {
+    if (!(await this.ensureReceipts()) || item.targetConflict === true) return false
+    try {
+      const receipt = await this.receipts.get('download', record.hostId, item.targetPath)
+      if (!receipt || Number(receipt.size) !== Number(item.size)) return false
+      if (receipt.dev == null || receipt.ino == null) return false
+      const sourceSha = await this.hashForReceipt({
+        hostId: record.hostId,
+        path: item.sourcePath,
+        remote: true,
+        size: item.size
+      })
+      if (!sourceSha || sourceSha !== receipt.sha256) return false
+      const verdict = await this.verifyReceiptTarget(receipt, { hostId: record.hostId })
+      if (verdict !== 'match') {
+        if (verdict === 'missing' || verdict === 'changed') {
+          await this.receipts.remove('download', record.hostId, item.targetPath)
+        }
+        return false
+      }
+      item.digest = receipt.sha256
+      if (receipt.status === 'cleanup-pending') await this.cleanupReceipt(receipt, { hostId: record.hostId })
+      return true
+    } catch (error) {
+      this.log('warn', `[ssh-remote] transfer ${record.id} receipt check failed: ${redactText(errorText(error))}`)
+      return false
+    }
+  }
+
+  async writeUploadReceipt(record, item) {
+    if (!(await this.ensureReceipts())) return
+    try {
+      const identity = await this.remoteIdentity(record.hostId, item.targetPath)
+      if (!identity || Number(identity.size) !== Number(item.size)) {
+        // The platform cannot prove an identity (for example Windows remotes
+        // have no `stat -c`). No receipt is safer than a guessable one.
+        return
+      }
+      const sha = item.digest || await this.hashForReceipt({ hostId: record.hostId, path: item.targetPath, remote: true, size: item.size })
+      if (!sha) return
+      let cleanupPending = false
+      try {
+        await this.core.files.stat({ hostId: record.hostId, path: item.partPath })
+        cleanupPending = true
+      } catch (error) {
+        if (!isMissingError(error)) cleanupPending = true
+      }
+      await this.receipts.put({
+        direction: 'upload',
+        hostId: record.hostId,
+        targetPath: item.targetPath,
+        targetName: baseNameOf(item.targetPath),
+        targetDir: String(item.targetDir ?? ''),
+        partPath: String(item.partPath ?? ''),
+        partName: baseNameOf(item.partPath),
+        dev: identity.dev,
+        ino: identity.ino,
+        size: item.size,
+        sha256: sha,
+        status: cleanupPending ? 'cleanup-pending' : 'committed'
+      })
+    } catch (error) {
+      this.log('warn', `[ssh-remote] transfer ${record.id} committed ${item.name} but could not write its receipt: ${redactText(errorText(error))}`)
+    }
+  }
+
+  async writeDownloadReceipt(record, item, cleaned) {
+    if (!(await this.ensureReceipts())) return
+    try {
+      let stats = null
+      try {
+        stats = await this.fs.stat(item.targetPath)
+      } catch {
+        stats = null
+      }
+      const identity = receiptIdentity(stats)
+      if (!identity || Number(identity.size) !== Number(item.size)) {
+        // A filesystem without a usable inode cannot prove ownership later.
+        return
+      }
+      const sha = item.digest || await this.hashForReceipt({ path: item.targetPath, remote: false, size: item.size })
+      if (!sha) return
+      await this.receipts.put({
+        direction: 'download',
+        hostId: record.hostId,
+        targetPath: item.targetPath,
+        targetName: baseNameOf(item.targetPath),
+        targetDir: String(item.targetDir ?? ''),
+        partPath: String(item.partPath ?? ''),
+        partName: baseNameOf(item.partPath),
+        dev: identity.dev,
+        ino: identity.ino,
+        size: item.size,
+        sha256: sha,
+        status: cleaned === false ? 'cleanup-pending' : 'committed'
+      })
+    } catch (error) {
+      this.log('warn', `[ssh-remote] transfer ${record.id} committed ${item.name} but could not write its receipt: ${redactText(errorText(error))}`)
+    }
   }
 
   // ── public API ─────────────────────────────────────────────────────────
@@ -340,6 +933,8 @@ export class TransferManager {
     if (paths.length === 0) throw codedError('transfer-source-missing')
     const dir = String(remoteDir ?? '').trim()
     if (!dir) throw codedError('transfer-source-missing')
+    const hostKey = String(hostId || '')
+    await this.retryReceiptCleanups({ hostId: hostKey, direction: 'upload' }).catch(() => {})
     const items = []
     let totalBytes = 0
     let transferredBytes = 0
@@ -357,11 +952,19 @@ export class TransferManager {
       // (same absolute path, same size, same mtime) must find this same `.part`
       // again, while a touched or resized file must not.
       const resumeKey = transferResumeKey(resolveLocalPath(localPath), size, stats.mtimeMs)
-      const planned = await this.planRemoteTarget(hostId, dir, name, conflict, size)
+      // A matching commit receipt proves the target is our earlier commit,
+      // so a retry after a restart does not rename around its own file.
+      const receipt = await this.adoptReceiptTarget({
+        direction: 'upload', hostId: hostKey, targetDir: dir, size, sourcePath: localPath
+      })
+      const planned = receipt
+        ? { targetPath: receipt.targetPath, targetDir: receipt.targetDir || dir, skipped: false }
+        : await this.planRemoteTarget(hostId, dir, name, conflict, size)
       totalBytes += size
-      if (planned.skipped) transferredBytes += size
+      if (planned.skipped || receipt) transferredBytes += size
       items.push({
         sourcePath: localPath,
+        noClobber: normalizeConflict(conflict) !== 'overwrite',
         targetPath: planned.targetPath,
         targetDir: planned.targetDir,
         partPath: this.remotePartPath(planned.targetDir, planned.targetPath, resumeKey),
@@ -370,6 +973,8 @@ export class TransferManager {
         size,
         transferredBytes: 0,
         skipped: planned.skipped,
+        receiptAdopted: receipt !== null,
+        digest: receipt?.sha256,
         // Internal, and deliberately absent from `project()`: "this item still
         // has bytes to send", which is what `retry()` clones (W4c-2).
         committed: false
@@ -389,6 +994,7 @@ export class TransferManager {
     if (!dir) throw codedError('file-missing')
     await this.fs.mkdir(dir, { recursive: true }).catch(() => {})
     const hostKey = String(hostId || '')
+    await this.retryReceiptCleanups({ hostId: hostKey, direction: 'download' }).catch(() => {})
     const items = []
     let totalBytes = 0
     let transferredBytes = 0
@@ -405,11 +1011,17 @@ export class TransferManager {
       // A download has no mtime to trust (SFTP stat carries none), so identity
       // and size are the whole key: `hostId|remotePath`.
       const resumeKey = transferResumeKey(`${hostKey}|${remotePath}`, size)
-      const planned = await this.planLocalTarget(dir, name, conflict)
+      const receipt = await this.adoptReceiptTarget({
+        direction: 'download', hostId: hostKey, targetDir: dir, size, sourcePath: remotePath
+      })
+      const planned = receipt
+        ? { targetPath: receipt.targetPath, targetDir: receipt.targetDir || dir, skipped: false }
+        : await this.planLocalTarget(dir, name, conflict)
       totalBytes += size
-      if (planned.skipped) transferredBytes += size
+      if (planned.skipped || receipt) transferredBytes += size
       items.push({
         sourcePath: remotePath,
+        noClobber: normalizeConflict(conflict) !== 'overwrite',
         targetPath: planned.targetPath,
         targetDir: planned.targetDir,
         partPath: this.localPartPath(planned.targetDir, planned.targetPath, resumeKey),
@@ -418,6 +1030,8 @@ export class TransferManager {
         size,
         transferredBytes: 0,
         skipped: planned.skipped,
+        receiptAdopted: receipt !== null,
+        digest: receipt?.sha256,
         committed: false
       })
     }
@@ -522,7 +1136,8 @@ export class TransferManager {
     if (pending.length === 0) return this.project(record)
     // The spread is the whole point: it carries the planned `.part` name and
     // resume key into the new attempt, and it also carries any field a later
-    // plan adds. Only the per-attempt counters are reset.
+    // plan adds. In particular `targetConflict` (a definitive no-clobber
+    // conflict) must survive into the retry. Only per-attempt counters reset.
     const items = pending.map((item) => ({ ...item, transferredBytes: 0, committed: false }))
     const totalBytes = items.reduce((sum, item) => sum + (Number(item.size) || 0), 0)
     try {
@@ -678,7 +1293,7 @@ export class TransferManager {
       void this.runTask(record).catch((error) => {
         // runTask handles its own transfer failures; this only catches the
         // synchronous/arming faults that escape before its try block.
-        this.log('warn', `[ssh-remote] transfer ${record.id} failed to start: ${errorText(error)}`)
+        this.log('warn', `[ssh-remote] transfer ${record.id} failed to start: ${redactText(errorText(error))}`)
       })
     }
   }
@@ -700,7 +1315,7 @@ export class TransferManager {
         // provably finished — a skip, or a direction function that returned,
         // which happens after its commit *and* its size verify. A failure never
         // reaches these lines, so its item stays cloneable.
-        if (item.skipped) {
+        if (item.skipped || item.receiptAdopted) {
           item.committed = true
           record.files.done += 1
           continue
@@ -731,13 +1346,37 @@ export class TransferManager {
    * (same resume key) and continues from its size instead of starting at 0.
    */
   async uploadItem(record, item) {
+    // A v1 provider may silently ignore new request keys. Require a positive
+    // capability before touching a part, even when planning found no conflict.
+    if (item.noClobber && this.core.files.moveIntoPlace.noClobber !== true) {
+      throw Object.assign(codedError('transfer-target-changed'), {
+        hint: '当前核心插件无法保证保留同名文件，已停止上传。请升级 SSH 远程核心插件后重试。',
+        hintEn: 'Upload stopped to protect existing files. Update the SSH Remote core plugin and try again.'
+      })
+    }
     // The plan already knows the target directory; slicing it back out of
     // `targetPath` breaks under a `rename` conflict, where the basename
     // differs from `item.name`.
     const partPath = item.partPath
       || this.remotePartPath(item.targetDir, item.targetPath, item.resumeKey)
     item.partPath = partPath
-    const resumedFrom = await this.remoteResumeOffset(record, partPath, item.size)
+    // A receipt from an earlier process can prove the target is ours before
+    // the resume probe or the digest-based adoption get a chance to run.
+    if (await this.adoptReceiptUpload(record, item)) {
+      await this.assertRemoteSize(record.hostId, item.targetPath, item.size)
+      await this.writeUploadReceipt(record, item)
+      return
+    }
+    // Before the resume probe can drop a complete `.part`: a retry of an
+    // already-landed commit must recognise its own hard link instead of
+    // re-sending, and a stale different-inode target must stay a conflict.
+    if (await this.adoptCommittedUpload(record, item)) {
+      await this.assertRemoteSize(record.hostId, item.targetPath, item.size)
+      await this.writeUploadReceipt(record, item)
+      return
+    }
+    const offset = await this.remoteResumeOffset(record, partPath, item.size)
+    const resumedFrom = await this.checkedOffset(record, item, offset)
     this.noteResume(record, item, resumedFrom)
     const sink = await this.core.files.openWriteStream({
       hostId: record.hostId,
@@ -758,23 +1397,86 @@ export class TransferManager {
       sink.close()
     }
     this.assertNotCancelled(record)
-    // A resumed `.part` is the concatenation that is about to replace the
-    // target, so its total is checked *before* the move: a mismatch must leave
-    // the old target alone. A fresh upload keeps W4a's post-commit check, which
-    // is the state `transfer-verify-failed` promises (the target may already be
-    // replaced — docs/errors.md). Either way this is the one verify stat.
-    if (resumedFrom > 0) await this.assertRemoteSize(record.hostId, partPath, item.size)
-    // Commit only after the byte stream ended: until this line the target
-    // path has not been opened at all.
-    await this.core.files.moveIntoPlace({ hostId: record.hostId, from: partPath, to: item.targetPath })
-    if (resumedFrom <= 0) await this.assertRemoteSize(record.hostId, item.targetPath, item.size)
+    await this.assertRemoteSize(record.hostId, partPath, item.size)
+    const digest = await this.verifyContents(record, item.sourcePath, partPath, item.size)
+    item.digest = digest
+    try {
+      await this.core.files.moveIntoPlace({ hostId: record.hostId, from: partPath, to: item.targetPath,
+        ...(item.noClobber ? { noClobber: true } : {}) })
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        item.targetConflict = true
+        throw targetChangedError()
+      }
+      if (error?.code === 'transfer-target-changed') item.targetConflict = true
+      if (item.targetConflict === true || error?.definitive || await this.remoteExists(record.hostId, partPath)) throw error
+      if (await this.hashFile(record, item.targetPath, true, item.size) !== digest) throw contentMismatch()
+    }
+    await this.assertRemoteSize(record.hostId, item.targetPath, item.size)
+    await this.writeUploadReceipt(record, item)
+  }
+
+  /**
+   * A retry's upload may already be committed. Only a previous attempt can
+   * leave `item.digest` behind (recorded after the part verified), so a fresh
+   * item is never accepted on content alone.
+   *
+   *  - part + target exist: the core's atomic no-clobber move is idempotent
+   *    for the same inode (it only removes the temp name); a different-inode
+   *    target stays `transfer-target-changed`.
+   *  - part gone + target digest equals the verified digest: the commit landed.
+   */
+  async adoptCommittedUpload(record, item) {
+    if (!item.noClobber) return false
+    // A definitive conflict is sticky across retries: even after the part is
+    // removed, the same content at the target is another file, not our commit.
+    if (item.targetConflict === true) throw targetChangedError()
+    if (!item.digest) return false
+    let partExists = true
+    try {
+      await this.core.files.stat({ hostId: record.hostId, path: String(item.partPath) })
+    } catch (error) {
+      if (!isMissingError(error)) throw error
+      partExists = false
+    }
+    if (!partExists) {
+      try {
+        const digest = await this.hashFile(record, item.targetPath, true, item.size)
+        return digest === item.digest
+      } catch {
+        return false
+      }
+    }
+    let targetExists = true
+    try {
+      await this.core.files.stat({ hostId: record.hostId, path: String(item.targetPath) })
+    } catch (error) {
+      if (!isMissingError(error)) throw error
+      targetExists = false
+    }
+    if (!targetExists) return false
+    try {
+      await this.core.files.moveIntoPlace({
+        hostId: record.hostId, from: item.partPath, to: item.targetPath, noClobber: true
+      })
+      return true
+    } catch (error) {
+      if (error?.code === 'EEXIST' || error?.code === 'transfer-target-changed') {
+        item.targetConflict = true
+        throw targetChangedError()
+      }
+      throw error
+    }
   }
 
   async downloadItem(record, item) {
     const partPath = item.partPath
       || this.localPartPath(item.targetDir, item.targetPath, item.resumeKey)
     item.partPath = partPath
-    const resumedFrom = await this.localResumeOffset(partPath, item.size)
+    if (await this.adoptReceiptDownload(record, item)) return
+    if (await this.adoptCommittedDownload(record, item)) return
+    const offset = await this.localResumeOffset(partPath, item.size)
+    const resumedFrom = await this.checkedOffset(record, item, offset)
     this.noteResume(record, item, resumedFrom)
     const read = await this.core.files.openReadStream({
       hostId: record.hostId,
@@ -797,7 +1499,125 @@ export class TransferManager {
     this.assertNotCancelled(record)
     // Verify before the rename: a short `.part` must never become the target.
     await this.assertLocalSize(partPath, item.size)
-    await this.fs.rename(partPath, item.targetPath)
+    item.digest = await this.verifyContents(record, partPath, item.sourcePath, item.size)
+    if (!item.noClobber) {
+      await this.fs.rename(partPath, item.targetPath)
+      await this.writeDownloadReceipt(record, item, true)
+      return
+    }
+    try {
+      await this.fs.link(partPath, item.targetPath)
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      // The only target allowed to block the link is our own previous commit:
+      // the target is a hard link of this exact part (same device + inode).
+      if (!(await this.localSameFile(partPath, item.targetPath))) {
+        item.targetConflict = true
+        throw targetChangedError()
+      }
+    }
+    // The target name now exists atomically. Removing the temp name is
+    // post-commit garbage collection: failing it must not fail the transfer.
+    const cleaned = await this.cleanupLocalPart(record, item, partPath)
+    await this.writeDownloadReceipt(record, item, cleaned)
+  }
+
+  /** The local half of `adoptCommittedUpload`: same inode, or verified digest. */
+  async adoptCommittedDownload(record, item) {
+    if (!item.noClobber) return false
+    // Same sticky rule as the upload side: an explicitly conflicting target
+    // stays a conflict on every retry, even when only the target digest is left.
+    if (item.targetConflict === true) throw targetChangedError()
+    if (!item.digest) return false
+    if (await this.localSameFile(item.partPath, item.targetPath)) {
+      await this.cleanupLocalPart(record, item, item.partPath)
+      return true
+    }
+    try {
+      await this.fs.stat(item.partPath)
+      return false
+    } catch (error) {
+      if (!isMissingError(error)) return false
+    }
+    try {
+      return await this.hashFile(record, item.targetPath, false, item.size) === item.digest
+    } catch {
+      return false
+    }
+  }
+
+  async localSameFile(first, second) {
+    try {
+      const [a, b] = await Promise.all([this.fs.stat(first), this.fs.stat(second)])
+      const inoA = Number(a?.ino)
+      const inoB = Number(b?.ino)
+      if (!Number.isFinite(inoA) || !Number.isFinite(inoB) || inoA === 0 || inoB === 0) return false
+      if (a?.dev !== undefined && b?.dev !== undefined && Number(a.dev) !== Number(b.dev)) return false
+      return inoA === inoB
+    } catch {
+      return false
+    }
+  }
+
+  async cleanupLocalPart(record, item, partPath) {
+    try {
+      await this.fs.unlink(partPath)
+    } catch (error) {
+      if (isMissingError(error)) return true
+      // No absolute path in logs: the temp name is enough to find it.
+      this.log('warn', `[ssh-remote] transfer ${record.id} landed ${item.name} but could not remove its temp file (${error?.code || 'unknown'})`)
+      return false
+    }
+    return true
+  }
+
+  // A resume key only locates a candidate. Compare the actual prefix before
+  // crediting progress or opening an append handle. A mismatch starts fresh.
+  async checkedOffset(record, item, offset) {
+    this.assertNotCancelled(record)
+    if (!offset) return 0
+    const upload = record.op === 'upload'
+    const part = await this.hashFile(record, item.partPath, upload, offset)
+    const prefix = await this.hashFile(record, item.sourcePath, !upload, offset, true)
+    return part === prefix ? offset : 0
+  }
+
+  async verifyContents(record, localPath, remotePath, size) {
+    const local = await this.hashFile(record, localPath, false, size)
+    const remote = await this.hashFile(record, remotePath, true, size)
+    if (local !== remote) throw contentMismatch()
+    return local
+  }
+
+  // Hash through the same bounded stream interface as transfers. Verification
+  // keeps the idle watchdog alive without double-counting progress or speed.
+  async hashFile(record, path, remote, size, prefix = false) {
+    this.assertNotCancelled(record)
+    const read = remote
+      ? await this.core.files.openReadStream({ hostId: record.hostId, path, start: 0 })
+      : { stream: this.fs.createVerifyStream(path) }
+    const hash = createHash('sha256')
+    let remaining = size
+    const complete = new Error('prefix complete')
+    const sink = new Writable({ write: (chunk, _, next) => {
+      record.lastByteMs = this.now()
+      if (!prefix && chunk.length > remaining) return next(codedError('transfer-verify-failed'))
+      hash.update(chunk.subarray(0, remaining))
+      remaining -= Math.min(chunk.length, remaining)
+      next(prefix && !remaining ? complete : null)
+    } })
+    record.streams.add(read.stream)
+    try {
+      await pipeline(read.stream, sink, { signal: record.controller.signal })
+    } catch (error) {
+      if (error !== complete) throw error
+    } finally {
+      record.streams.delete(read.stream)
+      read.close?.()
+    }
+    this.assertNotCancelled(record)
+    if (remaining !== 0) throw codedError('transfer-verify-failed')
+    return hash.digest('hex')
   }
 
   /** How many bytes of the remote `.part` are reusable; stale parts are dropped. */
@@ -1087,7 +1907,7 @@ export class TransferManager {
           // await), so it carries a `.catch` — a `.part` that refuses to go must
           // not become the unhandled rejection that takes the host down.
           void this.unlinkLocal(partPath).catch((error) => {
-            this.log('warn', `[ssh-remote] transfer ${record.id} .part cleanup failed: ${errorText(error)}`)
+      this.log('warn', `[ssh-remote] transfer ${record.id} .part cleanup failed: ${redactText(errorText(error))}`)
           })
         } else {
           // `sweep()`: `unlinkLocal` swallows its own fs error, so this dropped

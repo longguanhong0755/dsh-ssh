@@ -130,34 +130,60 @@ export function createFilesAccess({ store, ssh, target, remote, ready, isRuntime
    * Docker via `stat -c '%s|%Y|%a|%F'`. `%a` arrives as octal text and leaves
    * here as an integer (§18.2); a directory's size is `null`.
    */
-  const statFor = async (host, remotePath) => {
+  // dev+ino are not in SFTP's stat. Commit receipts need them to tell "our
+  // committed file" from "equal bytes somebody else wrote", so an explicit
+  // identity request adds one POSIX `stat` round trip. Platforms that cannot
+  // answer simply omit the fields; callers must then not adopt a receipt.
+  const identifyFor = async (host, remotePath) => {
+    let result = null
+    try {
+      result = await target.exec(host, `stat -c '%d|%i|%s' -- ${q(remotePath)}`, { timeoutMs: 15000 })
+    } catch {
+      return null
+    }
+    if (!result || Number(result.code) !== 0) return null
+    const line = String(result.stdout || '').trim().split('\n')[0] || ''
+    const [dev, ino, sizeText] = line.split('|')
+    if (!/^\d+$/u.test(String(dev || '')) || !/^\d+$/u.test(String(ino || ''))) return null
+    const size = Number(sizeText)
+    if (!Number.isFinite(size) || size < 0) return null
+    return { dev, ino, size }
+  }
+
+  const statFor = async (host, remotePath, { identity = false } = {}) => {
+    let info = null
     if (kindOf(host) === 'ssh') {
-      let info = null
+      let raw = null
       try {
-        info = await statRemoteFile(ssh, host, remotePath)
+        raw = await statRemoteFile(ssh, host, remotePath)
       } catch (error) {
         mapMissingError(error)
       }
-      const mode = Number(info?.mode)
-      return Object.freeze({
-        dir: info?.dir === true,
-        size: info?.dir === true ? null : finiteOrNull(info?.size),
-        mtimeMs: finiteOrNull(info?.mtimeMs, { positive: true }),
+      const mode = Number(raw?.mode)
+      info = Object.freeze({
+        dir: raw?.dir === true,
+        size: raw?.dir === true ? null : finiteOrNull(raw?.size),
+        mtimeMs: finiteOrNull(raw?.mtimeMs, { positive: true }),
         mode: Number.isFinite(mode) ? mode & 0o777 : 0
       })
+    } else {
+      const result = await target.exec(host, `stat -c '%s|%Y|%a|%F' ${q(remotePath)}`, { timeoutMs: 15000 })
+      if (result?.code !== 0) throw missingFileError()
+      const line = String(result.stdout || '').trim().split('\n')[0] || ''
+      const [sizeText, mtimeText, modeValue, typeText] = line.split('|')
+      const dir = /directory/iu.test(String(typeText || ''))
+      const mode = /^[0-7]{1,4}$/u.test(String(modeValue || '')) ? parseInt(String(modeValue), 8) : 0
+      info = Object.freeze({
+        dir,
+        size: dir ? null : finiteOrNull(sizeText),
+        mtimeMs: finiteOrNull(Number(mtimeText) * 1000, { positive: true }),
+        mode
+      })
     }
-    const result = await target.exec(host, `stat -c '%s|%Y|%a|%F' ${q(remotePath)}`, { timeoutMs: 15000 })
-    if (result?.code !== 0) throw missingFileError()
-    const line = String(result.stdout || '').trim().split('\n')[0] || ''
-    const [sizeText, mtimeText, modeValue, typeText] = line.split('|')
-    const dir = /directory/iu.test(String(typeText || ''))
-    const mode = /^[0-7]{1,4}$/u.test(String(modeValue || '')) ? parseInt(String(modeValue), 8) : 0
-    return Object.freeze({
-      dir,
-      size: dir ? null : finiteOrNull(sizeText),
-      mtimeMs: finiteOrNull(Number(mtimeText) * 1000, { positive: true }),
-      mode
-    })
+    if (!identity) return info
+    const id = await identifyFor(host, remotePath)
+    if (!id) return info
+    return Object.freeze({ ...info, dev: id.dev, ino: id.ino })
   }
 
   /** Text preview over SFTP, with the `/remote/read` window when it is asked for. */
@@ -384,14 +410,21 @@ export function createFilesAccess({ store, ssh, target, remote, ready, isRuntime
     })
   }
 
-  const stat = async ({ hostId, path } = {}) => {
+  const stat = async ({ hostId, path, identity = false } = {}) => {
     checkHostId(hostId)
     checkPath(path)
     await begin()
     const host = hostFor(hostId)
     const resolved = await resolvePath(host, path)
-    const info = await statFor(host, resolved)
-    return Object.freeze({ path: resolved, dir: info.dir, size: info.size, mtimeMs: info.mtimeMs, mode: info.mode })
+    const info = await statFor(host, resolved, { identity: identity === true })
+    return Object.freeze({
+      path: resolved,
+      dir: info.dir,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      mode: info.mode,
+      ...(info.dev !== undefined ? { dev: info.dev, ino: info.ino } : {})
+    })
   }
 
   const readText = async ({ hostId, path, maxBytes } = {}) => {
@@ -621,17 +654,57 @@ export function createFilesAccess({ store, ssh, target, remote, ready, isRuntime
     return error
   }
 
-  const moveIntoPlace = async ({ hostId, from, to } = {}) => {
+  const moveIntoPlace = async ({ hostId, from, to, noClobber = false } = {}) => {
     checkHostId(hostId)
     checkPath(from, 'from')
     checkPath(to, 'to')
+    if (typeof noClobber !== 'boolean') throw new TypeError('Expected a boolean noClobber')
     await begin()
     const host = hostFor(hostId)
     const platform = await remotePlatform(host)
-    const command = platform === 'windows'
+    let command = platform === 'windows'
       ? `powershell -NoProfile -NonInteractive -Command "Move-Item -Force -LiteralPath ${psQuote(from)} -Destination ${psQuote(to)}"`
       : `mv -f ${q(from)} ${q(to)}`
+    if (noClobber) {
+      // A separate existence check cannot protect against a late arrival.
+      // -T also refuses directories. Unsupported hosts fail closed.
+      if (platform === 'windows') {
+        const script = `try { [IO.File]::Move(${psQuote(from)}, ${psQuote(to)}) } catch { exit 1 }`
+        command = `powershell -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(script, 'utf16le').toString('base64')}`
+      } else {
+        // Atomic link-or-fail. If the target is already a hard link of the
+        // same inode (`-ef`) a previous attempt landed it and only the temp
+        // name is left. Y = landed + cleaned, C = landed + cleanup pending,
+        // N = not landed (target is another file, or ln failed).
+        const source = q(from)
+        const target = q(to)
+        command = `if ln -T -- ${source} ${target} 2>/dev/null || [ ${source} -ef ${target} ]; then if rm -- ${source} 2>/dev/null; then printf Y; else printf C; fi; else printf N; fi`
+      }
+    }
     const result = await target.exec(host, command, { timeoutMs: 20000 })
+    if (noClobber) {
+      if (platform === 'windows') {
+        if (result?.code !== 0) {
+          throw codedError('transfer-target-changed', '无法安全地创建目标文件，请检查目标路径和文件系统是否支持硬链接。')
+        }
+        return
+      }
+      if (result?.code !== 0) {
+        const error = codedError('transfer-target-changed', '无法安全地创建目标文件，请检查目标路径和文件系统是否支持硬链接。')
+        error.definitive = true
+        throw error
+      }
+      const token = String(result?.stdout || '').trim()
+      if (token === 'Y' || token === 'C') return
+      if (token === 'N') {
+        // A definite refusal: the caller must not reinterpret a same-content
+        // target as "already landed" (that would clobber the no-clobber rule).
+        const error = codedError('transfer-target-changed', '无法安全地创建目标文件，请检查目标路径和文件系统是否支持硬链接。')
+        error.definitive = true
+        throw error
+      }
+      throw new Error(`远端文件提交结果不明确（${token || 'empty'}）`)
+    }
     if (result?.code !== 0) {
       const detail = String(result?.stderr || result?.stdout || '').trim()
       // The remote shell ran and rejected the rename: the target file is
@@ -640,6 +713,8 @@ export function createFilesAccess({ store, ssh, target, remote, ready, isRuntime
       throw remoteFailure(detail, `远端文件替换失败（exit ${result?.code ?? '?'}）`, { definitive: true })
     }
   }
+
+  Object.defineProperty(moveIntoPlace, 'noClobber', { value: true })
 
   const chmod = async ({ hostId, path, mode } = {}) => {
     checkHostId(hostId)

@@ -464,20 +464,31 @@ test('an SSH blip keeps the screen and cursor, flags reconnecting, then resumes'
   assert.equal(ended.exitCode, 3)
 })
 
-test('input typed during a blip is queued and flushed after the reconnect', async (t) => {
+test('input typed during a blip never reaches a replacement shell', async (t) => {
   const { pool, terminal } = harness(t, { limits: { reconnectDelays: [60, 60] } })
   const opened = await openSession(terminal)
   const stream = lastStream(pool)
   stream.emit('close')
   const typed = Buffer.concat([Buffer.from('ls -la\r'), Buffer.alloc(2000, 0x63)])
-  terminal.input(opened.id, typed.toString('base64'))
+  assert.throws(() => terminal.input(opened.id, typed.toString('base64')), { code: 'terminal-offline' })
   assert.equal(stream.written.length, 0, 'nothing is written into the dead channel')
   await waitFor(() => pool.calls.shellPty.length === 2, 'the replacement channel')
   const fresh = lastStream(pool)
-  await waitFor(() => fresh.written.length === 1, 'the queued keystrokes')
-  assert.deepEqual(Buffer.concat(fresh.written), typed, 'queued input is delivered in order, byte-for-byte')
+  await waitFor(() => !terminal.sessions.get(opened.id).reconnecting, 'the new shell is ready')
+  assert.deepEqual(fresh.written, [])
   terminal.input(opened.id, b64('pwd\r'))
-  assert.equal(Buffer.concat(fresh.written).toString('utf8').endsWith('pwd\r'), true)
+  assert.equal(Buffer.concat(fresh.written).toString('utf8'), 'pwd\r')
+})
+
+test('a write with an unknown outcome is never retried on the next channel', async (t) => {
+  const { pool, terminal } = harness(t, { limits: { reconnectDelays: [10] } })
+  const opened = await openSession(terminal)
+  const stream = lastStream(pool)
+  stream.write = (bytes) => { stream.written.push(bytes); throw new Error('connection interrupted') }
+  assert.throws(() => terminal.input(opened.id, b64('x')), { code: 'terminal-offline' })
+  assert.equal(stream.written.length, 1)
+  await waitFor(() => pool.calls.shellPty.length === 2 && !terminal.sessions.get(opened.id).reconnecting, 'replacement shell')
+  assert.deepEqual(lastStream(pool).written, [])
 })
 
 test('reconnect gives up after the configured attempts and marks the session dead', async (t) => {
@@ -492,6 +503,8 @@ test('reconnect gives up after the configured attempts and marks the session dea
   const final = await terminal.read(opened.id, { cursor: 0, waitMs: 0 })
   assert.equal(final.state, 'dead')
   assert.equal(final.reconnecting, undefined)
+  assert.equal(final.lost, true)
+  assert.equal((await terminal.snapshot(opened.id)).lost, true)
   assert.equal(dataText(final), 'kept', 'bytes captured before the drop are still readable')
   assert.throws(() => terminal.input(opened.id, b64('x')), (error) => error.code === 'terminal-closed')
   await delay(40)
@@ -595,15 +608,15 @@ test('the input route rejects malformed base64 before the manager sees it', asyn
 })
 
 // ── client / source contracts ───────────────────────────────────────────────
-test('the client keeps keystrokes across a dropped input POST', () => {
+test('the client never retries a dropped input POST or sends the remainder on cleanup', () => {
   const view = read('lib/client/63-terminal-view.js')
-  assert.match(view, /const TERMINAL_INPUT_RETRY_MS = \d+/u)
+  assert.doesNotMatch(view, /TERMINAL_INPUT_RETRY_MS/u)
   assert.match(view, /const TERMINAL_INPUT_BACKLOG_LIMIT = \d+ \* 1024/u)
   assert.match(view, /term\.onData\(\(data\) => scheduleInput\(data\)\)/u, 'every keystroke still enters the buffered path')
   assert.match(view, /inputBuffer \+= text/u)
-  assert.match(view, /inputBuffer = text \+ inputBuffer/u, 'failed input is re-queued ahead of newer keystrokes')
-  assert.match(view, /slice\(-TERMINAL_INPUT_BACKLOG_LIMIT\)/u, 'the backlog is bounded')
-  assert.match(view, /later\(\(\) => \{[^}]*pumpInput/u, 'retries ride the tracked timer helper')
+  assert.doesNotMatch(view, /inputBuffer = text \+ inputBuffer/u)
+  assert.doesNotMatch(view, /slice\(-TERMINAL_INPUT_BACKLOG_LIMIT\)/u, 'never send a truncated command')
+  assert.doesNotMatch(view, /terminalSendInput\(sessionId, rest\)/u)
 })
 
 test('the client shows host-side reconnect evidence and restores focus', () => {
@@ -640,7 +653,29 @@ test('the server transport is streaming, bounded, no-delay and reconnecting', ()
   assert.match(server, /maxPerHost: 8/u)
   assert.match(server, /idleMs: 30 \* 60 \* 1000/u)
   assert.match(server, /oldestCursor/u)
-  assert.doesNotMatch(server, /\.exec\(/u, 'terminal.js never builds an SSH exec per read')
+  // 0.7.0 tmux persistence legitimately drives tmux through the pool's
+  // one-shot exec hook, but only for the controlled commands built in
+  // terminal-tmux.js. Output reads and input stay on the live PTY channel.
+  const execCalls = server.split(/\r?\n/u).filter((line) => /\.exec\s*\(/u.test(line)).map((line) => line.trim())
+  assert.equal(execCalls.length, 4, 'only tmux new-session, probe, has-session and kill-session may exec')
+  for (const line of execCalls) {
+    assert.match(
+      line,
+      /^(?:const (?:created|result) = await |await )this\.tmuxExec\.exec\(host, terminalTmux(?:Probe|NewSession|HasSession|KillSession)Command\(.*\), \{ timeoutMs: 8000 \}\)$/u,
+      `exec is restricted to controlled tmux commands: ${line}`
+    )
+  }
+  assert.match(server, /function execOf\(pool\)[\s\S]*?typeof candidate\.exec === 'function'/u, 'the exec hook is only resolved from the pool')
+  for (const signature of ['async read(id, options = {}) {', 'input(id, data, options = {}) {']) {
+    const start = server.indexOf(signature)
+    assert.ok(start >= 0, `terminal.js has ${signature}`)
+    const end = server.indexOf('\n  }\n', start)
+    assert.ok(end > start, `terminal.js closes ${signature}`)
+    const body = server.slice(start, end)
+    assert.doesNotMatch(body, /\.exec\s*\(|tmuxAvailable|tmuxHasSession|killTmuxName/u, `${signature} never builds an SSH exec`)
+  }
+  assert.match(server, /channel\.stream\.write\(Buffer\.from\(terminalTmuxAttachInput\(tmuxName\)\)\)/u, 'open attaches to tmux by typing into the fresh PTY')
+  assert.match(server, /channel\.stream\.write\(Buffer\.from\(terminalTmuxAttachInput\(session\.tmuxName\)\)\)/u, 'reconnect re-attaches the replacement PTY to the same tmux session')
   const routes = read('lib/routes/terminal.js')
   assert.match(routes, /maxWaitMs: 15000/u)
   assert.match(routes, /waitMsValue/u)

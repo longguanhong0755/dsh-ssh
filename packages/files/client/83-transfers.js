@@ -183,7 +183,7 @@
       'transfer-remote-disk-full': 'Not enough space on the remote device.',
       'transfer-source-missing': 'The source file is missing or unreadable.',
       'transfer-target-changed': 'The source or target file changed during the transfer.',
-      'transfer-verify-failed': 'The transferred file did not match the expected size.'
+      'transfer-verify-failed': 'The file size or contents did not match.'
     }
 
     function transferErrorText(error) {

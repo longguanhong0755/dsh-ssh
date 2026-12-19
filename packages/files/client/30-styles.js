@@ -7,9 +7,9 @@
     // reload must not stack a second copy), records the text in a module-local
     // list and returns a disposer that removes exactly that list entry and node.
     //
-    // S4: the placeholder sheet is gone. The real CSS lives in the four style
-    // shards (32 system, 31 atoms, 35 files, 36 transfers) and is mounted through
-    // installFilesStyles() below.
+    // S4: the placeholder sheet is gone. The real CSS lives in the five style
+    // shards (32 system, 31 atoms, 33 codechip, 35 files, 36 transfers) and is
+    // mounted through installFilesStyles() below.
     const FILES_CSS_ID = 'dsh-ssh-files'
 
     const filesCssEntries = []
@@ -52,13 +52,14 @@
     }
 
     // ── installFilesStyles ─────────────────────────────────────────────────
-    // The four style shards declare `const CSS_SYSTEM/CSS_ATOMS/CSS_FILES/CSS_TRANSFERS`
-    // at factory scope, but this part (30) is concatenated BEFORE 31/32/35/36, so a
+    // The five style shards declare `const CSS_SYSTEM/CSS_ATOMS/CSS_CODECHIP/CSS_FILES/CSS_TRANSFERS`
+    // at factory scope, but this part (30) is concatenated BEFORE 31/32/33/35/36, so a
     // top-level `const FILES_CSS = [CSS_SYSTEM, …].join()` would read them inside
     // the temporal dead zone and white-screen the whole shell. The join therefore
     // happens here, at call time, after every shard has been initialised. The order
-    // matches the aggregate's execution order: 30-styles (system) → 31 → 38 → 39.
+    // matches the aggregate's execution order: 30-styles (system) → 31 → 36-codechip
+    // → 38-files → 39-transfers.
     function installFilesStyles() {
-      const css = [CSS_SYSTEM, CSS_ATOMS, CSS_FILES, CSS_TRANSFERS].join('\n')
+      const css = [CSS_SYSTEM, CSS_ATOMS, CSS_CODECHIP, CSS_FILES, CSS_TRANSFERS].join('\n')
       return addFilesCss(css)
     }

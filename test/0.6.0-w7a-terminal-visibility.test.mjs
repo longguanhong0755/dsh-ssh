@@ -237,6 +237,9 @@ function loadScheduler(copy) {
   // The part's own closed-session classifier is used by the read/reconcile
   // failure paths; extract it verbatim instead of stubbing it.
   const helpers = functionSource(source, 'terminalIsClosedError')
+  // The poller reads the Host's PTY channel generation through this validator
+  // (0.7.0); it is a pure function, so the slice takes the real one verbatim.
+  const generationHelper = functionSource(source, 'terminalChannelGeneration')
   // `terminalSnapshotBase64` is a recording double: only its call order matters
   // here, the real conversion is covered elsewhere.
   const snapshotCalls = []
@@ -256,6 +259,7 @@ function loadScheduler(copy) {
       'const terminalPollState = { installed: false, paused: false, slots: 0, onVisibility: null }',
       schedulerSource,
       helpers,
+      generationHelper,
       'return {',
       '  attach: terminalAttachPoller,',
       '  detach: terminalDetachPoller,',

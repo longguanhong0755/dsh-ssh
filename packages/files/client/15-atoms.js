@@ -22,7 +22,8 @@
 //   segmentedUid         35-ui-primitives.js:L796         无本地依赖
 //   SegmentedControl     35-ui-primitives.js:L798-850     用 segmentedUid / joinClasses / DshUI
 //   EmptyState           35-ui-primitives.js:L1045-1052   用 joinClasses
-//   ErrorRow             35-ui-primitives.js:L1054-1074   用 joinClasses / Icon / Btn / IconBtn / t
+//   CodeChip             35-ui-primitives.js:L1291-1301   用 joinClasses / t
+//   ErrorRow             35-ui-primitives.js:L1303-1323   用 joinClasses / Icon / Btn / IconBtn / CodeChip / t
 //   copyText             35-ui-primitives.js:L1134-1167   用 DshUI / navigator / document（PathLabel 连带需要）
 //   ICONS                62-remote-browser.js:L182-220     图标数据表（Icon 连带需要）
 //   Icon                 62-remote-browser.js:L221-235     62 的手绘线稿实现，用 ICONS
@@ -573,6 +574,18 @@
       )
     }
 
+    function CodeChip(props) {
+      const code = props && props.code != null ? String(props.code).trim() : ''
+      if (!code) return null
+      return h('span', {
+        className: joinClasses(['rem-pillchip', props.className]),
+        title: code,
+        'data-code-chip': 'true',
+        'aria-label': t('common.errorCode', { code })
+      }, code)
+    }
+    exports.CodeChip = CodeChip
+
     function ErrorRow(props) {
       const message = props.message ?? props.error ?? t('common.unknownError')
       const retryLabel = props.retryLabel || t('common.retry')
@@ -584,7 +597,7 @@
         h('span', { className: 'sshR-error-text' },
           h('span', null, String(message)),
           props.detail ? h('span', { className: 'sshR-error-detail' }, String(props.detail)) : null,
-          props.code ? h('span', { className: 'sshR-error-detail' }, String(props.code)) : null
+          CodeChip({ code: props.code })
         ),
         props.onRetry || props.onDismiss
           ? h('span', { className: 'sshR-error-actions' },

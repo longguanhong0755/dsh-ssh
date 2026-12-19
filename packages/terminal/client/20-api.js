@@ -10,9 +10,9 @@
     const TERMINAL_REQUEST_TIMEOUT_MS = 15000
 
     function terminalHintText(data) {
-      const zh = !String(document?.documentElement?.lang || '').toLowerCase().startsWith('en')
-      const value = zh && typeof data?.hint === 'string' ? data.hint : data?.hintEn
-      return typeof value === 'string' ? value : ''
+      const zh = typeof data?.hint === 'string' ? data.hint : ''
+      const en = typeof data?.hintEn === 'string' ? data.hintEn : ''
+      return isEnglishUi() ? en || zh : zh || en
     }
 
     /**

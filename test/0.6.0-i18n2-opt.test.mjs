@@ -57,8 +57,12 @@ function collectDictionary(dir, { baseParts = new Set(), dictNames = ['DICT'] } 
         lang = ''
         continue
       }
-      const entry = /^\s*'([^']+)':\s*'((?:[^'\\]|\\.)*)'(?:,)?$/u.exec(line)
-      if (entry) dict[lang].set(entry[1], entry[2])
+      // A dictionary value is a normal JS string literal: the aggregate has
+      // English values that use double quotes so they can contain an
+      // apostrophe ("won't"). Accept either quote form; both languages are
+      // still compared key-for-key below.
+      const entry = /^\s*(?:'([^']+)'|"([^"]+)"):\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")(?:,)?$/u.exec(line)
+      if (entry) dict[lang].set(entry[1] ?? entry[2], entry[3] ?? entry[4])
     }
   }
   return dict

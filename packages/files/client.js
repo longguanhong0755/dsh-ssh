@@ -36,6 +36,7 @@ zh: {
 'common.copied': '已复制',
 'common.retry': '重试',
 'common.unknownError': '未知错误',
+'common.errorCode': '错误码：{code}',
 'common.justNow': '刚刚',
 'common.minutesAgo': '{count} 分钟前',
 'common.hoursAgo': '{count} 小时前',
@@ -52,6 +53,7 @@ en: {
 'common.copied': 'Copied',
 'common.retry': 'Retry',
 'common.unknownError': 'Unknown error',
+'common.errorCode': 'Error code: {code}',
 'common.justNow': 'Just now',
 'common.minutesAgo': '{count} min ago',
 'common.hoursAgo': '{count} hr ago',
@@ -61,14 +63,22 @@ en: {
 }
 }
 
-function readLang() {
+function savedLang() {
 try {
 const saved = window.localStorage.getItem(LANG_KEY)
 if (saved === 'zh' || saved === 'en') return saved
-} catch {
+} catch { /* storage unavailable */ }
+return ''
 }
-return String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+function readLang() {
+const saved = savedLang()
+if (saved) return saved
+let tag
+try { tag = document.documentElement?.lang } catch { /* no readable host */ }
+if (typeof tag !== 'string' || !tag.trim()) tag = typeof navigator === 'undefined' ? '' : navigator.language
+return String(tag || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
+function isEnglishUi() { return readLang() === 'en' }
 
 let LANG = readLang()
 
@@ -81,6 +91,11 @@ text = text.replaceAll(`{${name}}`, () => String(value))
 }
 }
 return text
+}
+const tLookup = t
+t = (key, vars) => {
+LANG = readLang()
+return tLookup(key, vars)
 }
 
 function joinClasses(names) {
@@ -582,6 +597,18 @@ props.action ? h('span', { className: 'sshR-empty-actions' }, props.action) : nu
 )
 }
 
+function CodeChip(props) {
+const code = props && props.code != null ? String(props.code).trim() : ''
+if (!code) return null
+return h('span', {
+className: joinClasses(['rem-pillchip', props.className]),
+title: code,
+'data-code-chip': 'true',
+'aria-label': t('common.errorCode', { code })
+}, code)
+}
+exports.CodeChip = CodeChip
+
 function ErrorRow(props) {
 const message = props.message ?? props.error ?? t('common.unknownError')
 const retryLabel = props.retryLabel || t('common.retry')
@@ -593,7 +620,7 @@ h('span', { className: 'sshR-error-icon' }, h(Icon, { name: 'alert', size: 14 })
 h('span', { className: 'sshR-error-text' },
 h('span', null, String(message)),
 props.detail ? h('span', { className: 'sshR-error-detail' }, String(props.detail)) : null,
-props.code ? h('span', { className: 'sshR-error-detail' }, String(props.code)) : null
+CodeChip({ code: props.code })
 ),
 props.onRetry || props.onDismiss
 ? h('span', { className: 'sshR-error-actions' },
@@ -753,22 +780,11 @@ return window.location && window.location.protocol === 'dsh-app:' ? `/api${path}
 const FILES_REQUEST_TIMEOUT_MS = 15000
 
 function filesHintText(data) {
-const zh = !String(document?.documentElement?.lang || '').toLowerCase().startsWith('en')
-const value = zh && typeof data?.hint === 'string' ? data.hint : data?.hintEn
-return typeof value === 'string' ? value : ''
+const zh = typeof data?.hint === 'string' ? data.hint : ''
+const en = typeof data?.hintEn === 'string' ? data.hintEn : ''
+return isEnglishUi() ? en || zh : zh || en
 }
 
-/**
-* Files requests bypass the aggregate `api()` helper: a 15 s long poll must
-* not be aborted by that helper's own 15 s AbortController. Everything else
-* matches its error shape (`code`/`status`/`reason`/`hint`/`retryable`) and
-* it also throws when the envelope says `ok === false`.
-*
-* S4 seam: the copied 83-transfers.js / 84-remote-files.js parts call the
-* aggregate helper as `api(method, path, body)`. `filesFetchJson` already has
-* that exact call shape, so S4 only needs a one-line alias in its shard
-* (`const api = filesFetchJson`) instead of editing every call site.
-*/
 async function filesFetchJson(method, path, body, options = {}) {
 const controller = new AbortController()
 const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : FILES_REQUEST_TIMEOUT_MS
@@ -804,7 +820,6 @@ if (external) external.removeEventListener('abort', relayAbort)
 }
 
 const api = filesFetchJson
-
 
 function fmtBytes(bytes) {
 if (!Number.isFinite(bytes) || bytes <= 0) return '—'
@@ -889,7 +904,7 @@ return String((error && error.message) || error || t('common.unknownError'))
     }
 
     function installFilesStyles() {
-      const css = [CSS_SYSTEM, CSS_ATOMS, CSS_FILES, CSS_TRANSFERS].join('\n')
+      const css = [CSS_SYSTEM, CSS_ATOMS, CSS_CODECHIP, CSS_FILES, CSS_TRANSFERS].join('\n')
       return addFilesCss(css)
     }
     const CSS_ATOMS = `
@@ -976,6 +991,9 @@ return String((error && error.message) || error || t('common.unknownError'))
 
 /* Interactive atom fallbacks for Pill, SegmentedTabs, DisclosureRow and the
    connection indicator: same track/fill tokens the shell uses for those. */
+.rem-pillchip{display:inline-flex;height:24px;align-items:center;gap:4px;border-radius:999px;border:0.5px solid var(--dsw-alias-border-l3);background:transparent;padding:0 10px;font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);color:var(--dsw-alias-label-secondary);cursor:pointer}
+.rem-pillchip:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.rem-pillchip[data-active=true]{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
 .rem-seg-tabs{display:flex;width:fit-content;max-width:100%;gap:2px;padding:4px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-interactive-bg-hover)}
 .rem-seg-tab{display:inline-flex;min-height:28px;align-items:center;justify-content:center;padding:0 16px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);font-weight:500;white-space:nowrap;cursor:pointer}
 .rem-seg-tab[aria-selected=true]{background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-soft);color:var(--dsw-alias-label-primary)}
@@ -1255,6 +1273,11 @@ return String((error && error.message) || error || t('common.unknownError'))
 
 .dsh-ssh-file-code{flex:1;min-height:0;margin:0;padding:10px 12px;overflow:auto;font-family:var(--rem-mono);font-size:var(--dsw-font-markdown-code-block-font-size);line-height:var(--dsw-font-markdown-code-block-line-height);white-space:pre;tab-size:2}
 `
+    const CSS_CODECHIP = `
+.rem-pillchip[data-code-chip]{display:inline-block;box-sizing:border-box;flex:0 0 auto;align-self:flex-start;height:18px;max-width:100%;min-width:0;padding:0 6px;overflow:hidden;border:0.5px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-caption);font-family:inherit;font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height);white-space:nowrap;text-overflow:ellipsis;vertical-align:bottom;cursor:default}
+.rem-pillchip[data-code-chip]:hover{background:transparent;color:var(--dsw-alias-label-caption)}
+.sshR-error-text > [data-code-chip]{margin-top:2px}
+`
     const CSS_FILES = `
 .dsh-ssh-file-preview .sshR-files-toolbar{display:flex;flex:none;align-items:center;gap:10px;height:36px;box-sizing:border-box;padding:0 10px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height)}
 .sshR-files-toolbar-path{display:flex;flex:1;min-width:0;align-items:center;gap:6px}
@@ -1411,37 +1434,30 @@ return String((error && error.message) || error || t('common.unknownError'))
 }
 `
 
-/** Trimmed text of a raw path-box value; blank stays `''`. */
 function pathInputTrim(raw) {
 return String(raw ?? '').trim()
 }
 
-/** True when the text carries a `/` or `\` separator. */
 function pathInputHasSeparator(value) {
 return value.includes('/') || value.includes('\\')
 }
 
-/** `C:\` / `C:/` — a drive letter must be followed by a separator. */
 function pathInputIsDriveAbsolute(value) {
 return /^[A-Za-z]:[\\/]/u.test(value)
 }
 
-/** `\\server\share` — two leading backslashes and a server name. */
 function pathInputIsUnc(value) {
 return /^\\\\[^\\/]/u.test(value)
 }
 
-/** True when the text is already rooted (POSIX root, drive or UNC). */
 function pathInputLooksAbsolute(value) {
 return value.startsWith('/') || pathInputIsDriveAbsolute(value) || pathInputIsUnc(value)
 }
 
-/** `~`, `~/x`, `~\x`. `~user` is not a home path here. */
 function pathInputLooksHome(value) {
 return value === '~' || value.startsWith('~/') || value.startsWith('~\\')
 }
 
-/** Explicit `.`/`..`, a `./ ../ .\ ..\` prefix, or any inner separator. */
 function pathInputLooksRelative(value) {
 if (value === '.' || value === '..') return true
 if (/^\.\.?[\\/]/u.test(value)) return true
@@ -1457,19 +1473,16 @@ if (pathInputLooksRelative(value)) return { kind: 'relative', value }
 return { kind: 'search', value }
 }
 
-/** True when the text is written the Windows way (drive, UNC or `\`). */
 function pathInputLooksWindows(value) {
 return pathInputIsDriveAbsolute(value) || pathInputIsUnc(value) || value.includes('\\')
 }
 
-/** `ctx.platform` when it names a style, otherwise inferred from the text. */
 function pathInputPlatform(value, ctx) {
 const declared = ctx?.platform
 if (declared === 'win32' || declared === 'posix') return declared
 return pathInputLooksWindows(value) ? 'win32' : 'posix'
 }
 
-/** Separator used when a resolved path is written back out. */
 function pathInputStyleSeparator(value, platform) {
 if (platform !== 'win32') return '/'
 const back = value.indexOf('\\')
@@ -1480,21 +1493,10 @@ if (forward === -1) return '\\'
 return back < forward ? '\\' : '/'
 }
 
-/**
-* Splits a path on `/` and `\` alike; `.` and empty runs are dropped. Both
-* separators count in both styles: a typed `\` while a posix listing is open
-* means "directory" to the person typing, and no mount holds a file whose
-* name contains a backslash, so joining is the only useful reading.
-*/
 function pathInputSegments(text) {
 return text.split(/[\\/]+/u).filter((segment) => segment && segment !== '.')
 }
 
-/**
-* Splits a root off the text: `{ root, rest }`. `root` is `/`, `C:` or
-* `\\server\share`; it stays empty for an unrooted text. The root keeps the
-* case the user typed -- only the shape is recognised, never rewritten.
-*/
 function pathInputSplitRoot(text, platform) {
 if (platform === 'win32') {
 const unc = /^\\\\([^\\/]+)(?:[\\/]+([^\\/]+))?/u.exec(text)
@@ -1510,11 +1512,6 @@ if (text.startsWith('/')) return { root: '/', rest: text.replace(/^\/+/u, '') }
 return { root: '', rest: text }
 }
 
-/**
-* Applies `more` segments on top of `base`: `.` is dropped, `..` pops the
-* previous segment, and a `..` with nothing left to pop is dropped, so a
-* path can never climb above its root.
-*/
 function pathInputReduce(base, more) {
 const out = base.slice()
 for (const segment of more) {
@@ -1528,11 +1525,6 @@ out.push(segment)
 return out
 }
 
-/**
-* Writes root + segments back out with one separator style. A drive root
-* keeps its separator even when nothing follows (`C:\` is a directory); a
-* UNC root does not (`\\server\share` is a directory on its own).
-*/
 function pathInputJoin(root, segments, sep) {
 const body = segments.join(sep)
 if (!root) return body
@@ -1541,7 +1533,6 @@ if (!body) return /^[A-Za-z]:$/u.test(root) ? `${root}${sep}` : root
 return `${root}${sep}${body}`
 }
 
-/** Collapses `.` / `..` in one path without touching which style it uses. */
 function pathInputNormalize(text, platform) {
 const trimmed = pathInputTrim(text)
 if (!trimmed) return ''
@@ -1553,7 +1544,6 @@ pathInputStyleSeparator(trimmed, platform)
 )
 }
 
-/** Resolves `extra` against the absolute `base`, clamped at the root. */
 function pathInputCombine(base, extra, platform) {
 const baseText = pathInputTrim(base)
 if (!baseText) return ''
@@ -1566,12 +1556,6 @@ pathInputSegments(pathInputTrim(extra))
 return pathInputJoin(root, segments, sep)
 }
 
-/**
-* Absolute path for a navigation input, or `''` for a query (and for a
-* navigation input that cannot be rooted because `ctx` lacks `cwd`/`homeDir`).
-* An absolute input carries its own style, so it is read as typed; `~` and
-* relative inputs inherit the style of the `homeDir` / `cwd` they land in.
-*/
 function resolvePathInput(raw, ctx) {
 const context = ctx || {}
 const { kind, value } = classifyPathInput(raw, context)
@@ -1600,7 +1584,6 @@ if (platform === 'win32' || platform === 'posix') context.platform = platform
 return context
 }
 
-/** `'win32'` / `'posix'` for the Host that owns a local listing, else `''`. */
 function pathPlatformOf(hostPlatform) {
 const value = String(hostPlatform || '').trim()
 if (!value) return ''
@@ -1618,18 +1601,6 @@ Object.assign(DICT.en, {
 'z.browserPathNoCwd': 'The current directory is not known yet, so a relative path cannot be resolved. List a directory first.'
 })
 
-/**
-* Turns whatever is typed in a picker's path box into either a filter query
-* or a directory to list. Part 39 decides which; this only supplies `ctx` and
-* makes sure navigation input is never downgraded to a filter.
-*
-* `~` and absolute input survive even when `ctx` is still empty: both listing
-* endpoints root those themselves (`resolveRemotePath` / `expandLocal`), so the
-* text goes through as typed. A relative path does need `cwd`, which only the
-* current listing knows.
-*
-* @returns {{ kind: string, query: string, target: string, message: string }}
-*/
 function browserPathIntent(raw, listing, platform) {
 const context = browserPathContext(listing, platform)
 const { kind, value } = classifyPathInput(raw, context)
@@ -1708,11 +1679,6 @@ const POLL_FAILURE_LOG_PREFIX = '[dsh-ssh-remote] 后台轮询失败: '
 const pollFailureState = { health: 0, forwards: 0, transfers: 0, files: 0, decorate: 0, last: '' }
 const pollFailureWarnedAt = new Map()
 
-/**
-* A background poll failed: count it, log one redacted line, stay out of the
-* global unhandled path. Never throws -- it runs as a promise rejection
-* handler, and a throwing handler would be the failure it exists to absorb.
-*/
 function pollFailure(error, label) {
 try {
 const key = typeof label === 'string' && label ? label : 'unknown'
@@ -1747,7 +1713,6 @@ return ''
 }
 }
 
-/** Any thrown reason -> raw (still unredacted) text. Never throws, never '' for null. */
 function unhandledReasonText(reason) {
 try {
 if (reason === null) return 'null'
@@ -1767,12 +1732,6 @@ return ''
 }
 }
 
-/**
-* Minimal client-side redaction. `lib/util.js`'s `redactText` is a host
-* module and a client part cannot import it, so this is the small subset the
-* guard needs: this machine's drive/absolute paths, `Bearer <token>`,
-* `token=...`-style assignments and URL userinfo.
-*/
 function redactClientText(value) {
 let text = ''
 try {
@@ -1789,7 +1748,6 @@ return text
 .replace(/(^|[\s\u0022\u0027\u0060=(,\[])\/(?!\/)[^\s\u0022\u0027\u0060;,)\]}?#]+/gu, '$1[local path]')
 }
 
-/** Any thrown reason -> one readable, redacted, truncated sentence. Never throws. */
 function describeUnhandled(reason) {
 let text = ''
 try {
@@ -2035,7 +1993,7 @@ const TRANSFER_ERROR_EN = {
 'transfer-remote-disk-full': 'Not enough space on the remote device.',
 'transfer-source-missing': 'The source file is missing or unreadable.',
 'transfer-target-changed': 'The source or target file changed during the transfer.',
-'transfer-verify-failed': 'The transferred file did not match the expected size.'
+'transfer-verify-failed': 'The file size or contents did not match.'
 }
 
 function transferErrorText(error) {
@@ -2987,13 +2945,21 @@ return null
 }
 }
 
-function tabAddress(props) {
+function remoteFilesTab(props) {
 try {
-const info = props?.useTabInfo?.()
-return String(info?.tab?.contentId || info?.tab?.navigation?.address || '')
+return props?.useTabInfo?.()?.tab
 } catch {
-return ''
+return null
 }
+}
+
+function tabAddress(props) {
+const tab = remoteFilesTab(props)
+return String(tab?.contentId || tab?.navigation?.address || '')
+}
+
+function fileSessionKey(tab) {
+return JSON.stringify([tab?.id || '', tab?.contentId || tab?.navigation?.address || ''])
 }
 
 function remotePathBase(path) {
@@ -3026,6 +2992,10 @@ right.openTab?.(REMOTE_FILES_KIND, { params: { hostId, path: dir } })
 const activeFileEdits = new Map()
 let filesCloseHandlerReady = false
 const FILE_EDIT_NOTICE_MS = 4000
+
+function stopRemoteEdit(editId) {
+if (editId) void api('POST', '/ssh-remote/files/stop-edit', { editId }).catch(() => {})
+}
 
 function fileClock(iso) {
 const time = Date.parse(String(iso || ''))
@@ -3234,12 +3204,8 @@ right = null
 if (!right || typeof right.registerCloseHandler !== 'function') return
 try {
 right.registerCloseHandler(REMOTE_FILE_KIND, (_sessionId, tab) => {
-const address = String(tab?.contentId || '')
-const editId = address ? activeFileEdits.get(address) : ''
-if (!editId) return
-activeFileEdits.delete(address)
-void api('POST', '/ssh-remote/files/stop-edit', { editId }).catch(() => {})
-showFilesNotice(t('editor.notice.closed'))
+const session = activeFileEdits.get(fileSessionKey(tab))
+if (session?.close()) showFilesNotice(t('editor.notice.closed'))
 })
 filesCloseHandlerReady = true
 } catch {
@@ -3445,7 +3411,10 @@ function RemoteFilesBody(props) {
 const coords = parseRemoteAddress(tabAddress(props), REMOTE_FILES_PREFIX)
 const hostId = coords?.hostId || ''
 const root = coords?.path || ''
-const [levels, setLevels] = useState({})
+const directory = remoteFilesAddress(hostId, root)
+const [loadedDir, setLoadedDir] = useState(directory)
+const [loadedLevels, setLevels] = useState({})
+const levels = loadedDir === directory ? loadedLevels : {}
 const [expanded, setExpanded] = useState(() => new Set(root ? [root] : []))
 const [uploadOpen, setUploadOpen] = useState(false)
 const [treeLimits, setTreeLimits] = useState({})
@@ -3456,7 +3425,8 @@ const requested = useRef(new Set())
 
 const load = useCallback(async (path) => {
 if (!hostId || !path || pending.current.has(path)) return
-pending.current.add(path)
+const batch = pending.current
+batch.add(path)
 requested.current.add(path)
 setLevels((prev) => ({
 ...prev,
@@ -3464,17 +3434,28 @@ setLevels((prev) => ({
 }))
 try {
 const data = await api('GET', `/ssh-remote/remote/list?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}`)
+if (batch !== pending.current) return
 setLevels((prev) => ({ ...prev, [path]: { status: 'ready', entries: remoteListEntries(data, path) } }))
 } catch (error) {
+if (batch !== pending.current) return
 setLevels((prev) => ({ ...prev, [path]: { status: 'failed', error: error.message } }))
 } finally {
-pending.current.delete(path)
+batch.delete(path)
 }
 }, [hostId])
 
 useEffect(() => {
+requested.current.clear()
+setLoadedDir(directory)
+setLevels({})
+setExpanded(new Set(root ? [root] : []))
+setTreeLimits({})
+setActivePath('')
+setFocusPath('')
+setUploadOpen(false)
 if (root) void load(root)
-}, [root, load])
+return () => { pending.current = new Set() }
+}, [directory, load])
 
 const toggle = useCallback((path) => {
 setExpanded((prev) => {
@@ -3641,7 +3622,7 @@ h('span', { className: 'sshR-files-upload-label' }, t('transfers.upload'))
 return h('div', { className: 'dsh-ssh-files', 'data-dsh-ssh-files': root },
 h('div', { className: 'dsh-ssh-files-tree' },
 actions,
-uploadOpen
+uploadOpen && loadedDir === directory
 ? h(TransferUploadPanel, {
 hostId,
 remoteDir: root,
@@ -3796,6 +3777,7 @@ const [diffOpen, setDiffOpen] = useState(false)
 const [diff, setDiff] = useState(null)
 const [diffState, setDiffState] = useState('idle')
 const mountedRef = useRef(true)
+const diffVersion = useRef(0)
 useEffect(() => {
 mountedRef.current = true
 return () => { mountedRef.current = false }
@@ -3806,6 +3788,7 @@ const remoteSize = Number(conflict.remoteSize)
 const remoteTime = Number(conflict.remoteMtimeMs)
 
 const toggleDiff = async () => {
+const version = ++diffVersion.current
 if (diffOpen) {
 setDiffOpen(false)
 setDiff(null)
@@ -3823,10 +3806,12 @@ setDiffState('loading')
 try {
 const data = await api('GET', `/ssh-remote/files/conflict-diff?editId=${encodeURIComponent(editId)}`)
 if (!mountedRef.current) return
+if (version !== diffVersion.current) return
 setDiff(data || null)
 setDiffState('ready')
 } catch {
 if (!mountedRef.current) return
+if (version !== diffVersion.current) return
 setDiff(null)
 setDiffState('failed')
 }
@@ -3902,7 +3887,10 @@ h(Btn, { size: 'sm', kind: 'ghost', disabled: props.busy, onClick: props.onStop 
 )
 ),
 state === 'conflict'
-? h(RemoteFileConflictSummary, { edit: props.edit, conflict: (props.status?.conflict) || null, onOpenDir: props.onOpenDir })
+? h(RemoteFileConflictSummary, {
+key: JSON.stringify([props.edit?.editId, status.conflict?.localSha256, status.conflict?.remoteSha256]),
+edit: props.edit, conflict: (props.status?.conflict) || null, onOpenDir: props.onOpenDir
+})
 : state === 'error'
 ? h('div', { className: 'sshR-files-edit-error' },
 h(ErrorRow, {
@@ -3979,7 +3967,8 @@ error ? h(ErrorRow, { message: error, className: 'sshR-files-edit-error' }) : nu
 }
 
 function RemoteFilePreviewBody(props) {
-const coords = parseRemoteAddress(tabAddress(props), REMOTE_FILE_PREFIX)
+const tab = remoteFilesTab(props)
+const coords = parseRemoteAddress(tab?.contentId || tab?.navigation?.address, REMOTE_FILE_PREFIX)
 const hostId = coords?.hostId || ''
 const path = coords?.path || ''
 const [state, setState] = useState({ status: 'loading' })
@@ -3992,8 +3981,9 @@ const [settingsOpen, setSettingsOpen] = useState(false)
 const [stopConfirmOpen, setStopConfirmOpen] = useState(false)
 const [tick, setTick] = useState(0)
 const visible = useVisibility()
-const editIdRef = useRef('')
-const sessionAddress = hostId && path ? remoteFileAddress(hostId, path) : ''
+const sessionAddress = fileSessionKey(tab)
+const session = useMemo(() => ({ closed: false, revision: 0, busy: false }), [sessionAddress])
+const [activeSession, setActiveSession] = useState(session)
 
 useEffect(() => {
 ensureFilesCloseHandler()
@@ -4008,7 +3998,7 @@ let alive = true
 setState({ status: 'loading' })
 void api('GET', `/ssh-remote/files/preview?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}&maxBytes=${REMOTE_FILE_LIMIT}`)
 .then((data) => {
-if (!alive) return
+if (!alive || session.closed) return
 const statFields = previewToolbarStat(data)
 setState({
 status: 'ready',
@@ -4021,83 +4011,99 @@ mtime: statFields.mtime
 })
 })
 .catch((failure) => {
-if (!alive) return
+if (!alive || session.closed) return
 if (failure.code === 'file-is-directory') setState({ status: 'directory' })
 else setState({ status: 'failed', error: fileFailureText(failure), code: failure.code || '' })
 })
 return () => { alive = false }
-}, [hostId, path, tick])
+}, [hostId, path, tick, session])
 
 useEffect(() => {
+setHostKind('')
 if (!hostId) return undefined
 let alive = true
 void api('GET', '/ssh-remote/hosts')
 .then((data) => {
-if (!alive) return
+if (!alive || session.closed) return
 const row = (data.hosts || []).find((candidate) => String(candidate.id) === hostId)
 setHostKind(String(row?.kind || ''))
 })
 .catch(() => {
 })
 return () => { alive = false }
-}, [hostId])
+}, [hostId, session])
 
 useEffect(() => {
-editIdRef.current = ''
+session.closed = false
+setActiveSession(session)
+session.close = () => {
+if (session.closed) return false
+session.closed = true
+if (activeFileEdits.get(sessionAddress) === session) activeFileEdits.delete(sessionAddress)
+stopRemoteEdit(session.editId)
+return Boolean(session.editId)
+}
+if (hostId && path) activeFileEdits.set(sessionAddress, session)
+setBusy(false)
+setSettingsOpen(false)
 setEdit(null)
 setStatus(null)
 setActionError(null)
 setStopConfirmOpen(false)
-return () => {
-const editId = editIdRef.current
-editIdRef.current = ''
-if (!editId) return
-if (sessionAddress) activeFileEdits.delete(sessionAddress)
-void api('POST', '/ssh-remote/files/stop-edit', { editId }).catch(() => {})
+return () => { session.close() }
+}, [session])
+
+const beginAction = () => {
+if (session.closed || session.busy || session.editId !== edit?.editId) return false
+session.busy = true
+session.revision++
+setBusy(true)
+setActionError(null)
+return true
 }
-}, [sessionAddress])
+const endAction = () => {
+session.busy = false
+if (!session.closed) setBusy(false)
+}
+
+const loadEditStatus = async (editId) => {
+if (session.read) await session.read.catch(() => {})
+if (session.closed || session.editId !== editId) return null
+try {
+session.read = api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(editId)}`)
+return await session.read
+} finally {
+session.read = null
+}
+}
+const refreshStatus = async () => {
+if (session.closed || session.busy || session.read || !edit || session.editId !== edit.editId) return
+const revision = session.revision
+const current = () => !session.closed && revision === session.revision
+try {
+const data = await loadEditStatus(edit.editId)
+if (current()) setStatus(data)
+} catch (failure) {
+if (current()) setStatus((prev) => prev?.state === 'conflict' ? prev : { ...(prev || {}), state: 'error', message: failure.message })
+}
+}
 
 useEffect(() => {
 if (!edit || !visible) return undefined
-let alive = true
-const poll = async () => {
-try {
-const data = await api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(edit.editId)}`)
-if (alive) setStatus(data)
-} catch (failure) {
-if (alive) setStatus((prev) => ({ ...(prev || {}), state: 'error', message: failure.message }))
-}
-}
+const poll = refreshStatus
 void poll()
 const timer = setInterval(() => {
 void poll().catch((error) => pollFailure(error, 'files'))
 }, REMOTE_EDIT_POLL_MS)
-return () => { alive = false; clearInterval(timer) }
-}, [edit, visible])
-
-const loadEditStatus = async (editId) => {
-try {
-return await api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(editId)}`)
-} catch {
-return null
-}
-}
+return () => { session.revision++; clearInterval(timer) }
+}, [edit, visible, session])
 
 const openEditor = async () => {
-if (busy) return
-if (edit) {
-try {
-const data = await api('GET', `/ssh-remote/files/edit-status?editId=${encodeURIComponent(edit.editId)}`)
-setStatus(data)
-} catch {
-}
-return
-}
-if (hostKind !== 'ssh') return
-setBusy(true)
-setActionError(null)
+if (edit) return refreshStatus()
+if (hostKind !== 'ssh' || !beginAction()) return
 try {
 const data = await api('POST', '/ssh-remote/files/open-local', { hostId, path })
+if (session.closed) return stopRemoteEdit(data.editId)
 const record = {
 editId: data.editId,
 editor: data.editor || {},
@@ -4106,7 +4112,7 @@ name: remotePathBase(data.localPath || path),
 baseline: data.baseline || {}
 }
 setEdit(record)
-editIdRef.current = String(data.editId || '')
+session.editId = data.editId
 setStatus({
 state: 'clean',
 message: '',
@@ -4115,23 +4121,22 @@ remoteMtimeMs: data.mtime ?? null,
 baseline: data.baseline || {},
 conflict: null
 })
-if (sessionAddress) activeFileEdits.set(sessionAddress, data.editId)
 ensureFilesCloseHandler()
 showFilesNotice(t('editor.notice.opened', { name: record.editor.name || t('editor.localEditorFallback') }))
 } catch (failure) {
+if (session.closed) return
 setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
 } finally {
-setBusy(false)
+endAction()
 }
 }
 
 const saveToRemote = async (force) => {
-if (!edit || busy) return
+if (!edit || !beginAction()) return
 const editId = edit.editId
-setBusy(true)
-setActionError(null)
 try {
 const data = await api('POST', '/ssh-remote/files/upload', { editId, force: force === true })
+if (session.closed) return
 setStatus((prev) => ({
 ...(prev || {}),
 state: data.state || 'saved',
@@ -4145,7 +4150,8 @@ remoteMtimeMs: data.remoteMtimeMs ?? prev?.remoteMtimeMs ?? null,
 conflict: null
 }))
 } catch (failure) {
-const latest = await loadEditStatus(editId)
+const latest = await loadEditStatus(editId).catch(() => null)
+if (session.closed) return
 if (latest) {
 setStatus(latest)
 } else if (failure.code === 'file-remote-changed') {
@@ -4175,42 +4181,41 @@ hintEn: ''
 }
 if (!latest) setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
 } finally {
-setBusy(false)
+endAction()
 }
 }
 
 const discardLocal = async () => {
-if (!edit || busy) return
+if (!edit || !beginAction()) return
 const editId = edit.editId
-setBusy(true)
-setActionError(null)
 try {
 const data = await api('POST', '/ssh-remote/files/discard-local', { editId })
+if (session.closed) return
 setStatus(data)
 showFilesNotice(t('editor.notice.discarded'))
 } catch (failure) {
-const latest = await loadEditStatus(editId)
+const latest = await loadEditStatus(editId).catch(() => null)
+if (session.closed) return
 if (latest) setStatus(latest)
 else setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
 } finally {
-setBusy(false)
+endAction()
 }
 }
 
 const stopEditing = async () => {
-if (!edit || busy) return
+if (!edit || !beginAction()) return
 const editId = edit.editId
-editIdRef.current = ''
-setBusy(true)
+session.editId = undefined
 try {
 await api('POST', '/ssh-remote/files/stop-edit', { editId })
 } catch {
 }
-if (sessionAddress) activeFileEdits.delete(sessionAddress)
+if (session.closed) return
 setEdit(null)
 setStatus(null)
 setActionError(null)
-setBusy(false)
+endAction()
 showFilesNotice(t('editor.notice.stopped'))
 }
 
@@ -4229,16 +4234,20 @@ setTick((value) => value + 1)
 }
 
 const download = async () => {
-if (busy) return
-setBusy(true)
-setActionError(null)
+if (!beginAction()) return
 try {
 await downloadRemoteFile(hostId, path, remotePathBase(path))
 } catch (failure) {
+if (session.closed) return
 setActionError({ message: fileFailureText(failure), detail: localizedHint(failure), code: failure.code || '' })
 } finally {
-setBusy(false)
+endAction()
 }
+}
+
+if (session !== activeSession) {
+return h('div', { className: 'dsh-ssh-file-preview' },
+h('p', { className: 'dsh-ssh-files-note' }, t('files.loading')))
 }
 
 const editBlock = (() => {
@@ -4399,11 +4408,6 @@ let filesTabTimer = 0
 let tabAttempts = 0
 let filesProvideWarned = false
 
-/**
-* Registers the two real tab types, their four slot injections and the
-* REMOTE_FILE_KIND close handler, then flips `remoteFilesTabReady`.
-* Returns the uninstall closure (called by installFilesClient).
-*/
 function registerFilesTabs(ctx) {
 filesTabsDisposed = false
 filesTabTimer = 0
@@ -4506,12 +4510,6 @@ attempt()
 return uninstall
 }
 
-/**
-* Optional `sshRemoteFiles` client service, the same shape the split terminal
-* package exposes for its own surface: other packages can open the files view
-* or reuse the address codec without importing this bundle. A missing
-* `ctx.provide` only warns once -- the tabs keep working.
-*/
 function provideFilesService(ctx) {
 if (typeof ctx?.provide !== 'function') {
 if (!filesProvideWarned) {
@@ -4540,7 +4538,6 @@ try { dispose() } catch { /* already disposed */ }
 }
 }
 
-/** One install step, returning the closure that undoes it. */
 function installFilesClient(ctx) {
 runtimeCtx = ctx
 const disposers = []

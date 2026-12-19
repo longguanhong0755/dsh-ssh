@@ -2,8 +2,7 @@
     // ── files-only locale ──────────────────────────────────────────────────
     // The split package owns its dictionary: it never reads the aggregate
     // client's DICT. The language choice is still the user's existing one, so
-    // this part reads the SAME localStorage key and applies the same
-    // `navigator.language` fallback as the aggregate client (10/11/12-i18n-*).
+    // follow the aggregate preference order: override, live host, browser.
     //
     // The dictionary variable MUST stay named `DICT`: S4's copied 83/84 parts
     // extend it at their top with `Object.assign(DICT.zh, {…})` /
@@ -29,6 +28,7 @@
         'common.copied': '已复制',
         'common.retry': '重试',
         'common.unknownError': '未知错误',
+        'common.errorCode': '错误码：{code}',
         'common.justNow': '刚刚',
         'common.minutesAgo': '{count} 分钟前',
         'common.hoursAgo': '{count} 小时前',
@@ -45,6 +45,7 @@
         'common.copied': 'Copied',
         'common.retry': 'Retry',
         'common.unknownError': 'Unknown error',
+        'common.errorCode': 'Error code: {code}',
         'common.justNow': 'Just now',
         'common.minutesAgo': '{count} min ago',
         'common.hoursAgo': '{count} hr ago',
@@ -54,15 +55,26 @@
       }
     }
 
-    function readLang() {
+    function savedLang() {
       try {
         const saved = window.localStorage.getItem(LANG_KEY)
         if (saved === 'zh' || saved === 'en') return saved
-      } catch {
-        // localStorage can be unavailable (sandboxed frame): use the navigator
-      }
-      return String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+      } catch { /* storage unavailable */ }
+      return ''
     }
+    // Read the preference on every lookup instead of caching it at module
+    // load: the aggregate UI writes this key when the user picks a language
+    // (without reloading the page), so a cached value goes stale as soon as
+    // the preference is changed or cleared and the host language switches.
+    function readLang() {
+      const saved = savedLang()
+      if (saved) return saved
+      let tag
+      try { tag = document.documentElement?.lang } catch { /* no readable host */ }
+      if (typeof tag !== 'string' || !tag.trim()) tag = typeof navigator === 'undefined' ? '' : navigator.language
+      return String(tag || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    }
+    function isEnglishUi() { return readLang() === 'en' }
 
     let LANG = readLang()
 
@@ -83,4 +95,10 @@
         }
       }
       return text
+    }
+    // Keep t() in sync with the aggregate and refresh the host language on lookup.
+    const tLookup = t
+    t = (key, vars) => {
+      LANG = readLang()
+      return tLookup(key, vars)
     }

@@ -10,22 +10,20 @@
     const FILES_REQUEST_TIMEOUT_MS = 15000
 
     function filesHintText(data) {
-      const zh = !String(document?.documentElement?.lang || '').toLowerCase().startsWith('en')
-      const value = zh && typeof data?.hint === 'string' ? data.hint : data?.hintEn
-      return typeof value === 'string' ? value : ''
+      const zh = typeof data?.hint === 'string' ? data.hint : ''
+      const en = typeof data?.hintEn === 'string' ? data.hintEn : ''
+      return isEnglishUi() ? en || zh : zh || en
     }
 
-    /**
-     * Files requests bypass the aggregate `api()` helper: a 15 s long poll must
-     * not be aborted by that helper's own 15 s AbortController. Everything else
-     * matches its error shape (`code`/`status`/`reason`/`hint`/`retryable`) and
-     * it also throws when the envelope says `ok === false`.
-     *
-     * S4 seam: the copied 83-transfers.js / 84-remote-files.js parts call the
-     * aggregate helper as `api(method, path, body)`. `filesFetchJson` already has
-     * that exact call shape, so S4 only needs a one-line alias in its shard
-     * (`const api = filesFetchJson`) instead of editing every call site.
-     */
+    // Files requests bypass the aggregate `api()` helper: a 15 s long poll must
+    // not be aborted by that helper's own 15 s AbortController. Everything else
+    // matches its error shape (`code`/`status`/`reason`/`hint`/`retryable`) and
+    // it also throws when the envelope says `ok === false`.
+    //
+    // S4 seam: the copied 83-transfers.js / 84-remote-files.js parts call the
+    // aggregate helper as `api(method, path, body)`. `filesFetchJson` already has
+    // that exact call shape, so S4 only needs a one-line alias in its shard
+    // (`const api = filesFetchJson`) instead of editing every call site.
     async function filesFetchJson(method, path, body, options = {}) {
       const controller = new AbortController()
       const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : FILES_REQUEST_TIMEOUT_MS
@@ -65,4 +63,3 @@
     // fourth parameter is optional options), so this one-line alias keeps every
     // copied call site verbatim instead of rewriting them to a different name.
     const api = filesFetchJson
-

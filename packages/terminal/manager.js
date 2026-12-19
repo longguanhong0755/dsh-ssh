@@ -4,8 +4,8 @@
 // one remote PTY per session, a headless xterm shadow for snapshots, and a
 // bounded byte ring the client pulls with a byte cursor. Behaviour is kept 1:1
 // — session model, ring (`buffer/bufferBytes/cursor/oldestCursor`), shadow
-// terminal + serialize addon, snapshot cache, long-poll reads, input queue,
-// blip recovery, idle reaping and the Chinese error copy — with a single
+// terminal + serialize addon, snapshot cache, long-poll reads, blip recovery,
+// idle reaping and the Chinese error copy — with a single
 // difference: the transport seam.
 //
 // The legacy manager took `{ pool, store }` and reached into the SSH pool
@@ -46,9 +46,13 @@
 // Blips: when the channel closes without a remote exit and the user did not
 // close the tab, the session stays `live` with `reconnecting: true`, keeps its
 // ring and screen, and the manager re-opens the PTY for the same session with
-// the recorded geometry. Input typed meanwhile is queued (bounded) and flushed
-// after the reconnect; after `reconnectDelays.length` failed attempts the
-// session becomes `dead`. A remote exit, a user close or dispose never retries.
+// the recorded geometry. Input is never cached across a blip: while the
+// replacement channel is being opened `input()` rejects with `terminal-offline`,
+// and a write that throws has an unknown outcome, so its bytes are neither
+// retried nor replayed on the new shell. After `reconnectDelays.length` failed
+// attempts the session becomes `dead` with a `lost: true` tombstone (the remote
+// process did not exit; the transport never came back). A remote exit, a user
+// close or dispose never retries.
 //
 // Retention: raw output is capped at 256 KiB per session; 8 live+dead sessions
 // per device; a live session idle for 30 min (no read/input/resize) becomes
@@ -85,7 +89,11 @@ export const TERMINAL_LIMITS = Object.freeze({
   closedTtlMs: 5 * 60 * 1000,
   bufferBytes: 256 * 1024,
   readBytes: 64 * 1024,
-  inputBytes: 64 * 1024,
+  // One input batch is one request and one synchronous PTY write. The limit
+  // matches the client's input backlog so a batch is never split into slices
+  // that a channel generation change could cut down to a prefix. The base64
+  // JSON body for 128 KiB is ~171 KiB, far below the 1 MiB HTTP body cap.
+  inputBytes: 128 * 1024,
   chunkBytes: 16 * 1024,
   waitMs: 15000,
   maxWaitMs: 15000,
@@ -220,14 +228,26 @@ function reconnectInfo(session) {
   return session.reconnecting ? { reconnecting: true } : {}
 }
 
+/**
+ * A dead session whose channel was lost without a remote exit and could not be
+ * re-opened carries `lost: true`. Its snapshot and ring stay readable so the
+ * screen the user had before the drop is not thrown away.
+ */
+function lostInfo(session) {
+  return session.state === 'dead' && session.lost === true ? { lost: true } : {}
+}
+
 function emptyResult(session, cursor) {
   return {
     cursor: normalizeCursor(cursor, session),
     data: [],
     state: session.state,
     title: session.title,
+    channelGeneration: session.channelGeneration,
+    inputBytes: session.inputBytes,
     ...exitInfo(session),
-    ...reconnectInfo(session)
+    ...reconnectInfo(session),
+    ...lostInfo(session)
   }
 }
 
@@ -387,6 +407,9 @@ export class TerminalManager {
       cols: geometry.cols,
       rows: geometry.rows,
       term: TERMINAL_TERM,
+      // Advertised per-request input ceiling: the client slices larger text
+      // into batches of at most this many UTF-8 bytes (0.7.0).
+      inputBytes: this.limits.inputBytes,
       state: 'live',
       exitSeen: false,
       exitCode: null,
@@ -410,9 +433,13 @@ export class TerminalManager {
       reconnectAttempts: 0,
       reconnectTimer: null,
       reconnectGeneration: 0,
-      // Input typed while the channel is being replaced; flushed on success.
-      pendingInput: [],
-      pendingInputBytes: 0,
+      // The generation of the PTY channel itself: bumped only when a
+      // replacement channel is actually attached. `reconnectGeneration` above
+      // is a retry-attempt validity token and must not be used for input.
+      channelGeneration: 1,
+      // Set when the session dies because the channel was lost and recovery
+      // failed (the remote process never reported an exit).
+      lost: false,
       closing: false
     }
     this.sessions.set(session.id, session)
@@ -428,6 +455,8 @@ export class TerminalManager {
       rows: session.rows,
       state: session.state,
       cursor: snapshot.cursor,
+      channelGeneration: session.channelGeneration,
+      inputBytes: session.inputBytes,
       snapshot: { base64: snapshot.base64 }
     }
   }
@@ -476,9 +505,28 @@ export class TerminalManager {
   }
 
   /** Write base64 input into the remote PTY. Never echoed into the shadow screen. */
-  input(id, data) {
+  input(id, data, options = {}) {
     const session = this.session(id)
     if (session.state !== 'live') throw terminalError('terminal-closed', closedMessage(session.state))
+    // A dropped channel keeps the session live while it is being replaced, but
+    // keystrokes typed for the old shell are never buffered or replayed into
+    // the replacement one: reject them until the new channel is attached.
+    if (session.reconnecting) {
+      throw terminalError('terminal-offline', '终端连接已断开，正在重新连接，请稍后再输入')
+    }
+    // A caller that knows which channel it typed for pins the write to that
+    // channel: once the PTY has been replaced, bytes for the old shell are
+    // refused instead of leaking into the replacement one. Absent means an
+    // older client and keeps the previous behaviour.
+    const generation = options && typeof options === 'object' ? options.channelGeneration : undefined
+    if (generation !== undefined) {
+      if (typeof generation !== 'number' || !Number.isInteger(generation) || generation < 1) {
+        throw terminalError('terminal-offline', '终端通道代次无效，请重试')
+      }
+      if (generation !== session.channelGeneration) {
+        throw terminalError('terminal-offline', '终端已重连，请重试本次输入')
+      }
+    }
     if (typeof data !== 'string') throw new Error('data 必须是 base64 字符串')
     const buffer = Buffer.from(data, 'base64')
     if (buffer.length > this.limits.inputBytes) {
@@ -486,31 +534,17 @@ export class TerminalManager {
     }
     if (buffer.length === 0) return { id: session.id, bytes: 0 }
     this.touch(session)
-    // A blip keeps the session live: queue the keystrokes instead of dropping
-    // them, then flush in order once the replacement channel is up (S.6: no
-    // lost input). The backlog is bounded by the single-input limit.
-    if (session.reconnecting) {
-      this.queueInput(session, buffer)
-      return { id: session.id, bytes: buffer.length }
-    }
     try {
       session.channel.stream.write(buffer)
     } catch (error) {
-      // The channel can die between the state check and the write; keep the
-      // bytes and start a reconnect instead of failing the keystroke.
+      // The write outcome is unknown: the bytes may or may not have reached
+      // the PTY. Never cache or replay them on the replacement channel; start
+      // recovering the session and fail this write with `terminal-offline`.
       session.errorText = maskText(this.redact, errorText(error))
-      if (!this.beginReconnect(session)) throw offlineError(error, this.redact)
-      this.queueInput(session, buffer)
+      if (!this.beginReconnect(session)) this.failReconnect(session)
+      throw offlineError(error, this.redact)
     }
     return { id: session.id, bytes: buffer.length }
-  }
-
-  queueInput(session, buffer) {
-    if (session.pendingInputBytes + buffer.length > this.limits.inputBytes) {
-      throw new Error(`终端重连中，最多缓存 ${Math.floor(this.limits.inputBytes / 1024)} KB 输入`)
-    }
-    session.pendingInput.push(buffer)
-    session.pendingInputBytes += buffer.length
   }
 
   /** Resize the remote PTY and the shadow screen together. */
@@ -618,16 +652,19 @@ export class TerminalManager {
         return false
       }
       session.channel = channel
+      // The replacement PTY is a different shell: every input pinned to the
+      // previous channel generation is now stale.
+      session.channelGeneration += 1
       session.reconnecting = false
       session.reconnectAttempts = 0
       session.reconnectTimer = null
       session.exitSeen = false
       session.exitCode = null
+      session.lost = false
       // Snapshots only depend on the screen bytes, which survived the blip.
       session.snapshotCache = null
       this.attach(session)
       this.log('info', `[ssh-remote] terminal reconnected id=${session.id} attempt=${attempt}`)
-      this.flushPendingInput(session)
       this.wake(session)
       return true
     } catch (error) {
@@ -664,8 +701,9 @@ export class TerminalManager {
     if (session.state !== 'live') return
     session.state = 'dead'
     session.exitCode = null
-    session.pendingInput = []
-    session.pendingInputBytes = 0
+    // The remote process never reported an exit: this tombstone is a lost
+    // transport, not a finished shell.
+    session.lost = !session.exitSeen
     this.touch(session)
     this.log('warn', `[ssh-remote] terminal reconnect failed id=${session.id}`)
     this.wake(session)
@@ -680,26 +718,6 @@ export class TerminalManager {
     session.reconnectGeneration += 1
     session.reconnecting = false
     session.reconnectAttempts = 0
-    session.pendingInput = []
-    session.pendingInputBytes = 0
-  }
-
-  /** Deliver queued keystrokes in order after a successful reconnect. */
-  flushPendingInput(session) {
-    const pending = session.pendingInput
-    const bytes = session.pendingInputBytes
-    session.pendingInput = []
-    session.pendingInputBytes = 0
-    if (pending.length === 0 || session.state !== 'live' || !session.channel) return
-    try {
-      session.channel.stream.write(Buffer.concat(pending))
-    } catch (error) {
-      session.errorText = maskText(this.redact, errorText(error))
-      if (this.beginReconnect(session)) {
-        session.pendingInput = pending
-        session.pendingInputBytes = bytes
-      }
-    }
   }
 
   /** Current screen as base64 ANSI text plus the byte cursor it represents. */
@@ -711,7 +729,10 @@ export class TerminalManager {
       cursor: snapshot.cursor,
       title: session.title,
       state: session.state,
-      ...reconnectInfo(session)
+      channelGeneration: session.channelGeneration,
+      inputBytes: session.inputBytes,
+      ...reconnectInfo(session),
+      ...lostInfo(session)
     }
   }
 
@@ -1017,8 +1038,11 @@ export class TerminalManager {
         data: [],
         state: session.state,
         title: session.title,
+        channelGeneration: session.channelGeneration,
+        inputBytes: session.inputBytes,
         ...exitInfo(session),
         ...reconnectInfo(session),
+        ...lostInfo(session),
         reset: { snapshot: snapshot.base64, cursor: snapshot.cursor }
       }
     }
@@ -1029,8 +1053,11 @@ export class TerminalManager {
         data: chunks.data,
         state: session.state,
         title: session.title,
+        channelGeneration: session.channelGeneration,
+        inputBytes: session.inputBytes,
         ...exitInfo(session),
-        ...reconnectInfo(session)
+        ...reconnectInfo(session),
+        ...lostInfo(session)
       }
     }
     if (session.state !== 'live') return emptyResult(session, from)
