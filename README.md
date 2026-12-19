@@ -100,7 +100,7 @@ SSH / WSL / Docker 三类统一入口，支持从 `~/.ssh/config` 导入。填�
 - **拆分包语言同步**：files、terminal 拆分包的界面语言和错误提示跟聚合插件一样，跟随 DSH 界面语言与插件自己的语言设置。
 - **本轮收尾**：切换期间其它生命周期动作返回 400「运行时正在切换，请稍后再试。」，重装排队；重装前只有三项独立事实都表明旧服务已停止才视为停止。这些检查和副作用现在都放进主机锁内，不再有「请求先写一条日志、随后任务才因 busy 失败」的窗口；两个携带同一重试范围的并发请求，第二个先返回 202，随后在任务里以既有「重试范围已失效」失败。终端输入带通道代次，旧代次不会写进新 shell；SFTP 下载读流修了合法短读和乱序 EOF。设备详情在任务查询短暂失败时显示「查询重试中」提示，恢复后消失；把「未确认」显示为错误提示，重试按钮改为「重试失败和未确认的工作区」；转发面板按设备隔离迟到响应；拆分包语言每次读取当前值。完整说明见 CHANGELOG。
 - **界面用词和错误码统一**：界面里统一叫「工作区」（不再用「项目」），危险动作统一叫「删除设备」「删除工作区」；只有「移除文件夹」还叫「移除」（只从这次选择里去掉，不删磁盘）。真实连接失败和「需要处理」里的错误码统一显示成同一种小胶囊（chip）：里面就是机器码本身，太长时单行省略，悬停可看完整内容，读屏会读「错误码：…」；没有错误码的旧数据或普通文字错误不再硬凑一个码。
-- **发布门禁加了候选验证（尚未在云端运行）**：发布前必须先由手动触发的 Candidate 工作流在云端验证并产出一份归档，再由真实设备验收并按固定格式提交 13 份脱敏记录（`W.1`–`W.12` 与 8 小时 soak），发布工作流核对通过后只发布这份已验收的归档。规则见 [`docs/release.md`](docs/release.md)。**0.7.0 目前没有任何真机记录，这套流程也还没有在 GitHub Actions 上跑过。**
+- **发布门禁加了候选验证（0.7.0 是明确授权的唯一例外）**：发布前必须先由手动触发的 Candidate 工作流在云端验证并产出一份归档，再由真实设备验收并按固定格式提交 13 份脱敏记录（`W.1`–`W.12` 与 8 小时 soak），发布工作流核对通过后只发布这份已验收的归档。规则见 [`docs/release.md`](docs/release.md)。0.7.0 的首次 Candidate 运行（run `50500999050`，提交 `00261d6`）在 Ubuntu 的 Node 22/24 各因 2 个传输回执测试失败，原因是测试错误地假设删除后重建一定换文件标识（Linux 会复用）；测试已修复，但该提交没有重跑完整 Candidate。维护者明确授权 v0.7.0 作为唯一例外跳过真机证据门禁、直接从 tag 源码发布；它仍然没有任何真机记录。其他版本继续按原门禁执行。
 
 > **已写入代码、但尚未真机验收的**：重新安装远端服务会先暂存并校验 Node 与 dsh，再按上面说的顺序切换；失败只做一次受控回滚，状态无法确认时写入 `recovery-required` 并保留现场，需要人工检查。相关路径只在本地自动化测试里用假环境验证过，真实 SSH 主机上的重装、断网恢复和 8 小时长跑都还没有做。详见「限制」。
 
@@ -157,7 +157,7 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> `npm i -g @looooong/dsh-ssh` 装的是 `latest`，也就是 `0.6.0`（2026-12-12）。想装之前的预发布版本，才需要显式指定历史通道 `next`：
+> `npm i -g @looooong/dsh-ssh` 装的是 `latest`，也就是 `0.7.0`（2026-12-19）。想装之前的预发布版本，才需要显式指定历史通道 `next`：
 
 ```bash
 npm i -g @looooong/dsh-ssh@next
@@ -287,7 +287,7 @@ dsh-ssh-install --profile desktop
 不要手动删除 profile 下的 `.dsh-ssh-setup` 目录，也不要不带参数反复重跑。用同一条命令加 `--recover` 和相同的 `--profile`：安装中断用 `node bin/install.mjs --profile desktop --recover`（npm 安装用 `dsh-ssh-install --profile desktop --recover`），卸载中断用 `node bin/uninstall.mjs --profile desktop --recover`（或 `dsh-ssh-uninstall --profile desktop --recover`）。它只把上次中断的操作收尾或回滚，不会开始新的安装或卸载；恢复完再正常重跑即可。详见上文「安装」里的「中断了怎么办」。
 
 **0.7.0 发布了吗？现在能装到吗？**
-还没有。npm 上的 `latest` 仍是 `0.6.0`（2026-12-12），`next` 是更旧的 `0.6.0-next.6`；`0.7.0` 的版本号只写在仓库里，不能通过 npm 安装。0.7.0 也还没有做真机、8 小时长跑、云端流水线和真实 DSH 窗口验收，没有验收记录；发布前必须先完成这些并按新流程提交证据，详见 [docs/release.md](docs/release.md)。
+已经发布，可以从 npm 安装：2026-12-19 起 `latest` 指向 `0.7.0`，`next` 仍是更旧的 `0.6.0-next.6`。但 0.7.0 没有做真机、8 小时长跑或真实 DSH 窗口验收，也没有验收记录；它是在维护者明确授权下作为唯一例外跳过真机证据门禁发布的，详见 [docs/release.md](docs/release.md)。
 
 **`dsh-ssh-remote` 这个名字呢？**
 那是别人占用的 npm 包。这个项目的包名是 `@looooong/dsh-ssh`，插件 ID 与包名一致；从旧安装升级或卸载时，安装器会把旧 ID `dsh-ssh-remote` 的清单项和旧链接一起清掉，这一步和安装走同一笔可恢复的写入。
@@ -342,7 +342,7 @@ npm run e2e:fake  # 假 SSH/loopback 端到端（15 场景，不需要真机）
 
 三个容易漏的约定，脚本会拦：新增的错误码要 `npm run docs:errors` 同步到 `docs/errors.md`；新增的样式类要真的写进样式分片（`npm run styles` 双向检查，防止只改了引用没改选择器，也防死样式）；新增界面文案的中英文 key 必须成对，基础字典分片不要直接改（`test/i18n-parity.test.mjs` 与 `test/i18n-client-keys.test.mjs` 检查）。
 
-**候选验证与发布**：0.7.0 起，发布前要先在 GitHub Actions 手动触发 `Candidate` 工作流（`.github/workflows/candidate.yml`），对 main 上的候选提交跑完整验证并生成测试用的候选归档；真机验收完成后，把只含脱敏数字的 13 份记录（`W.1`–`W.12` 与 8 小时 soak）和 `index.json` 放进 `docs/acceptance/<候选提交>/`，单独提交一次（只能新增这 14 个文件），再用带证据提交的运行核对归档。`publish.yml` 在发布或暂存前会跑 `node scripts/candidate-check.mjs release`，校验标签、证据和那次成功的候选运行，最后只发布这份已验收的归档，不再现场打包。字段、最低观测次数与操作步骤见 [docs/release.md](docs/release.md) 和 [docs/release-automation.md](docs/release-automation.md)。这套流程目前只在本地代码里，尚未在云端运行过，0.7.0 也还没有任何证据。
+**候选验证与发布**：0.7.0 起，发布前要先在 GitHub Actions 手动触发 `Candidate` 工作流（`.github/workflows/candidate.yml`），对 main 上的候选提交跑完整验证并生成测试用的候选归档；真机验收完成后，把只含脱敏数字的 13 份记录（`W.1`–`W.12` 与 8 小时 soak）和 `index.json` 放进 `docs/acceptance/<候选提交>/`，单独提交一次（只能新增这 14 个文件），再用带证据提交的运行核对归档。`publish.yml` 在发布或暂存前会跑 `node scripts/candidate-check.mjs release`，校验标签、证据和那次成功的候选运行，最后只发布这份已验收的归档，不再现场打包。字段、最低观测次数与操作步骤见 [docs/release.md](docs/release.md) 和 [docs/release-automation.md](docs/release-automation.md)。这套流程在 0.7.0 的 Candidate run `50500999050` 上首次运行，Ubuntu 腿因两个测试可移植性问题失败，修复测试后没有重跑完整 Candidate；v0.7.0 是维护者明确授权的唯一例外，跳过真机证据门禁从 tag 源码发布（publish run `50505907733` 的 Ubuntu `npm run verify` 通过），并没有验收证据或成功的 Candidate。其他版本仍须按此流程执行，真机门禁没有被取消。
 
 ---
 

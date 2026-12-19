@@ -2,6 +2,8 @@
 
 本插件以 npm 包加 dsh bundle patch 的形式分发。发布前逐项打勾，任何一步失败就停下，不要带着已知红灯发版。发布动作只由 root 执行；子 agent 只准备材料、跑只读门禁。
 
+> **状态更新（2026-12-19）**：0.7.0 已发布到 npm `latest`，但它未经真机验收；维护者明确授权把 v0.7.0 作为唯一例外跳过真机证据门禁，发布工作流直接从 tag 源码发布。本文下方凡称 0.7.0「未发布」「未打 tag」「未在云端运行」或仍把 0.6.0 写成当前 `latest` 的句子，都是发布前写下的历史状态，已被本节表格第 `0.7.0` 行与本条更新取代。候选验证、真机证据与已验收归档的规则本身仍然有效，继续约束后续版本；0.7.0 没有任何真机记录，不是真机验收，也不是成功候选。
+
 ## 0. 版本与目标
 
 | 版本 | 阶段 | 发布目标 |
@@ -15,9 +17,9 @@
 | `0.6.0-next.5` | 未发布，npm 发布失败 | tag 已推；移除 `registry-url` 后仍在发布步骤失败，不能将该调整写成已证实修复 |
 | `0.6.0-next.6` | 预发布，已公开发布 | root 核对公开 registry：`next: 0.6.0-next.6`，`latest: 0.4.1`；公开包 `gitHead` 对应原不可变 tag `9f207f7`。direct run `47287972769` attempt 2 的 E403 与 stage run `47299577624` 成功记录保留；当时公开发布来源仍待核对，不能据此称 direct OIDC 已修复（**该结论只对 2026-12-04 时点成立；2026-12-12 直连 OIDC 已实测成功，见 §0.5**） |
 | `0.6.0` | 正式版，已公开发布 | **`latest` 已指向 `0.6.0`**（2026-12-12，tag `v0.6.0`，gitHead `a4e1823`，run `48929514573` 一次通过；`dist-tags` 现为 `latest: 0.6.0` / `next: 0.6.0-next.6`，`latest` 由 `0.4.1` 前移）。备注：真机断网恢复与 8h soak 未执行；拆分包真实 profile 激活未验收 |
-| `0.7.0` | 本地候选，未发布、未验收 | `package.json` 已改为 `0.7.0`，README 与 CHANGELOG 都写明未发布。第三轮（最新一轮）收尾后，最终完整 `verify` 已通过（`verify: all gates passed`），3458 tests / 3457 pass / 1 skip / 0 fail；npm 包 108 个文件，压缩后 1,128,296 B、解包 3,377,276 B（上限 1,310,720 / 3,407,872 B，未上调）。这只是本地自动化。npm 上 `latest` 仍为 `0.6.0`（2026-12-12）、`next` 仍为 `0.6.0-next.6`。未打 tag、未推、未发布。真机 `W.1`–`W.12` 与 8 小时 soak、`Candidate` 工作流和 `publish.yml` 新门禁的云端运行、真实 DSH 窗口人工验收、拆分包真实 profile 激活都未执行；`docs/acceptance/<候选提交>/` 不存在，一份证据也没有。门禁规则见 §10 |
+| `0.7.0` | 正式版，已公开发布；未经真机验收（维护者明确授权的唯一门禁例外） | **`latest` 已指向 `0.7.0`**（2026-12-19，tag `v0.7.0` → `0e0931a`，publish run `50505907733` success；`next` 仍为 `0.6.0-next.6`）。维护者明确授权把 v0.7.0 作为唯一例外跳过真机证据门禁，`publish.yml` 直接从 tag 源码发布；其他 tag 仍需已验收归档。本地与发布 job 的 Ubuntu `npm run verify` 均通过：3458 tests / 3457 pass / 1 skip / 0 fail。registry 实测 `gitHead=0e0931a8a399de8ba4fb44bcbc1ce223599dd1f3`，归档 108 个文件、1,128,057 B、解包 3,376,505 B，SHA-512/SHA-1 与下载字节一致。**0.7.0 没有任何真机记录（`docs/acceptance/<候选提交>/` 不存在）**；真实主机、8 小时 soak、真实 DSH 窗口人工验收、拆分包真实 profile 激活都未执行。云端 Candidate run `50500999050` 对 `00261d6` 运行失败（Ubuntu Node 22/24 各 2 个传输回执测试的 inode 复用假设），修复测试后的 `0e0931a` 没有重跑完整 Candidate；发布成功依靠明确授权的例外，不是候选通过或真机验收。门禁规则见 §10 |
 
-- **`0.7.0` 的当前事实（2026-12-18）**：仓库版本号是 `0.7.0`，当前是本地候选——改动只在工作树，没打 tag、没推 `main`、没发到 npm，也没做过任何验收。第三轮（最新一轮）收尾后，最终完整 `node scripts/verify.mjs` 已通过（`verify: all gates passed`）：**3458 tests / 3457 pass / 1 skip / 0 fail**；npm 包 **108 个文件，压缩后 1,128,296 B、解包 3,377,276 B**（上限 1,310,720 / 3,407,872 B，未上调）；产物 `lib/client.js` 894,820 B、`lib/client.xterm.js` 292,321 B，拆分包 files 190,886 B、terminal 366,762 B、client 1,233,303 B；vendor 40 个模块、750,316 B。`e2e:fake` 15/15 + 3 条文档化跳过。第二轮的数字（3336 tests、104 个文件、3,396,869 B 等）只作历史快照。这是本地自动化，不是真机或云端验收。§10 的候选工作流、候选归档和证据门禁只写进了仓库代码并通过本地测试，**从未在 GitHub Actions 运行**；0.7.0 现在走到 `release` 门禁必然失败，这是预期结果。
+- **`0.7.0` 的当前事实（2026-12-19 发布后）**：已发布到 npm `latest`，tag `v0.7.0` 指向 `0e0931a8a399de8ba4fb44bcbc1ce223599dd1f3`，[publish run `50505907733`](https://github.com/longguanhong0755/dsh-ssh/actions/runs/50505907733) 的 `publish v0.7.0` job 成功：`npm ci`、云端 Ubuntu `npm run verify`、tag/版本校验、`npm run pack:check`、dist-tag 推导均通过；`require the accepted archive` 与发布已验收归档两步按明确授权对 v0.7.0 跳过，实际执行 `npm publish --access public --tag latest` 从 tag 源码发布（OIDC，带 provenance）。registry 实测：`version=0.7.0`、`latest=0.7.0`、`next=0.6.0-next.6`、`gitHead=0e0931a...`、发布时间 `2026-12-19T15:41:54.423Z`；下载的 tarball 108 个文件、1,128,057 B、解包 3,376,505 B，`shasum=2d3569da77f58d6697cb11d4b28807e54bbd9781`、`integrity=sha512-qM0pgJEpcoasUcNP14ps+MBTwcbLCXo/O/elWbbZTVucmJUObSkt8JLHnqqgDa4gPzNnIXC9NaVwI2uR0K9SpA==`，与 registry 一致。发布前本地 `node scripts/verify.mjs` 通过（`verify: all gates passed`）：3458 tests / 3457 pass / 1 skip / 0 fail。**没有做真机验收，也没有任何 `docs/acceptance/<候选提交>/` 证据**。云端 Candidate run `50500999050` 对 `00261d6` 首次实际运行：Windows Node 22/24 与 macOS Node 22 通过，Ubuntu Node 22/24 各失败 2 个传输回执测试，package job 跳过；根因是测试假设删除后重建必换 inode，而 Linux 会复用。子 agent 只改测试，保留原断言并补真实重传/回执断言；修复在 `0e0931a`，未改产品代码、未放宽门禁。该提交没有重跑 Candidate 六腿；`v0.7.0` 的发布成功来自明确授权的例外，不代表候选通过或真机验收。后续版本仍按 §10。
 - **0.7.0 重新安装远端服务尚未真机验收**：暂存并校验便携 Node（按实际 Node 版本、平台与目标 dsh 的 `engines.node`）与 dsh、按记录切换、一次受控回滚以及 `recoverRuntime` 已写入 `lib/remote/upgrade.js` 并有本地自动化测试；重装前的停止确认、强制切换与生命周期动作的互斥也只在本地自动化验证过。真实 SSH 主机上的重装、30 秒断网恢复与 8 小时长跑仍未执行。切换成功后旧运行时目录 `.old-<随机后缀>` 保留在远端，不自动删除；记录为 `recovery-required` 时保留现场，不自动清理或重放，需要人工检查远端运行时和工作区配置。不要把这些本地测试当作真机验收（详见 README「限制」）。
 - `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。2026-12-04 root 最新核对的 npm 公开版本为 `0.0.0-stage`、`0.4.0`、`0.4.1`、`0.6.0-next.6`；dist-tags 为 `latest: 0.4.1`、`next: 0.6.0-next.6`（**2026-12-04 时点快照；2026-12-12 起 `latest` 已是 `0.6.0`，见 §0.5**）。
 - **iter/0.6.0 优化迭代（已随 `0.6.0` 正式版发布，2026-12-12；迭代期记录时点 2026-12-08）**：`0.6.0-next.6` 之后的 Wave 1–7e 性能/稳定性/安全/门禁改动已并入 `0.6.0` 正式版，`package.json` 版本为 `0.6.0`，CHANGELOG 顶部段已改成 `0.6.0（正式版，2026-12-12）`；详见 CHANGELOG 与 `analysis/optimize/reports/`。**Wave 4 含两处对外行为变化，发布说明必须写**：① Host 归属围栏（SEC-10）——用自定义域名/反向代理访问面板的部署升级后读写都会 403，需显式声明受信任域名（见 §8 升级注意）；② 终端 xterm vendor 改为按需分块，旧壳降级路径与真机 Network 200 尚未验收（BACKLOG）。**Wave 5B 是对外修复波**：修复分块热重载重复执行、构建/verify 原子性、拆分包 carrier 写守卫用例、split Web 模式 `connection` 注入、files 关闭态失败二次抛错、`file-missing` 误伤与 SEC-08 fallback 等，不新增路由/字段/错误码，发布说明只需在「已知限制」里补 Wave 5 新增项（BACKLOG B-58…B-66）。**Wave 6 也是对外体验修复波**：终端引擎分块加载加 20 s 有界超时、失败 tab 由页面级通知自动恢复、重试真正重发，`terminal.engineHint` 中英文案改正；不新增路由/字段/错误码，发布说明只需把「已知限制」里 B-58 换成残余 B-59（HMR/首屏首次加载失败仍需刷新）。**Wave 7/7d 含对外行为变化，发布说明必须写**：真实 DSH 下设计系统控件判据修正（插件恢复宿主控件观感、不再每页打降级警告）；插件语言默认跟随 DSH 界面语言（设置页新增「语言」栏）；写操作失败回滚内存、并发写失败不再覆盖已成功写入；Host 与拆分包日志/错误体脱敏、files 的 `/remote/*`、`/local/*` 失败体冻结为与单体同形的 6 字段；旧壳分块请求级超时、终端/文件 tab 注册有界重试、终端轮询可见性恢复等体验修复。已知限制补 B-67…B-72（B-65 关闭）。
@@ -40,22 +42,22 @@
 
 ## 0.5 自动发布现状（2026-12-12 实测）
 
-**截至 2026-12-12 `0.6.0` 发布时，发布走 GitHub Actions `publish.yml` 的直连 OIDC 自动发布，已实战验证可用（当时流程）。** 推一个 `vX.Y.Z` tag 就会自动跑门禁并 `npm publish`，不需要本机 npm 密码，也不需要人工审批。**0.7.0 起在这条路上加了候选验证与证据门禁（见本节末条与 §10，尚未在云端实际运行）**。逐步清单见 [`docs/release-automation.md`](release-automation.md)。
+**截至 2026-12-12 `0.6.0` 发布时，发布走 GitHub Actions `publish.yml` 的直连 OIDC 自动发布，已实战验证可用（当时流程）。** 推一个 `vX.Y.Z` tag 就会自动跑门禁并 `npm publish`，不需要本机 npm 密码，也不需要人工审批。**0.7.0 起在这条路上加了候选验证与证据门禁（规则见本节末条与 §10）；2026-12-19 的 v0.7.0 是维护者明确授权的唯一例外，直接从 tag 源码发布，见本节表格与 §0 的状态更新**。逐步清单见 [`docs/release-automation.md`](release-automation.md)。
 
 - **`0.6.0` 那次的确切结果（2026-12-12）**：tag `v0.6.0` 指向提交 `a4e1823`；[run `48929514573`](https://github.com/longguanhong0755/dsh-ssh/actions/runs/48929514573) 的 job `publish v0.6.0` 全部步骤 success，其中第 9 步 `dist-tag follows the version` 与第 10 步 `Run npm publish --access public --tag "$DIST_TAG"` 都 success。npm 日志关键行：`Publishing to https://registry.npmjs.org/ with tag latest and public access`、`Signed provenance statement with source and build information from GitHub Actions`、`+ @looooong/dsh-ssh@0.6.0`、`total files: 102`。
 - **`dist-tags` 前后对比**：发布前 `latest: 0.4.1` / `next: 0.6.0-next.6` → 发布后 `latest: 0.6.0` / `next: 0.6.0-next.6`。`0.6.0` 版本记录 `gitHead = a4e18231149bf2595a97ab40cb77d88f78a0bf56`（即 `a4e1823`）、`_npmUser = GitHub Actions`、`time['0.6.0'] = 2026-12-12T04:18:40.299Z`。
 - **「直连 OIDC 不可用」是过时结论**：2026-12-04 next.6 那次的 `E403 OIDC permission denied` 是当时的状态，不是当前结论。2026-12-12 直连 OIDC 一次通过，不要再把直连 OIDC 写成「不可用/待核对/未来不可用」。
 - **第一次尝试失败与 OIDC 无关**：run `48928148721`（tag `v0.6.0` 指向提交 `9bd6e6c`）在 `Run npm run verify` 步骤失败——Ubuntu / Node 24 腿的 `transfer/list filters by host and masks a snapshot failure` 失败，原因是脱敏漏掉了本机 POSIX 临时目录 `/tmp/...`。已修（提交 `91e9755`），重打 tag 后第二次 run `48929514573` 一次通过。教训：**tag 必须打在 verify 全绿的提交上**，CI 的 Linux 腿会抓到 Windows 上抓不到的脱敏缺口。
 - **本机没有 npm 凭据**：`npm whoami` 返回 E401，所以本机不能直接 `npm publish`；发布只能走 GitHub Actions 工作流——这是当前唯一可行路径，且已证明可用。
-- **0.7.0 起推 tag 前多一道候选门禁**：tag 指向的提交必须先有一次成功的 `Candidate` 运行（产出候选归档，供真机测试），并在它之后有一个只新增 `docs/acceptance/<候选提交>/` 下 14 个文件的证据提交推到 `origin/main`；`publish.yml` 的 stage 与 publish 都会先运行 `node scripts/candidate-check.mjs release`。这一节和下面 §5 的 2026-12-12 结果只属于 `v0.6.0` 那次（当时没有候选门禁）；新门禁从未在云端运行过，规则见 §10。
+- **0.7.0 起推 tag 前多一道候选门禁**：tag 指向的提交必须先有一次成功的 `Candidate` 运行（产出候选归档，供真机测试），并在它之后有一个只新增 `docs/acceptance/<候选提交>/` 下 14 个文件的证据提交推到 `origin/main`；`publish.yml` 的 stage 与 publish 都会先运行 `node scripts/candidate-check.mjs release`。这一节和下面 §5 的 2026-12-12 结果只属于 `v0.6.0` 那次（当时没有候选门禁）。新门禁在 2026-12-19 对 `00261d6` 的 Candidate run `50500999050` 首次实际运行，但该次因 Ubuntu 回执测试失败、没有成功候选或归档；v0.7.0 随后由维护者明确授权为唯一例外，从 tag 源码直接发布（run `50505907733`），没有重跑完整 Candidate。规则本身仍适用于后续版本，见 §10。
 
 ## 1. 准备
 
 - 工作树干净：`git status --short` 无输出（`lib/client.js` 允许是 `npm run build:client` 产生的重建提交）。
 - `CHANGELOG.md` 顶部是本次要发的版本段，日期、条目齐全，没有「待补」；迭代期的「未发布」段要先改成具体版本段（或并入新版本段），不能带着「未发布」标题发版。
-- `README.md` 与 `README.en.md` 的版本状态描述与实际一致：**发布成功前不许写成「已发布」**。0.7.0 当前写的是「仓库代码版本 `0.7.0`，未发布未验收；npm `latest` 仍是 `0.6.0`（2026-12-12），`next` 仍是 `0.6.0-next.6`」；以后发预发布要写明走 `next` 频道、`latest` 仍指向上一个正式版，发正式版成功后再改。截图路径都存在。
+- `README.md` 与 `README.en.md` 的版本状态描述与实际一致：**发布成功前不许写成「已发布」**。0.7.0 发布成功后，仓库 `main` 的 README 已改为「`latest` 是 `0.7.0`（2026-12-19），未经真机验收，维护者明确授权作为唯一例外跳过证据门禁」；npm 上已发布的不可变 tarball 内随包文档写于发布前，仍含「Candidate 尚未在云端运行」的旧句，以仓库 `main` 和 registry 元数据为准。以后发预发布要写明走 `next` 频道、`latest` 仍指向上一个正式版，发正式版成功后再改。截图路径都存在。
 - **0.7.0 起准备候选时**：只改 `package.json` 的 `version`；`CHANGELOG.md` 写清新版本段、验证了什么，以及仍未验证或未落盘的项目（不能把未完成的功能写成已完成）；改了客户端源码先 `npm run build:client` 并 `node --check lib/client.js`；本地跑 `npm run verify` 与 `npm run pack:check`，把**当次**数字记下来。提交前 `lib/client.js` 等产物必须与源码一致，不能带着过期产物当候选提交。
-- 候选提交（全部要发布的源码与文档）推到 `main` 后，按 §10 触发 `Candidate`、在真机上完成验收并在之后单独提交证据；**没有成功候选运行、没有证据提交之前不要打 tag**。
+- 候选提交（全部要发布的源码与文档）推到 `main` 后，按 §10 触发 `Candidate`、在真机上完成验收并在之后单独提交证据；**没有成功候选运行、没有证据提交之前不要打 tag**。v0.7.0 是维护者明确授权的唯一例外（见 §0 状态更新），该例外不适用于后续版本。
 - **升级注意必须检查**（0.6.0 W4 起，Wave 5B 起口径更严格）：用自定义域名/反向代理访问 DSH 面板的用户，升级后插件读写会因 Host 归属围栏返回 403；发布说明要写清修复方式——**用户配置来源只有两个**：环境变量 `DSH_SSH_TRUSTED_HOSTS`（逗号分隔裸 `host` 或 `host:port`）或 `dsh web --trusted-host <域名>`（两者每请求合并；插件选项 `trustedHosts` 只是程序化集成/测试入口，`apply(ctx)` 不接收插件配置，**不是用户配置来源**）。拆分插件包的 Web 模式自 Wave 5B 起也会接入宿主 `connection`，因此 `dsh web --trusted-host` 与 `DSH_SSH_TRUSTED_HOSTS` 对 split 路由同样生效。`127.0.0.1`/`localhost`/IP 字面量与桌面 App 不受影响。
 - `docs/errors.md` 与 `lib/errors.js` 一致（`npm run verify` 会重生成并比对）。
 - 每个界面样式类都有对应规则（`npm run styles`）。
@@ -202,9 +204,9 @@ npm run e2e:bridge -- --host <host-a> --cancel
 
 ---
 
-## 10. 0.7.0 候选验收与发布门禁（已落盘，尚未实际运行）
+## 10. 0.7.0 候选验收与发布门禁（规则仍有效；0.7.0 发布事实见 §0 状态更新）
 
-**现状**：`.github/workflows/candidate.yml`、`scripts/candidate-check.mjs` 与 `.github/workflows/publish.yml` 的新门禁已经写进仓库并有本地测试，但**从未在 GitHub Actions 跑过**。`0.7.0` 没有候选归档、没有证据提交、没有成功的候选运行；现在推 `v0.7.0` 会在 `release` 门禁失败，这是预期结果。规则以本节与代码为准，代码更具体时以代码为准。
+**现状（2026-12-19 发布后）**：`.github/workflows/candidate.yml`、`scripts/candidate-check.mjs` 与 `.github/workflows/publish.yml` 的新门禁已经写进仓库并有本地测试。Candidate 工作流在 `50500999050` 首次实际运行，因 Ubuntu 两个回执测试的 inode 复用假设失败，没有产出成功候选或归档；测试在 `0e0931a` 修复后没有重跑完整 Candidate。维护者明确授权 v0.7.0 为唯一例外，`publish.yml` 对 `v0.7.0` 跳过真机证据门禁与 accepted archive 发布，直接从 tag 源码发布，publish run `50505907733` 成功。`0.7.0` 仍没有候选归档、没有证据提交、没有成功的候选运行、没有真机验收；本节规则继续约束后续版本，代码更具体时以代码为准。
 
 ### 10.1 候选工作流 `Candidate`
 
