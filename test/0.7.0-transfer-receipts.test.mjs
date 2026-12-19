@@ -21,7 +21,7 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink as nodeUnlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, unlink as nodeUnlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
@@ -526,15 +526,47 @@ for (const [label, Manager] of [['legacy', TransferManager], ['split', SplitMana
     assert.equal((await f.download(f.manager, 'rename')).state, 'done')
     const target = join(f.downloadDir, 'src.bin')
     const old = await stat(target)
-    await nodeUnlink(target)
+    const oldReceipt = await f.findReceipt('download', target)
+    assert.ok(oldReceipt, 'the first download leaves a receipt')
+    assert.equal(oldReceipt.ino, String(old.ino))
 
-    const restarted = f.make()
-    const second = await f.download(restarted, 'rename')
-    assert.equal(second.state, 'done', JSON.stringify(second.error))
-    const fresh = await stat(target)
-    assert.notEqual(fresh.ino, old.ino)
-    assert.equal(await readFile(target).then((bytes) => bytes.toString()), DATA.toString())
-    assert.equal((await f.findReceipt('download', target)).ino, String(fresh.ino))
+    // Keep the old inode occupied while the retry runs. On Linux an unlinked
+    // inode is handed out again almost immediately, so without this a freshly
+    // created file can legitimately have the same ino as the deleted one and
+    // "the new file is a different object" could not be observed. POSIX
+    // forbids reusing an inode while any open descriptor still refers to it;
+    // on Windows the open handle keeps the delete-pending file record alive
+    // as well (the unlink itself still succeeds and the path is gone).
+    const held = await open(target, 'r')
+    try {
+      await nodeUnlink(target)
+      assert.equal(await stat(target).then(() => true, () => false), false, 'the local target really vanished')
+      const opensBefore = f.stats.opens.length
+      const bytesBefore = f.stats.readBytes
+
+      const restarted = f.make()
+      const second = await f.download(restarted, 'rename')
+      assert.equal(second.state, 'done', JSON.stringify(second.error))
+      const fresh = await stat(target)
+      assert.notEqual(fresh.ino, old.ino, 'the held old inode cannot be reused by the new file')
+      assert.equal(await readFile(target).then((bytes) => bytes.toString()), DATA.toString())
+
+      // The old receipt was not adopted. An adopted receipt is trusted after
+      // one read (hashing the source to compare); a real re-download streams
+      // the file into the new target and verifies it again, so it reads more.
+      assert.ok(f.stats.opens.length - opensBefore >= 2, 'the source is hashed and streamed again instead of adopting the receipt')
+      assert.ok(f.stats.readBytes - bytesBefore >= 2 * DATA.length, 'the file is transferred again, not just hashed')
+      const receipt = await f.findReceipt('download', target)
+      assert.ok(receipt, 'the re-download writes a fresh receipt')
+      assert.equal(receipt.status, 'committed')
+      assert.equal(receipt.dev, String(fresh.dev))
+      assert.equal(receipt.ino, String(fresh.ino), 'the new receipt describes the new file, not the vanished one')
+      assert.equal(receipt.size, DATA.length)
+      assert.equal(receipt.sha256, SHA)
+      assert.equal((await f.readReceipts()).length, 1, 'only the fresh receipt remains')
+    } finally {
+      await held.close()
+    }
   })
 
   test(`${label} download: a failed temp unlink keeps a cleanup-pending receipt; a restart retries only while the target is the same inode`, async (t) => {

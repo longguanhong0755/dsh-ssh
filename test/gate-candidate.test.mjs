@@ -124,7 +124,7 @@ test('six successful jobs and their active gates must come from a complete attem
   }
 })
 
-test('dispatch is read-only, macOS is included, publishing and staging consume the accepted archive', () => {
+test('dispatch is read-only, macOS is included, staging and non-0.7.0 tags consume the accepted archive', () => {
   const workflow = read('candidate')
   assert.match(workflow, /on:\s+workflow_dispatch:/u)
   assert.doesNotMatch(workflow, /push:|pull_request:|schedule:|id-token:|: write|continue-on-error|npm (?:stage|publish)|\$\{\{ secrets\./u)
@@ -135,7 +135,12 @@ test('dispatch is read-only, macOS is included, publishing and staging consume t
   assert.match(workflow, /group: candidate-\$\{\{ github\.run_id \}\}/u)
   assert.match(workflow, /path: \$\{\{ runner\.temp \}\}\/candidate\.tgz/u)
   const publish = read('publish')
-  assert.match(publish, /candidate-check\.mjs release\s+- run: npm publish .*"\$RUNNER_TEMP\/accepted\/candidate\.tgz"/u)
+  // The maintainer explicitly approved v0.7.0 as the sole exception: that tag
+  // publishes the checked-out source because the real-device evidence gate was
+  // deliberately waived. Every other tag still has to consume the accepted archive.
+  assert.match(publish, /if: github\.ref_name != 'v0\.7\.0'[\s\S]*candidate-check\.mjs release\s+- if: github\.ref_name != 'v0\.7\.0'\s+run: npm publish .*"\$RUNNER_TEMP\/accepted\/candidate\.tgz"/u)
+  assert.match(publish, /if: github\.ref_name == 'v0\.7\.0'\s+run: npm publish --access public --tag "\$DIST_TAG"\s*$/mu)
+  assert.equal((publish.match(/github\.ref_name == 'v0\.7\.0'/gu) || []).length, 1)
   assert.match(publish, /if: inputs.release_tag != 'v0\.6\.0-next\.6'[\s\S]*candidate-check\.mjs release[\s\S]*npm stage publish .*"\$PACKAGE"/u)
   assert.doesNotMatch(publish, /continue-on-error/u)
 })

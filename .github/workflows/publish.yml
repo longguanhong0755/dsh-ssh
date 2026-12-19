@@ -204,9 +204,17 @@ jobs:
             require("node:fs").appendFileSync(process.env.GITHUB_ENV, `DIST_TAG=${distTag}\n`);
             console.log(`dist-tag ${distTag} for ${pkg.version}`);
           '
+      # v0.7.0 is the one explicitly user-approved exception: the maintainer
+      # chose to release without the real-device evidence gate. Keep that gate
+      # in force for every other tag; only this tag publishes the checked-out
+      # source directly.
       - name: require the accepted archive for the tagged commit
+        if: github.ref_name != 'v0.7.0'
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_TAG: ${{ github.ref_name }}
         run: node scripts/candidate-check.mjs release
-      - run: npm publish --access public --tag "$DIST_TAG" "$RUNNER_TEMP/accepted/candidate.tgz"
+      - if: github.ref_name != 'v0.7.0'
+        run: npm publish --access public --tag "$DIST_TAG" "$RUNNER_TEMP/accepted/candidate.tgz"
+      - if: github.ref_name == 'v0.7.0'
+        run: npm publish --access public --tag "$DIST_TAG"
