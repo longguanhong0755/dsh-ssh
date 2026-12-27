@@ -28,7 +28,7 @@ import {
 } from 'node:fs/promises'
 import { StringDecoder } from 'node:string_decoder'
 import { Client } from 'ssh2'
-import { errorText, firstLine, hasControlChars, nowIso, shq } from './util.js'
+import { errorText, firstLine, hasControlChars, nowIso, posixShellCommand, shq } from './util.js'
 // 0.6.0 W1 (PERF-02/PERF-01): 共享 SFTP 通道 + 流水线读写。连接池关闭一条
 // 连接时必须连带回收它的共享通道，所以收尾钩子放在传输层这一侧。
 import {
@@ -49,6 +49,16 @@ import {
   normalizeSshError as normalizeSshErrorBase,
   sleep
 } from './ssh/helpers.js'
+
+// Non-interactive remote commands are written for POSIX sh; pin them to
+// /bin/sh so a zsh/fish login shell cannot reinterpret them (issue #4).
+// Windows-shell commands (editor/transfer probes on a Windows remote) and an
+// explicit rawShell opt-out pass through untouched.
+function remoteCommand(command, options = {}) {
+  const text = String(command ?? '')
+  if (options.rawShell || /^\s*(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)(?:\s|$)/iu.test(text)) return text
+  return posixShellCommand(text)
+}
 
 // Networks errors that mean "this line is unreachable, try the next one".
 // Authentication and host-key failures are never retried on another line:
@@ -1377,7 +1387,7 @@ export class SSHPool {
       const openChannel = () => {
         if (settled) return
         try {
-          client.exec(command, (error, stream) => {
+          client.exec(remoteCommand(command, options), (error, stream) => {
             if (error) {
               // PERF-08: 通道打开失败（sshd MaxSessions 打满）时命令没执行过，
               // 等一个调度回合让位后重试一次，而不是把设备标成离线。
@@ -1473,7 +1483,7 @@ export class SSHPool {
         finish(Object.assign(new Error(`SSH 通道打开超时（${Math.round(openTimeoutMs / 1000)}s）`), { code: 'remote-connection-timeout' }))
       }, openTimeoutMs)
       try {
-        client.exec(command, (error, stream) => {
+        client.exec(remoteCommand(command, options), (error, stream) => {
           if (error) {
             finish(normalizeSshError(error, host))
             return

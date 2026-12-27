@@ -651,7 +651,7 @@ test('stale holder removal failure reports typed lock operation error', async ()
     assert.match(error.reason, /移除/u)
     return true
   })
-  assert.match(pool.calls[0], /if rm -rf "\$lock"; then status=@@CREATE@@; else status=@@LOCK-REMOVE-ERROR@@/u)
+  assert.match(pool.calls[0], /if rm -rf "\$lock"; then lock_status=@@CREATE@@; else lock_status=@@LOCK-REMOVE-ERROR@@/u)
 })
 
 
