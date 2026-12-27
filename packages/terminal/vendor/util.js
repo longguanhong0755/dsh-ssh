@@ -15,6 +15,16 @@ export function q(path) {
   return shq(path)
 }
 
+/**
+ * Run a POSIX command under /bin/sh regardless of the account's login shell.
+ * sshd hands the command to the login shell; zsh makes `status` read-only and
+ * fish/csh do not speak POSIX at all, so a script written for sh must not be
+ * interpreted by whatever shell the account happens to log in with.
+ */
+export function posixShellCommand(command) {
+  return `exec /bin/sh -c ${shq(command)}`
+}
+
 /** Join remote POSIX paths without turning a leading `~` into an absolute path. */
 export function joinRemote(...parts) {
   const cleaned = parts.filter((part) => part != null && part !== '')

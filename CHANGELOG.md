@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **远端登录 shell 兼容**：非交互远端命令固定用 `/bin/sh` 执行，登录 shell 是 zsh/fish 时不再误读 POSIX 脚本；安装锁脚本改用 `lock_status` 变量，失败信息带退出码与 stderr 首行，保护目录繁忙时给出具体路径。
+- **ProxyJump 导入**：从 `~/.ssh/config` 导入带 `ProxyJump` 的主机时，每一跳会建成独立设备并按连接顺序用 `route.via` 串联；`ProxyCommand` 仍不支持。
+
 ## 0.7.0（正式版，2026-12-19；未做真机验收）
 
 > 0.7.0 于 2026-12-19 发布到 npm `latest`（UTC 15:41:54；tag `v0.7.0` → 提交 `0e0931a`；[publish run `50505907733`](https://github.com/longguanhong0755/dsh-ssh/actions/runs/50505907733)）。**没有完成真机验收**：仓库原定发布门禁要求 13 份真机记录（`W.1`–`W.12` 与 8 小时 soak）及对应证据提交，这些记录一份都没有。维护者明确授权把本版作为唯一例外跳过真机证据门禁，发布工作流直接从 tag 源码发布；其他版本仍须走原门禁，真机门禁没有被取消。发布前完整 `node scripts/verify.mjs` 已在本地通过（`verify: all gates passed`）：**3458 tests / 3457 pass / 1 skip / 0 fail**；发布 job 的云端 Ubuntu `npm run verify` 也通过。npm 实际归档 **108 个文件、1,128,057 B，解包 3,376,505 B**，`gitHead=0e0931a8a399de8ba4fb44bcbc1ce223599dd1f3`、`shasum=2d3569da77f58d6697cb11d4b28807e54bbd9781`、`integrity=sha512-qM0pgJEpcoasUcNP14ps+MBTwcbLCXo/O/elWbbZTVucmJUObSkt8JLHnqqgDa4gPzNnIXC9NaVwI2uR0K9SpA==`，与 tag 源码一致；产物 `lib/client.js` 894,820 B、`lib/client.xterm.js` 292,321 B，拆分包 files 190,886 B、terminal 366,762 B、client 1,233,303 B；vendor 40 个模块、750,316 B。此前对 `00261d6` 的云端 Candidate run `50500999050` 在 Ubuntu Node 22/24 各失败 2 个传输回执测试：测试错误地假设删除后重建一定换 inode，Linux 会复用。已在 `0e0931a` 修正测试并补强真实重传与回执断言，没有改产品代码或放宽断言；Candidate 六腿没有在该提交上重跑。0.7.0 经过三轮收尾（第一轮功能补齐、第二轮限制清零、第三轮安全与收口，见下文「第三轮收尾」）；第二轮结束时的 3336 tests / 3335 pass / 1 skip / 0 fail、104 个文件、3,396,869 B 仅作历史快照。这些只是本地/云端自动化结果，不是真机验收。

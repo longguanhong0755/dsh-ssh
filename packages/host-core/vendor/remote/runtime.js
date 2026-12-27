@@ -253,10 +253,10 @@ export const runtimeMethods = {
       "trap 'exit 129' 1",
       "trap 'exit 130' 2",
       "trap 'exit 143' 15",
-      'status=@@LOCK-MALFORMED@@',
+      'lock_status=@@LOCK-MALFORMED@@',
       'if [ -d "$lock" ]; then',
       '  if [ ! -f "$lock/holder" ]; then',
-      '    status=@@LOCK-MALFORMED@@',
+      '    lock_status=@@LOCK-MALFORMED@@',
       '  else',
       '    holder=$(cat "$lock/holder" 2>/dev/null || true)',
       '    started=$(sed -n "s/^started=//p" "$lock/holder" 2>/dev/null | head -1)',
@@ -265,17 +265,17 @@ export const runtimeMethods = {
       '    case $started in ""|*[!0-9]*) started=;; esac',
       '    if [ "${#started}" -gt 10 ]; then started=; fi',
       '    if [ -z "$started" ] || [ -z "$holder_version" ]; then',
-      '      status=@@LOCK-MALFORMED@@',
+      '      lock_status=@@LOCK-MALFORMED@@',
       '    elif [ -z "$owner" ]; then',
       '      age=$(( $(date +%s) - started ))',
       `      if [ "$age" -lt 0 ]; then age=0; elif [ "$age" -gt ${maxAgeSec} ]; then age=${maxAgeSec}; fi`,
-      '      status=@@LOCK-LEGACY@@',
+      '      lock_status=@@LOCK-LEGACY@@',
       '    else',
       '      heartbeat=$(cat "$lock/heartbeat" 2>/dev/null || true)',
       '      case $heartbeat in ""|*[!0-9]*) heartbeat=;; esac',
       '      if [ "${#heartbeat}" -gt 10 ]; then heartbeat=; fi',
       '      if [ -z "$heartbeat" ]; then',
-      '        status=@@LOCK-MALFORMED@@',
+      '        lock_status=@@LOCK-MALFORMED@@',
       '      else',
       '        age=$(( $(date +%s) - heartbeat ))',
       `        if [ "$age" -lt 0 ]; then age=0; elif [ "$age" -gt ${maxAgeSec} ]; then age=${maxAgeSec}; fi`,
@@ -285,49 +285,49 @@ export const runtimeMethods = {
       '          case $check_heartbeat in ""|*[!0-9]*) check_heartbeat=;; esac',
       '          if [ "${#check_heartbeat}" -gt 10 ]; then check_heartbeat=; fi',
       '          if [ "$check_owner" = "$owner" ] && [ "$check_heartbeat" = "$heartbeat" ]; then',
-      '            if rm -rf "$lock"; then status=@@CREATE@@; else status=@@LOCK-REMOVE-ERROR@@; fi',
+      '            if rm -rf "$lock"; then lock_status=@@CREATE@@; else lock_status=@@LOCK-REMOVE-ERROR@@; fi',
       '          else',
-      '            status=@@LOCK-MALFORMED@@',
+      '            lock_status=@@LOCK-MALFORMED@@',
       '          fi',
       '        else',
-      '          status=@@LOCK-HELD@@',
+      '          lock_status=@@LOCK-HELD@@',
       '        fi',
       '      fi',
       '    fi',
       '  fi',
       'else',
-      '  status=@@CREATE@@',
+      '  lock_status=@@CREATE@@',
       'fi',
-      'if [ "$status" = @@CREATE@@ ]; then',
+      'if [ "$lock_status" = @@CREATE@@ ]; then',
       '  if mkdir "$lock" 2>/dev/null; then',
       '    created=1',
       `    if printf 'started=%s\\nversion=%s\\nowner=%s\\n' "$(date +%s)" ${q(version)} ${q(token)} > "$lock/holder" && printf '%s\\n' "$(date +%s)" > "$lock/heartbeat"; then`,
-      '      status=@@ACQUIRED@@',
+      '      lock_status=@@ACQUIRED@@',
       '    else',
       '      cleanup_owner=$(sed -n "s/^owner=//p" "$lock/holder" 2>/dev/null | head -1)',
       `      if [ "$cleanup_owner" = ${q(token)} ]; then rm -f "$lock/holder" "$lock/heartbeat"; fi`,
       '      rmdir "$lock" 2>/dev/null || true',
-      '      status=@@LOCK-CREATE-ERROR@@',
+      '      lock_status=@@LOCK-CREATE-ERROR@@',
       '    fi',
       '  else',
-      '    status=@@LOCK-CREATE-ERROR@@',
+      '    lock_status=@@LOCK-CREATE-ERROR@@',
       '  fi',
       'fi',
       'if ! rmdir "$guard" 2>/dev/null; then',
-      '  if [ "$status" = @@ACQUIRED@@ ]; then',
+      '  if [ "$lock_status" = @@ACQUIRED@@ ]; then',
       '    cleanup_owner=$(sed -n "s/^owner=//p" "$lock/holder" 2>/dev/null | head -1)',
       `    if [ "$cleanup_owner" = ${q(token)} ]; then rm -rf "$lock"; fi`,
       '  fi',
-      '  status=@@GUARD-RELEASE-ERROR@@',
+      '  lock_status=@@GUARD-RELEASE-ERROR@@',
       'else',
       '  guard_owned=0',
       'fi',
-      'if [ "$status" = @@LOCK-HELD@@ ] || [ "$status" = @@LOCK-LEGACY@@ ] || [ "$status" = @@LOCK-MALFORMED@@ ]; then',
+      'if [ "$lock_status" = @@LOCK-HELD@@ ] || [ "$lock_status" = @@LOCK-LEGACY@@ ] || [ "$lock_status" = @@LOCK-MALFORMED@@ ]; then',
       '  printf "%s\\n" "$holder"',
       '  printf "age=%s\\n" "${age:-0}"',
       'fi',
       'completed=1',
-      'printf "%s\\n" "$status"'
+      'printf "%s\\n" "$lock_status"'
     ].join('\n')
     const warnCleanup = (message) => {
       try { this.log('warn', message) } catch {}
@@ -350,9 +350,9 @@ export const runtimeMethods = {
         "trap 'exit 130' 2",
         "trap 'exit 143' 15",
         'cleanup_owner=$(sed -n "s/^owner=//p" "$lock/holder" 2>/dev/null | head -1)',
-        `if [ "$cleanup_owner" = ${q(token)} ]; then if rm -rf "$lock"; then status=@@CLEANED@@; else status=@@CLEANUP-ERROR@@; fi; else status=@@NOT-OWNED@@; fi`,
-        'if rmdir "$guard" 2>/dev/null; then guard_owned=0; else status=@@CLEANUP-GUARD-ERROR@@; fi',
-        'printf "%s\\n" "$status"'
+        `if [ "$cleanup_owner" = ${q(token)} ]; then if rm -rf "$lock"; then lock_status=@@CLEANED@@; else lock_status=@@CLEANUP-ERROR@@; fi; else lock_status=@@NOT-OWNED@@; fi`,
+        'if rmdir "$guard" 2>/dev/null; then guard_owned=0; else lock_status=@@CLEANUP-GUARD-ERROR@@; fi',
+        'printf "%s\\n" "$lock_status"'
       ].join('\n')
       try {
         const cleanupResult = await this.pool.exec(host, cleanupScript, { timeoutMs: 12000 })
@@ -390,7 +390,7 @@ export const runtimeMethods = {
       || (response.code != null && Number(response.code) !== 0)
     if (invalidAcquireResponse) {
       await cleanupOwnedLock()
-      throw lockError('source-server-lock-operation-failed', lockFailureMessage('source-server-lock-operation-failed', host), '远端没有返回有效的安装锁状态')
+      throw lockError('source-server-lock-operation-failed', lockFailureMessage('source-server-lock-operation-failed', host), `远端没有返回有效的安装锁状态（exit ${response?.code ?? '?'}${firstLine(response?.stderr || '') ? `，stderr: ${firstLine(response.stderr).slice(0, 200)}` : ''}）`)
     }
     const fields = Object.fromEntries(payload.split(/\r?\n/u).flatMap((line) => {
       const match = line.match(/^(started|version|owner|age)=(.*)$/u)
@@ -412,7 +412,7 @@ export const runtimeMethods = {
     }
     const operationFailed = (reason) => lockError('source-server-lock-operation-failed', lockFailureMessage('source-server-lock-operation-failed', host), reason)
     if (status === '@@GUARD-BUSY@@') {
-      throw recoveryRequired('保护目录持续繁忙，等待超时。请检查是否仍有远端安装进程；若没有，再人工检查保护目录。')
+      throw recoveryRequired(`保护目录持续繁忙，等待超时：${guardDir}。请检查是否仍有远端安装进程；若没有，再人工检查保护目录。`)
     }
     if (status === '@@GUARD-RELEASE-ERROR@@') throw recoveryRequired('安装锁保护目录无法释放；本次锁已尽力按 owner 清理。请先确认远端没有安装进程，再手动检查保护目录。')
     if (status === '@@GUARD-PATH-ERROR@@') throw operationFailed(`无法访问安装锁保护目录 ${guardDir}`)
@@ -459,9 +459,9 @@ export const runtimeMethods = {
         "trap 'exit 130' 2",
         "trap 'exit 143' 15",
         'owner=$(sed -n "s/^owner=//p" "$lock/holder" 2>/dev/null | head -1)',
-        `if [ "$owner" != ${q(token)} ]; then status=@@HEARTBEAT-OWNER-MISMATCH@@; elif printf '%s\\n' "$(date +%s)" > "$lock/heartbeat"; then status=@@HEARTBEAT-OK@@; else status=@@HEARTBEAT-WRITE-ERROR@@; fi`,
-        'if rmdir "$guard" 2>/dev/null; then guard_owned=0; else status=@@HEARTBEAT-GUARD-ERROR@@; fi',
-        'printf "%s\\n" "$status"'
+        `if [ "$owner" != ${q(token)} ]; then lock_status=@@HEARTBEAT-OWNER-MISMATCH@@; elif printf '%s\\n' "$(date +%s)" > "$lock/heartbeat"; then lock_status=@@HEARTBEAT-OK@@; else lock_status=@@HEARTBEAT-WRITE-ERROR@@; fi`,
+        'if rmdir "$guard" 2>/dev/null; then guard_owned=0; else lock_status=@@HEARTBEAT-GUARD-ERROR@@; fi',
+        'printf "%s\\n" "$lock_status"'
       ].join('\n')
       const heartbeatTimer = setInterval(() => {
         if (stopped || heartbeatInFlight) return
@@ -509,12 +509,12 @@ export const runtimeMethods = {
               "trap 'exit 143' 15",
               'if [ -d "$lock" ]; then',
               '  owner=$(sed -n "s/^owner=//p" "$lock/holder" 2>/dev/null | head -1)',
-              `  if [ "$owner" = ${q(token)} ]; then if rm -rf "$lock"; then status=@@RELEASED@@; else status=@@LOCK-REMOVE-ERROR@@; fi; else status=@@OWNER-MISMATCH@@; fi`,
+              `  if [ "$owner" = ${q(token)} ]; then if rm -rf "$lock"; then lock_status=@@RELEASED@@; else lock_status=@@LOCK-REMOVE-ERROR@@; fi; else lock_status=@@OWNER-MISMATCH@@; fi`,
               'else',
-              '  status=@@OWNER-MISMATCH@@',
+              '  lock_status=@@OWNER-MISMATCH@@',
               'fi',
-              'if rmdir "$guard" 2>/dev/null; then guard_owned=0; else status=@@GUARD-RELEASE-ERROR@@; fi',
-              'printf "%s\\n" "$status"'
+              'if rmdir "$guard" 2>/dev/null; then guard_owned=0; else lock_status=@@GUARD-RELEASE-ERROR@@; fi',
+              'printf "%s\\n" "$lock_status"'
             ].join('\n')
             const result = await this.pool.exec(host, release, { timeoutMs: 15000 })
             const validResult = result !== null && typeof result === 'object' && !Array.isArray(result) && typeof result.stdout === 'string'

@@ -55,7 +55,7 @@ test('failed upload and failed remote fallback remove the prepared local bundle 
   const releases = commands.filter((command) => command.includes('attempt=0') && command.includes('install.lock.guard') && command.includes('if [ "$owner" = '))
   assert.equal(releases.length, 1, 'release must execute one guarded token-checked operation')
   assert.match(releases[0], /until mkdir "\$guard" 2>\/dev\/null; do/u, 'release must acquire the sibling guard before checking ownership')
-  assert.match(releases[0], /if \[ "\$owner" = '[^']+' \]; then if rm -rf "\$lock"; then status=@@RELEASED@@/u, 'release may delete only when the persisted owner token matches')
+  assert.match(releases[0], /if \[ "\$owner" = '[^']+' \]; then if rm -rf "\$lock"; then lock_status=@@RELEASED@@/u, 'release may delete only when the persisted owner token matches')
   assert.ok(releases[0].indexOf('until mkdir "$guard"') < releases[0].indexOf('owner=$(sed'), 'guard acquisition must precede the owner check')
   assert.ok(releases[0].indexOf('owner=$(sed') < releases[0].indexOf('rm -rf "$lock"'), 'owner check must precede lock deletion')
   assert.equal(remote.installing.has(HOST.id), false, 'the install lock must be released after rejection')
